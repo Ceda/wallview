@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,9 @@ use std::time::{Duration, Instant};
 pub const PROGRAM: &str = "/usr/sbin/otbr-agent";
 const PROGRAM_ENV: &str = "WALLVIEW_OTBR_AGENT";
 const DATA_DIRECTORY: &str = "/data/wallview/thread";
+const RUN_DIRECTORY: &str = "/run/wallview";
+const PIDFILE: &str = "/run/wallview/otbr-agent.pid";
+const NAME: &str = "otbr-agent";
 const THREAD_INTERFACE: &str = "wpan0";
 const BACKBONE_INTERFACE: &str = "wlan0";
 pub const REST_PORT: u16 = 8081;
@@ -35,7 +39,7 @@ pub fn arguments(serial: &str, hardware_flow: bool) -> Vec<String> {
         "--data-path",
         DATA_DIRECTORY,
         "--rest-listen-address",
-        "::",
+        "0.0.0.0",
         "--rest-listen-port",
         &port,
         "-d",
@@ -62,11 +66,50 @@ fn enable_ipv6() -> io::Result<()> {
 }
 
 fn disable_ipv6() {
+    if !Path::new(IPV6_CONF).exists() {
+        return;
+    }
     for (setting, value) in [("all/forwarding", "0"), ("default/disable_ipv6", "1"), ("all/disable_ipv6", "1")] {
         if let Err(error) = write_ipv6(setting, value) {
             crate::log_warning!("radio: cannot restore IPv6 after the Thread border router: {error}");
         }
     }
+}
+
+fn leftover_in(pidfile: &Path, proc: &Path) -> Option<u32> {
+    let pid: u32 = fs::read_to_string(pidfile).ok()?.trim().parse().ok().filter(|pid| *pid > 1)?;
+    let comm = fs::read_to_string(proc.join(pid.to_string()).join("comm")).ok()?;
+    (comm.trim_end() == NAME).then_some(pid)
+}
+
+fn wait_for_exit(pid: u32, deadline: Instant) -> bool {
+    while leftover_in(Path::new(PIDFILE), Path::new("/proc")) == Some(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+    true
+}
+
+pub fn stop_leftover() {
+    if let Some(pid) = leftover_in(Path::new(PIDFILE), Path::new("/proc")) {
+        crate::log_warning!("radio: stopping otbr-agent {pid} left over from an earlier agent");
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        if !wait_for_exit(pid, Instant::now() + STOP_LIMIT) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            if !wait_for_exit(pid, Instant::now() + STOP_LIMIT) {
+                crate::log_warning!("radio: otbr-agent {pid} does not exit");
+                return;
+            }
+        }
+    }
+    let _ = fs::remove_file(PIDFILE);
+    disable_ipv6();
 }
 
 fn prepare_data() -> io::Result<()> {
@@ -86,18 +129,27 @@ impl BorderRouter {
             disable_ipv6();
             return Err(error);
         }
+        let parent = std::process::id();
         let mut command = Command::new(program());
         command.args(arguments(serial, hardware_flow)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::other("the agent has exited"));
                 }
                 Ok(())
             });
         }
         match command.spawn() {
-            Ok(child) => Ok(BorderRouter { child, status: None }),
+            Ok(child) => {
+                if let Err(error) = fs::create_dir_all(RUN_DIRECTORY).and_then(|()| fs::write(PIDFILE, format!("{}\n", child.id()))) {
+                    crate::log_warning!("radio: {PIDFILE}: {error}");
+                }
+                Ok(BorderRouter { child, status: None })
+            }
             Err(error) => {
                 disable_ipv6();
                 Err(io::Error::new(error.kind(), format!("cannot start {}: {error}", program())))
@@ -146,6 +198,7 @@ impl Drop for BorderRouter {
                 }
             }
         }
+        let _ = fs::remove_file(PIDFILE);
         disable_ipv6();
     }
 }
@@ -165,6 +218,27 @@ mod tests {
         assert_eq!(pair("-I"), Some("wpan0"));
         assert_eq!(pair("-B"), Some("wlan0"));
         assert_eq!(pair("--data-path"), Some("/data/wallview/thread"));
+        assert_eq!(pair("--rest-listen-address"), Some("0.0.0.0"));
         assert_eq!(pair("--rest-listen-port"), Some("8081"));
+    }
+
+    #[test]
+    fn a_leftover_counts_only_when_its_pid_is_a_live_otbr_agent() {
+        let root = std::env::temp_dir().join(format!("wallview-otbr-pid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (pidfile, proc) = (root.join("otbr-agent.pid"), root.join("proc"));
+        fs::create_dir_all(proc.join("812")).unwrap();
+        assert_eq!(leftover_in(&pidfile, &proc), None);
+        fs::write(&pidfile, "812\n").unwrap();
+        assert_eq!(leftover_in(&pidfile, &proc), None);
+        fs::write(proc.join("812/comm"), "sh\n").unwrap();
+        assert_eq!(leftover_in(&pidfile, &proc), None);
+        fs::write(proc.join("812/comm"), "otbr-agent\n").unwrap();
+        assert_eq!(leftover_in(&pidfile, &proc), Some(812));
+        for text in ["0\n", "1\n", "-812\n", "812 1\n", ""] {
+            fs::write(&pidfile, text).unwrap();
+            assert_eq!(leftover_in(&pidfile, &proc), None, "{text:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

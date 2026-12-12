@@ -34,6 +34,7 @@ MODE_FILE = "/data/wallview/radio-mode"
 FLASH_FILE = "/data/wallview/radio-flash"
 THREAD_DATA = "/data/wallview/thread"
 REST = "http://127.0.0.1:8081"
+PIDFILE = "/run/wallview/otbr-agent.pid"
 IPV6_CONF = "/proc/sys/net/ipv6/conf"
 ZERO = base64.b64encode(bytes(32)).decode()
 results = []
@@ -212,6 +213,14 @@ def uart_locked():
         os.close(descriptor)
 
 
+def listens_on_ipv6_loopback():
+    try:
+        socket.create_connection(("::1", 8081), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
 def ipv6(setting):
     return read(f"{IPV6_CONF}/{setting}")
 
@@ -285,6 +294,8 @@ async def first_run(agent):
     check("IPv6 is enabled with forwarding while Thread runs", ipv6("all/disable_ipv6") == "0" and ipv6("all/forwarding") == "1", (ipv6("all/disable_ipv6"), ipv6("all/forwarding")))
     check("the backbone accepts router advertisements while forwarding", ipv6("wlan0/accept_ra") == "2" and ipv6("wlan0/accept_ra_rt_info_max_plen") == "64", (ipv6("wlan0/accept_ra"), ipv6("wlan0/accept_ra_rt_info_max_plen")))
     check("otbr-agent holds the exclusive lock on the radio UART", uart_locked())
+    check("the agent records the pid of otbr-agent", read(PIDFILE) == str(children(agent.pid, "otbr-agent")[0]), (read(PIDFILE), otbr_processes()))
+    check("the REST API listens on IPv4 only", not listens_on_ipv6_loopback())
     check("the Thread data directory is private", oct(os.stat(THREAD_DATA).st_mode & 0o777) == "0o700", oct(os.stat(THREAD_DATA).st_mode))
 
     status, _ = rest("GET", "/node/dataset/active", accept="text/plain")
@@ -337,6 +348,15 @@ async def second_run(agent, dataset):
     await api.disconnect()
 
 
+async def third_run(agent, leftover):
+    api, home_assistant = await connect()
+    await until("a new agent stops a leftover otbr-agent", lambda: leftover not in otbr_processes(), 30, otbr_processes)
+    check("the agent logs the leftover it stopped", f"otbr-agent {leftover} left over" in log_text())
+    await until("after the leftover otbr-agent runs again as the agent's child", lambda: len(children(agent.pid, "otbr-agent")) == 1, 30, otbr_processes)
+    await until("the network comes back after the leftover", lambda: node_state() == "leader", 60, node_state)
+    await api.disconnect()
+
+
 def main():
     prepare()
     rcp = SimulatedRcp()
@@ -357,6 +377,17 @@ def main():
         agent = start_agent()
         try:
             asyncio.run(second_run(agent, dataset))
+            leftover = children(agent.pid, "otbr-agent")[0]
+            os.kill(leftover, signal.SIGSTOP)
+        finally:
+            agent.send_signal(signal.SIGKILL)
+            agent.wait(10)
+        time.sleep(1)
+        check("a stopped otbr-agent outlives the killed agent and keeps the UART", leftover in otbr_processes() and uart_locked(), otbr_processes())
+
+        agent = start_agent()
+        try:
+            asyncio.run(third_run(agent, leftover))
         finally:
             agent.terminate()
             agent.wait(20)

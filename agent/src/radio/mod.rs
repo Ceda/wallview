@@ -659,6 +659,7 @@ impl Radio {
     }
 
     fn start(&self) {
+        border_router::stop_leftover();
         let marker = fs::read_to_string(FLASH_FILE).ok();
         let marker = marker.as_deref().and_then(|text| {
             let mut words = text.split_whitespace();
