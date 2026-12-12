@@ -3,8 +3,8 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::device::Device;
@@ -12,14 +12,15 @@ use crate::storage;
 
 const SETTINGS_FILE: &str = "/data/wallview/brightness";
 const WAKE_DUTY_FILE: &str = "/run/wallview/screensaver-wake-duty";
-const TICK: Duration = Duration::from_millis(50);
-const SAMPLE_TICKS: u32 = 10;
+const FRAME: Duration = Duration::from_micros(16_667);
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_millis(500);
 const SMOOTHING: f64 = 0.12;
 const HYSTERESIS: f64 = 0.03;
-const RAMP_STEP: f64 = 0.02;
+const RAMP_STEP: f64 = 0.02 / 3.0;
 const DRAG_TIMEOUT: Duration = Duration::from_secs(1);
-const RAMP_PUSH_STEPS: u32 = 4;
+const RAMP_PUSH_EVERY: Duration = Duration::from_millis(200);
+pub const FADE: Duration = Duration::from_millis(400);
 pub const DARK_LUX: f64 = 1.0;
 const BRIGHT_LUX: f64 = 300.0;
 pub const DEFAULT_MINIMUM: u32 = 5;
@@ -254,6 +255,26 @@ struct Drag {
     commanded_at: Instant,
 }
 
+fn eased(progress: f64) -> f64 {
+    let progress = progress.clamp(0.0, 1.0);
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Fade {
+    from: f64,
+    to: u32,
+    started: Instant,
+}
+
+impl Fade {
+    fn duty(&self, backlight: &Backlight, now: Instant) -> Option<u32> {
+        let progress = now.saturating_duration_since(self.started).as_secs_f64() / FADE.as_secs_f64();
+        let to = backlight.perceived(self.to);
+        (progress < 1.0).then(|| duty(self.from + (to - self.from) * eased(progress), backlight.max_brightness, backlight.curve))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct State {
     settings: Settings,
@@ -263,6 +284,7 @@ struct State {
     adjustment: f64,
     drag: Option<Drag>,
     dimmed: Option<Backlight>,
+    fade: Option<Fade>,
 }
 
 impl State {
@@ -429,18 +451,34 @@ impl State {
         }
     }
 
-    fn clock_duty(&self, backlight: &Backlight) -> u32 {
-        duty_of_percent(self.settings.minimum.min(self.settings.maximum), backlight.max_brightness)
+    fn clock_duty(&self, backlight: &Backlight, dark: bool) -> u32 {
+        let minimum = duty_of_percent(self.settings.minimum.min(self.settings.maximum), backlight.max_brightness);
+        match self.wake_duty() {
+            Some(duty) if dark => duty.min(minimum),
+            Some(duty) => duty,
+            None => minimum,
+        }
     }
 
-    fn dim(&mut self, backlight: &Backlight) -> u32 {
+    fn settled_duty(&self, backlight: &Backlight) -> u32 {
+        self.fade.map_or(backlight.duty, |fade| fade.to)
+    }
+
+    fn fade_to(&mut self, backlight: &Backlight, duty: u32, now: Instant) -> Option<u32> {
+        if !backlight.on || duty == backlight.duty {
+            self.fade = None;
+            return (duty != backlight.duty).then_some(duty);
+        }
+        self.fade = Some(Fade { from: backlight.perceived(backlight.duty), to: duty, started: now });
+        None
+    }
+
+    fn dim(&mut self, backlight: &Backlight, dark: bool, now: Instant) -> Option<u32> {
         self.drag = None;
-        self.dimmed.get_or_insert(Backlight { on: true, ..*backlight });
-        self.clock_duty(backlight)
-    }
-
-    fn held_clock(&self, backlight: &Backlight) -> Option<u32> {
-        self.dimmed.map(|_| self.clock_duty(backlight)).filter(|duty| *duty != backlight.duty)
+        let settled = self.settled_duty(backlight);
+        self.dimmed.get_or_insert(Backlight { on: true, duty: settled, ..*backlight });
+        let clock = self.clock_duty(backlight, dark);
+        self.fade_to(backlight, clock, now)
     }
 
     fn unless_dimmed(&mut self, duty: u32) -> Option<u32> {
@@ -449,7 +487,10 @@ impl State {
                 dimmed.duty = duty;
                 None
             }
-            None => Some(duty),
+            None => {
+                self.fade = None;
+                Some(duty)
+            }
         }
     }
 
@@ -461,9 +502,10 @@ impl State {
         self.dimmed.map(|dimmed| self.automatic_duty(&dimmed).unwrap_or(dimmed.duty))
     }
 
-    fn restored(&mut self, backlight: &Backlight) -> Option<u32> {
+    fn restored(&mut self, backlight: &Backlight, now: Instant) -> Option<u32> {
         let dimmed = self.dimmed.take();
-        self.automatic_duty(backlight).or(dimmed.map(|dimmed| dimmed.duty))
+        let duty = self.automatic_duty(backlight).or(dimmed.map(|dimmed| dimmed.duty))?;
+        self.fade_to(backlight, duty, now)
     }
 
     fn remember_wake_duty(&self) {
@@ -472,14 +514,28 @@ impl State {
         }
     }
 
-    fn ramp(&mut self, backlight: &Backlight, now: Instant) -> Option<u32> {
+    fn ramp(&mut self, backlight: &Backlight, dark: bool, now: Instant) -> Option<u32> {
         self.end_silent_drag(now);
-        if !self.settings.auto || self.drag.is_some() || self.dimmed.is_some() {
-            return None;
+        if let Some(fade) = self.fade {
+            let duty = fade.duty(backlight, now).unwrap_or_else(|| {
+                self.fade = None;
+                fade.to
+            });
+            return (duty != backlight.duty).then_some(duty);
         }
-        let goal = self.limited(self.goal(self.followed, backlight)?, backlight.curve);
+        let goal = if self.dimmed.is_some() {
+            backlight.perceived(self.clock_duty(backlight, dark))
+        } else if self.settings.auto && self.drag.is_none() {
+            self.limited(self.goal(self.followed, backlight)?, backlight.curve)
+        } else {
+            return None;
+        };
         let next = next_duty(backlight.duty, goal, backlight.max_brightness, backlight.curve);
         (next != backlight.duty).then_some(next)
+    }
+
+    fn moving(&self) -> bool {
+        self.fade.is_some() || self.drag.is_some()
     }
 }
 
@@ -489,6 +545,7 @@ struct Shared {
     store: Mutex<()>,
     unsaved: AtomicBool,
     changes: AtomicU64,
+    runner: OnceLock<Thread>,
 }
 
 #[derive(Clone)]
@@ -536,6 +593,12 @@ impl Brightness {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.shared.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kick(&self) {
+        if let Some(runner) = self.shared.runner.get() {
+            runner.unpark();
+        }
     }
 
     pub fn persist(&self) {
@@ -618,28 +681,33 @@ impl Brightness {
             None => state.remember_wake_duty(),
         }
         drop(state);
+        self.kick();
         self.changed();
     }
 
     pub fn dim(&self, device: &Device) {
+        let dark = device.dark_room.get() == Some(true);
         let mut state = self.lock();
-        let duty = state.dim(&device.backlight());
+        if let Some(duty) = state.dim(&device.backlight(), dark, Instant::now()) {
+            device.write_brightness(duty);
+        }
         state.remember_wake_duty();
-        device.write_brightness(duty);
         drop(state);
+        self.kick();
         self.changed();
     }
 
     pub fn restore(&self, device: &Device) {
         let mut state = self.lock();
         let dimmed = state.dimmed.is_some();
-        if let Some(duty) = state.restored(&device.backlight()) {
+        if let Some(duty) = state.restored(&device.backlight(), Instant::now()) {
             device.write_brightness(duty);
         }
         if dimmed {
             state.remember_wake_duty();
         }
         drop(state);
+        self.kick();
         self.changed();
     }
 
@@ -679,49 +747,38 @@ fn store(settings: &Settings) -> std::io::Result<()> {
 
 pub fn run(device: Device) {
     let brightness = device.brightness_control.clone();
-    let mut ticks = 0;
+    let _ = brightness.shared.runner.set(thread::current());
+    let mut sampled: Option<Instant> = None;
     let mut ramping = false;
-    let mut steps = 0;
+    let mut pushed = Instant::now();
     loop {
-        let state = brightness.lock();
-        if let Some(duty) = state.held_clock(&device.backlight()) {
-            device.write_brightness(duty);
-        }
-        drop(state);
+        let now = Instant::now();
         let State { settings, followed, .. } = *brightness.lock();
         if !settings.auto {
-            ramping = false;
-            thread::sleep(IDLE);
-            continue;
-        }
-        if ticks == 0 || followed.is_none() {
+            sampled = None;
+        } else if followed.is_none() || sampled.is_none_or(|at| now.saturating_duration_since(at) >= SAMPLE_EVERY) {
+            sampled = Some(now);
             if let Some(lux) = device.illuminance() {
                 brightness.follow(perceived_level(lux), &device.backlight());
             }
         }
-        ticks = (ticks + 1) % SAMPLE_TICKS;
+        let dark = device.dark_room.get() == Some(true);
         let mut state = brightness.lock();
-        let next = state.ramp(&device.backlight(), Instant::now());
+        let next = state.ramp(&device.backlight(), dark, now);
         if let Some(duty) = next {
             device.write_brightness(duty);
-            steps = (steps + 1) % RAMP_PUSH_STEPS;
-            if steps == 0 {
+            if now.saturating_duration_since(pushed) >= RAMP_PUSH_EVERY {
+                pushed = now;
                 crate::push::notify();
             }
         }
-        let dragging = state.drag.is_some();
+        let moving = next.is_some() || state.moving();
         drop(state);
-        let moving = next.is_some();
         if ramping && !moving {
             brightness.changed();
         }
         ramping = moving;
-        if moving || dragging {
-            thread::sleep(TICK);
-        } else {
-            ticks = 0;
-            thread::sleep(IDLE);
-        }
+        thread::park_timeout(if moving { FRAME } else { IDLE });
     }
 }
 
@@ -786,10 +843,10 @@ mod tests {
 
     #[test]
     fn ramps_in_small_steps_and_lands_on_target() {
-        assert!((step_toward(0.2, 0.8) - 0.22).abs() < 1e-9);
-        assert!((step_toward(0.8, 0.2) - 0.78).abs() < 1e-9);
-        assert_eq!(step_toward(0.5, 0.51), 0.51);
-        assert_eq!(next_duty(100, 1.0, 255, Curve::Linear), 106);
+        assert!((step_toward(0.2, 0.8) - (0.2 + RAMP_STEP)).abs() < 1e-9);
+        assert!((step_toward(0.8, 0.2) - (0.8 - RAMP_STEP)).abs() < 1e-9);
+        assert_eq!(step_toward(0.5, 0.505), 0.505);
+        assert_eq!(next_duty(100, 1.0, 255, Curve::Linear), 102);
         assert_eq!(next_duty(255, 1.0, 255, Curve::Linear), 255);
         assert_eq!(next_duty(1, 0.1, 255, Curve::Linear), 2);
         assert_eq!(next_duty(2, 0.0, 255, Curve::Linear), 1);
@@ -810,6 +867,7 @@ mod tests {
         state: State,
         backlight: Backlight,
         now: Instant,
+        dark: bool,
     }
 
     impl Panel {
@@ -819,6 +877,7 @@ mod tests {
                 state: State { settings, ..Default::default() },
                 backlight: Backlight { on: true, duty: duty_of_percent(plain, MAX), max_brightness: MAX, curve },
                 now: Instant::now(),
+                dark: false,
             };
             panel.room(plain);
             panel
@@ -862,13 +921,23 @@ mod tests {
         }
 
         fn dim(&mut self) -> u32 {
-            self.backlight.duty = self.state.dim(&self.backlight);
-            self.shown()
+            if let Some(duty) = self.state.dim(&self.backlight, self.dark, self.now) {
+                self.backlight.duty = duty;
+            }
+            self.faded()
         }
 
         fn restore(&mut self) -> u32 {
-            if let Some(duty) = self.state.restored(&self.backlight) {
+            if let Some(duty) = self.state.restored(&self.backlight, self.now) {
                 self.backlight.duty = duty;
+            }
+            self.faded()
+        }
+
+        fn faded(&mut self) -> u32 {
+            while self.state.fade.is_some() {
+                self.now += FRAME;
+                self.step();
             }
             self.shown()
         }
@@ -891,7 +960,7 @@ mod tests {
         }
 
         fn step(&mut self) -> bool {
-            let duty = self.state.ramp(&self.backlight, self.now);
+            let duty = self.state.ramp(&self.backlight, self.dark, self.now);
             self.backlight.duty = duty.unwrap_or(self.backlight.duty);
             duty.is_some()
         }
@@ -1197,8 +1266,22 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_shows_the_auto_minimum_held_against_the_room_and_wakes_at_plain_auto_at_once() {
+    fn by_day_the_clock_follows_plain_auto_and_the_wake_changes_nothing() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.set(70);
+        assert_eq!(panel.dim(), 70);
+        panel.state.clear_adjustment();
+        assert_eq!(panel.settle(), 50);
+        panel.room(70);
+        assert_eq!(panel.settle(), 70);
+        assert_eq!(panel.restore(), 70);
+        assert!(!panel.step());
+    }
+
+    #[test]
+    fn in_a_dark_room_the_clock_fades_to_the_auto_minimum_and_back() {
+        let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.dark = true;
         assert_eq!(panel.dim(), 10);
         panel.room(70);
         assert!(!panel.step());
@@ -1208,30 +1291,38 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_dims_a_fixed_brightness_and_the_wake_brings_it_back() {
+    fn the_clock_keeps_a_fixed_brightness_by_day_and_dims_it_in_a_dark_room() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
         panel.state.set_auto(false);
         panel.set(60);
-        assert_eq!(panel.dim(), 10);
+        assert_eq!(panel.dim(), 60);
+        panel.dark = true;
+        assert_eq!(panel.settle(), 10);
         assert_eq!(panel.dim(), 10);
         assert_eq!(panel.restore(), 60);
         assert_eq!(panel.restore(), 60);
+        panel.set(5);
+        assert_eq!(panel.dim(), 5);
+        assert_eq!(panel.restore(), 5);
     }
 
     #[test]
-    fn a_brightness_set_while_the_clock_shows_waits_for_the_wake() {
+    fn a_brightness_set_while_the_clock_shows_moves_it_by_day_and_waits_for_the_wake_in_a_dark_room() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
         panel.state.set_auto(false);
         panel.set(60);
         panel.dim();
         assert!(panel.set(40));
-        assert_eq!(panel.shown(), 10);
+        assert_eq!(panel.shown(), 60);
+        assert_eq!(panel.settle(), 40);
         assert_eq!(panel.restore(), 40);
-        let mut automatic = Panel::new(10, 80, Curve::Linear, 50);
-        automatic.dim();
-        assert!(automatic.set(70));
-        assert_eq!(automatic.reads(), (10, "Auto (adjusted)"));
-        assert_eq!(automatic.restore(), 70);
+        let mut dark = Panel::new(10, 80, Curve::Linear, 50);
+        dark.dark = true;
+        dark.dim();
+        assert!(dark.set(70));
+        assert_eq!(dark.reads(), (10, "Auto (adjusted)"));
+        assert!(!dark.step());
+        assert_eq!(dark.restore(), 70);
     }
 
     #[test]
@@ -1266,17 +1357,84 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_follows_a_new_auto_minimum() {
+    fn the_clock_in_a_dark_room_follows_a_new_auto_minimum() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.dark = true;
         panel.dim();
-        assert_eq!(panel.state.held_clock(&panel.backlight), None);
+        assert!(!panel.step());
         panel.state.set_minimum(20);
-        assert_eq!(panel.state.held_clock(&panel.backlight), Some(duty_of_percent(20, MAX)));
-        panel.backlight.duty = duty_of_percent(3, MAX);
+        assert_eq!(panel.settle(), 20);
         panel.state.set_minimum(90);
-        assert_eq!(panel.state.held_clock(&panel.backlight), Some(duty_of_percent(90, MAX)));
+        assert_eq!(panel.settle(), 90);
         panel.restore();
-        assert_eq!(panel.state.held_clock(&panel.backlight), None);
+        assert_eq!(panel.shown(), 90);
+    }
+
+    #[test]
+    fn a_fade_eases_over_its_time_in_small_frame_steps_and_lands_on_the_target() {
+        let mut panel = Panel::new(1, 100, Curve::Perceptual, 99);
+        panel.dark = true;
+        let started = panel.now;
+        assert_eq!(panel.state.dim(&panel.backlight, true, panel.now), None);
+        let mut duties = vec![panel.backlight.duty];
+        while panel.state.fade.is_some() {
+            panel.now += FRAME;
+            panel.step();
+            duties.push(panel.backlight.duty);
+        }
+        assert_eq!(*duties.last().unwrap(), duty_of_percent(1, MAX));
+        assert!(duties.windows(2).all(|pair| pair[0] >= pair[1]), "{duties:?}");
+        let frames = duties.len() - 1;
+        assert_eq!(frames, FADE.as_nanos().div_ceil(FRAME.as_nanos()) as usize);
+        assert!(panel.now.duration_since(started) >= FADE);
+        let largest = duties.windows(2).map(|pair| pair[0] - pair[1]).max().unwrap();
+        assert!(largest < MAX / 12, "{largest}");
+        let first = duties[0] - duties[1];
+        assert!(first * 4 < largest, "{first} {largest}");
+    }
+
+    #[test]
+    fn a_fade_on_a_linear_backlight_is_even_in_perceived_brightness() {
+        let mut panel = Panel::new(1, 100, Curve::Linear, 100);
+        panel.dark = true;
+        panel.state.dim(&panel.backlight, true, panel.now);
+        panel.now += FADE / 2;
+        panel.step();
+        let middle = panel.backlight.perceived(panel.backlight.duty);
+        let ends = (panel.perceived(100) + panel.perceived(1)) / 2.0;
+        assert!((middle - ends).abs() < 0.01, "{middle} {ends}");
+    }
+
+    #[test]
+    fn a_request_stops_a_fade_and_a_clock_during_a_wake_fade_keeps_its_target() {
+        let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.state.set_auto(false);
+        panel.dark = true;
+        panel.dim();
+        assert_eq!(panel.state.restored(&panel.backlight, panel.now), None);
+        panel.now += FADE / 2;
+        panel.step();
+        assert!(panel.shown() > 10 && panel.shown() < 50, "{}", panel.shown());
+        assert_eq!(panel.dim(), 10);
+        assert_eq!(panel.restore(), 50);
+        panel.dim();
+        panel.state.restored(&panel.backlight, panel.now);
+        assert!(panel.set(30));
+        assert_eq!(panel.state.fade, None);
+        assert!(!panel.step());
+        assert_eq!(panel.shown(), 30);
+    }
+
+    #[test]
+    fn without_light_from_the_backlight_a_change_is_written_at_once() {
+        let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.dark = true;
+        panel.backlight.on = false;
+        assert_eq!(panel.state.dim(&panel.backlight, true, panel.now), Some(duty_of_percent(10, MAX)));
+        assert_eq!(panel.state.fade, None);
+        assert_eq!(panel.state.dim(&panel.backlight, true, panel.now), Some(duty_of_percent(10, MAX)));
+        panel.backlight.duty = duty_of_percent(10, MAX);
+        assert_eq!(panel.state.restored(&panel.backlight, panel.now), Some(duty_of_percent(50, MAX)));
     }
 
     #[test]
