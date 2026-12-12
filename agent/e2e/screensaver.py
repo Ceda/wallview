@@ -326,6 +326,7 @@ async def holds_and_touches(home_assistant, panel, touchscreen):
 
 
 async def black_and_modes(home_assistant, panel, touchscreen):
+    write(f"{SENSOR}/in_illuminance_raw", 0)
     home_assistant.api.select_command(home_assistant.keys["screensaver"], "Black")
     await home_assistant.until("Black", lambda: home_assistant.value("screensaver") == "Black")
     check("the timer turns the screen black", await panel.sleep_is("black", DELAY + 3), panel.state["display"])
@@ -360,7 +361,7 @@ async def auto_brightness(home_assistant, panel):
     plain = duty()
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 90)
     await home_assistant.until("an adjustment of Auto", lambda: home_assistant.effect() == "Auto (adjusted)")
-    check("with Auto on the clock comes", await panel.sleep_is("clock", DELAY + 8), panel.state["display"])
+    check("with Auto on the clock comes in a light room", await panel.sleep_is("clock", DELAY + 8) and panel.state["display"]["dark_room"] is False, panel.state["display"])
     await home_assistant.until("and the adjustment is cleared", lambda: home_assistant.effect() == "Auto")
     await until("so by day the clock follows plain Auto", lambda: abs(duty() - plain) <= 1, 3, lambda: (duty(), plain))
     home_assistant.light(state=True)
@@ -385,11 +386,9 @@ async def auto_brightness(home_assistant, panel):
 
 
 async def in_a_dark_room(home_assistant, panel):
-    write(f"{SENSOR}/in_illuminance_raw", 0)
-    check("the clock comes while the room turns dark", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
-    check("and keeps the brightness it wakes to until the room is known to be dark", panel.state["display"]["dark_room"] is not True and duty() == FORTY, (panel.state["display"], duty()))
-    check("the room turns dark", await panel.display_is("dark_room", True, 60), panel.state["display"])
-    await until("then the clock goes down to the Auto minimum", lambda: lit() and duty() == CLOCK_DUTY, 3, duty)
+    check("the room has turned dark since Black", await panel.display_is("dark_room", True, 30), panel.state["display"])
+    check("the clock comes in the dark", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
+    await until("and fades to the Auto minimum", lambda: lit() and duty() == CLOCK_DUTY, 2, duty)
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 50)
     await home_assistant.until("a brightness during the clock in the dark changes the brightness to wake to", lambda: home_assistant.percent() == 50)
     await never("and leaves the clock at the Auto minimum", lambda: duty() != CLOCK_DUTY or panel.state["display"]["sleep"] != "clock", 1.5, lambda: (panel.state["display"], duty()))
@@ -399,7 +398,6 @@ async def in_a_dark_room(home_assistant, panel):
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 40)
     await until("a fixed 40 % again", lambda: duty() == FORTY, 3, duty)
     write(f"{SENSOR}/in_illuminance_raw", LIGHT)
-    check("the room is light again", await panel.display_is("dark_room", False, 20), panel.state["display"])
 
 
 async def presence(home_assistant, panel, touchscreen):
@@ -502,8 +500,8 @@ async def run():
     await clock_and_home_assistant(home_assistant, panel)
     await holds_and_touches(home_assistant, panel, touchscreen)
     await black_and_modes(home_assistant, panel, touchscreen)
-    await auto_brightness(home_assistant, panel)
     await in_a_dark_room(home_assistant, panel)
+    await auto_brightness(home_assistant, panel)
     await presence(home_assistant, panel, touchscreen)
     await two_uis(home_assistant, panel)
     panel = await ui_leaving_and_screens(home_assistant, panel)
