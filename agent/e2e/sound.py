@@ -147,7 +147,7 @@ async def run():
     api.number_command(home_assistant.keys["sound_hold"], 5)
     await until("the threshold and hold are stored", lambda: (settings().get("threshold"), settings().get("hold")) == ("-50", "5"), detail=settings)
     set_level(LOUD)
-    await until("a loud room is present", lambda: home_assistant.value("sound_presence") is True and abs((home_assistant.value("sound_level") or 0) - LOUD) <= 1, detail=describe)
+    await until("a loud room is present, within the 3 dB a window across the change may miss", lambda: home_assistant.value("sound_presence") is True and abs((home_assistant.value("sound_level") or 0) - LOUD) < 3, detail=describe)
     set_level(QUIET)
     quiet_from = time.monotonic()
     await until("a big drop is reported at once", lambda: home_assistant.value("sound_level") == QUIET, timeout=3.0, detail=describe)
