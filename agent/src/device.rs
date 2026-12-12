@@ -14,6 +14,7 @@ use crate::brightness::{Backlight, Brightness, Curve};
 use crate::presence::Presence;
 use crate::radio::Radio;
 use crate::screensaver::{Screensaver, Sleep};
+use crate::sound::Sound;
 use crate::storage::write_durably;
 use crate::tokens::{self, ApiLink, Tokens};
 use crate::update::Update;
@@ -83,6 +84,7 @@ pub struct Device {
     pub dark_room: DarkRoom,
     pub screensaver: Screensaver,
     pub voice: Voice,
+    pub sound: Sound,
     pub media: Media,
     pub update: Update,
     pub engine: Engine,
@@ -153,6 +155,7 @@ impl Device {
             dark_room: DarkRoom::default(),
             screensaver: Screensaver::load(read(Path::new(BACKLIGHT).join("bl_power")).as_deref() != Some(BL_POWER_OFF)),
             voice: Voice::load(),
+            sound: Sound::load(),
             media: Media::new(),
             update,
             engine: Engine::default(),

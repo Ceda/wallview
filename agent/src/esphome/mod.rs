@@ -411,6 +411,7 @@ fn serve_client(
     let mut brightness_changes = device.brightness_control.changes();
     let proxy_at_connect = device.bluetooth.proxy_enabled();
     let mut voice_changes = device.voice.changes();
+    let mut sound_changes = device.sound.changes();
     let mut screensaver_changes = device.screensaver.changes();
     let mut media_changes = device.media.changes();
     let mut update_changes = device.update.changes();
@@ -514,6 +515,14 @@ fn serve_client(
             voice_changes = device.voice.changes();
             if subscriptions.states {
                 for (message_type, data) in entities::voice_states(device) {
+                    sender.send(message_type, &data)?;
+                }
+            }
+        }
+        if device.sound.changes() != sound_changes {
+            sound_changes = device.sound.changes();
+            if subscriptions.states {
+                for (message_type, data) in entities::sound_states(device) {
                     sender.send(message_type, &data)?;
                 }
             }

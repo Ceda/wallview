@@ -17,6 +17,7 @@ use crate::presence::{MAXIMUM_SENSITIVITY, MINIMUM_SENSITIVITY};
 use crate::radio::Mode;
 use crate::screensaver::{self, Change, MAXIMUM_DELAY, MINIMUM_DELAY};
 use crate::settings::{self, LightCommand, Setting};
+use crate::sound::{MAXIMUM_HOLD, MAXIMUM_THRESHOLD, MINIMUM_HOLD, MINIMUM_THRESHOLD};
 use crate::tokens::ApiLink;
 use crate::os_release;
 use crate::voice::{self, MAXIMUM_GAIN, MAXIMUM_VOLUME, MINIMUM_GAIN};
@@ -90,6 +91,11 @@ pub const RADIO_STATUS: u32 = 64;
 pub const RADIO_FLASH_PROGRESS: u32 = 65;
 pub const RADIO_LAST_ERROR: u32 = 66;
 pub const RADIO_RUNNING_FIRMWARE: u32 = 67;
+pub const SOUND_LEVEL: u32 = 68;
+pub const SOUND_PRESENCE: u32 = 69;
+pub const SOUND_SENSOR: u32 = 70;
+pub const SOUND_THRESHOLD: u32 = 71;
+pub const SOUND_HOLD: u32 = 72;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -261,6 +267,7 @@ pub fn list(device: &Device) -> Vec<Encoded> {
     ));
     messages.extend(screensaver_entities());
     messages.extend(voice_entities());
+    messages.extend(sound_entities());
     messages.push(media_player_entity());
     for sensor in &SENSORS {
         messages.push(encode(
@@ -680,6 +687,101 @@ fn change_screensaver(device: &Device, keyed: bool, change: Result<Change, &'sta
             device.screensaver.refused();
         }
     }
+}
+
+fn sound_entities() -> Vec<Encoded> {
+    vec![
+        encode(
+            message_type::LIST_ENTITIES_SENSOR,
+            ListEntitiesSensorResponse {
+                object_id: "sound_level".into(),
+                key: SOUND_LEVEL,
+                name: "Sound level".into(),
+                icon: "mdi:waveform".into(),
+                unit_of_measurement: "dBFS".into(),
+                accuracy_decimals: 0,
+                state_class: SensorStateClass::StateClassMeasurement as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_BINARY_SENSOR,
+            ListEntitiesBinarySensorResponse {
+                object_id: "sound_presence".into(),
+                key: SOUND_PRESENCE,
+                name: "Sound presence".into(),
+                device_class: "occupancy".into(),
+                icon: "mdi:account-voice".into(),
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_SWITCH,
+            ListEntitiesSwitchResponse {
+                object_id: "sound_sensor".into(),
+                key: SOUND_SENSOR,
+                name: "Sound sensor".into(),
+                icon: "mdi:ear-hearing".into(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_NUMBER,
+            ListEntitiesNumberResponse {
+                object_id: "sound_threshold".into(),
+                key: SOUND_THRESHOLD,
+                name: "Sound threshold".into(),
+                icon: "mdi:volume-vibrate".into(),
+                min_value: MINIMUM_THRESHOLD as f32,
+                max_value: MAXIMUM_THRESHOLD as f32,
+                step: 1.0,
+                unit_of_measurement: "dBFS".into(),
+                mode: NumberMode::Slider as i32,
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_NUMBER,
+            ListEntitiesNumberResponse {
+                object_id: "sound_hold".into(),
+                key: SOUND_HOLD,
+                name: "Sound hold".into(),
+                icon: "mdi:timer-sand".into(),
+                min_value: MINIMUM_HOLD as f32,
+                max_value: MAXIMUM_HOLD as f32,
+                step: 1.0,
+                unit_of_measurement: "s".into(),
+                device_class: "duration".into(),
+                mode: NumberMode::Box as i32,
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
+pub fn sound_states(device: &Device) -> Vec<Encoded> {
+    let settings = device.sound.settings();
+    let level = device.sound.level();
+    let present = device.sound.present();
+    vec![
+        encode(
+            message_type::SENSOR_STATE,
+            SensorStateResponse { key: SOUND_LEVEL, state: level.map_or(f32::NAN, |level| level as f32), missing_state: level.is_none(), ..Default::default() },
+        ),
+        encode(
+            message_type::BINARY_SENSOR_STATE,
+            BinarySensorStateResponse { key: SOUND_PRESENCE, state: present.unwrap_or(false), missing_state: present.is_none(), ..Default::default() },
+        ),
+        encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SOUND_SENSOR, state: settings.enabled, ..Default::default() }),
+        encode(
+            message_type::NUMBER_STATE,
+            NumberStateResponse { key: SOUND_THRESHOLD, state: settings.threshold as f32, missing_state: false, ..Default::default() },
+        ),
+        encode(message_type::NUMBER_STATE, NumberStateResponse { key: SOUND_HOLD, state: settings.hold as f32, missing_state: false, ..Default::default() }),
+    ]
 }
 
 fn voice_entities() -> Vec<Encoded> {
@@ -1127,6 +1229,7 @@ pub fn all_states(device: &Device) -> Vec<Encoded> {
     states.extend(screensaver_states(device));
     states.extend(radio_states(device));
     states.extend(voice_states(device));
+    states.extend(sound_states(device));
     if let Some((_, presence)) = presence_state(device) {
         states.push(presence);
     }
@@ -1228,6 +1331,7 @@ pub fn handle_switch(device: &Device, data: &[u8], keyed: bool) {
     match command.key {
         BLUETOOTH_PROXY => device.bluetooth.set_proxy(command.state),
         WAKE_SOUND => device.voice.set_wake_sound(command.state),
+        SOUND_SENSOR => device.sound.set_enabled(command.state),
         FOLLOW_UP => device.voice.set_follow_up(command.state),
         SPEAKER_TUNING => {
             device.voice.set_speaker_tuning(command.state);
@@ -1267,6 +1371,14 @@ pub fn handle_number(device: &Device, data: &[u8], keyed: bool) -> Option<Encode
         }
         MICROPHONE_GAIN => {
             device.voice.set_gain(command.state.round() as i32);
+            None
+        }
+        SOUND_THRESHOLD => {
+            device.sound.set_threshold(command.state.round().clamp(MINIMUM_THRESHOLD as f32, MAXIMUM_THRESHOLD as f32) as i32);
+            None
+        }
+        SOUND_HOLD => {
+            device.sound.set_hold(command.state.round().clamp(MINIMUM_HOLD as f32, MAXIMUM_HOLD as f32) as u32);
             None
         }
         SPEAKER_VOLUME => {
@@ -1374,6 +1486,25 @@ mod tests {
         assert_eq!(screensaver_change(true, screensaver::delay_from(f32::NAN).map(Change::Delay)), Err("a delay that is not a number"));
         assert_eq!(screensaver::Mode::from_label("Photos"), None);
         assert_eq!(screensaver::Mode::from_label("Black").map(Change::Mode), Some(Change::Mode(screensaver::Mode::Black)));
+    }
+
+    #[test]
+    fn the_sound_sensor_has_a_level_a_presence_and_three_config_entities() {
+        let entities = sound_entities();
+        let level = entities.iter().find_map(|(kind, bytes)| (*kind == message_type::LIST_ENTITIES_SENSOR).then(|| ListEntitiesSensorResponse::decode(bytes.as_slice()).unwrap())).unwrap();
+        assert_eq!((level.object_id.as_str(), level.name.as_str(), level.unit_of_measurement.as_str(), level.key), ("sound_level", "Sound level", "dBFS", SOUND_LEVEL));
+        assert_eq!(level.entity_category, EntityCategory::None as i32);
+        let presence = entities.iter().find_map(|(kind, bytes)| (*kind == message_type::LIST_ENTITIES_BINARY_SENSOR).then(|| ListEntitiesBinarySensorResponse::decode(bytes.as_slice()).unwrap())).unwrap();
+        assert_eq!((presence.object_id.as_str(), presence.device_class.as_str(), presence.key), ("sound_presence", "occupancy", SOUND_PRESENCE));
+        let switch = entities.iter().find_map(|(kind, bytes)| (*kind == message_type::LIST_ENTITIES_SWITCH).then(|| ListEntitiesSwitchResponse::decode(bytes.as_slice()).unwrap())).unwrap();
+        assert_eq!((switch.object_id.as_str(), switch.name.as_str(), switch.entity_category), ("sound_sensor", "Sound sensor", EntityCategory::Config as i32));
+        let numbers: Vec<ListEntitiesNumberResponse> =
+            entities.iter().filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_NUMBER).map(|(_, bytes)| ListEntitiesNumberResponse::decode(bytes.as_slice()).unwrap()).collect();
+        assert_eq!((numbers[0].object_id.as_str(), numbers[0].min_value, numbers[0].max_value, numbers[0].unit_of_measurement.as_str()), ("sound_threshold", -90.0, -20.0, "dBFS"));
+        assert_eq!((numbers[1].object_id.as_str(), numbers[1].min_value, numbers[1].max_value, numbers[1].unit_of_measurement.as_str()), ("sound_hold", 5.0, 3600.0, "s"));
+        assert!(numbers.iter().all(|number| number.entity_category == EntityCategory::Config as i32));
+        let keys = [SOUND_LEVEL, SOUND_PRESENCE, SOUND_SENSOR, SOUND_THRESHOLD, SOUND_HOLD];
+        assert!(keys.iter().all(|key| *key > RADIO_RUNNING_FIRMWARE));
     }
 
     #[test]

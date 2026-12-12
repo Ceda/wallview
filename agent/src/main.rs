@@ -28,6 +28,7 @@ mod radio;
 mod redact;
 mod screensaver;
 mod settings;
+mod sound;
 mod storage;
 mod tokens;
 mod ui;
