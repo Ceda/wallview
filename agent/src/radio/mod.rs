@@ -46,6 +46,8 @@ const HOLD_REREAD: Duration = Duration::from_millis(100);
 const HOLD_RENEWAL: Duration = Duration::from_secs(120);
 const HOLD_LIMIT: Duration = Duration::from_secs(900);
 const ROUTER_PROVEN: bool = false;
+const THREAD_PROVEN: bool = false;
+const THREAD_PREVIEW_FILE: &str = "/data/wallview/radio-thread-preview";
 const MARKER_PROBES: usize = 3;
 const MARKER_PROBE_GAP: Duration = Duration::from_secs(10);
 const REPROBES: usize = 3;
@@ -295,6 +297,10 @@ fn ready_for(state: &State, mode: Mode) -> bool {
     !(state.marker.is_some() && mode.needs().is_some()) && fits(mode, state.running.as_ref())
 }
 
+fn thread_open() -> bool {
+    THREAD_PROVEN || Path::new(THREAD_PREVIEW_FILE).exists()
+}
+
 fn file_name(image: &Image) -> String {
     image.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -315,6 +321,7 @@ impl Radio {
         let mode = fs::read_to_string(MODE_FILE)
             .ok()
             .and_then(|text| Mode::from_id(text.trim()))
+            .filter(|mode| *mode != Mode::Thread || thread_open())
             .unwrap_or(Mode::Off);
         let (images, problems) = images::load(&images::directory());
         for problem in problems {
@@ -353,12 +360,18 @@ impl Radio {
     }
 
     pub fn offered(&self) -> Vec<Mode> {
+        self.offered_with(thread_open())
+    }
+
+    fn offered_with(&self, thread_open: bool) -> Vec<Mode> {
         Mode::ALL
             .into_iter()
             .filter(|mode| match mode {
                 Mode::Off | Mode::ZigbeeCoordinator => true,
                 Mode::ZigbeeRouter => ROUTER_PROVEN && self.image(Firmware::ZigbeeRouter).is_some(),
-                Mode::Thread => Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some(),
+                Mode::Thread => {
+                    thread_open && Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some()
+                }
             })
             .collect()
     }

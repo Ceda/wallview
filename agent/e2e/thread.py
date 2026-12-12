@@ -32,6 +32,7 @@ BOOT_LOG = os.path.join(WORK, "wallview-boot.log")
 NO_REBOOT = "/run/wallview/no-reboot"
 MODE_FILE = "/data/wallview/radio-mode"
 FLASH_FILE = "/data/wallview/radio-flash"
+PREVIEW_FILE = "/data/wallview/radio-thread-preview"
 THREAD_DATA = "/data/wallview/thread"
 REST = "http://127.0.0.1:8081"
 PIDFILE = "/run/wallview/otbr-agent.pid"
@@ -99,6 +100,7 @@ esac
         file.writelines(sums)
     with open(MODE_FILE, "w") as file:
         file.write("thread\n")
+    open(PREVIEW_FILE, "w").close()
 
 
 class SimulatedRcp:
@@ -286,7 +288,7 @@ def start_agent():
 async def first_run(agent):
     api, home_assistant = await connect()
     options = home_assistant.entities["radio_mode"].options
-    check("the select offers Thread when otbr-agent and the RCP image are present", options == ["Off", "Zigbee coordinator", "Thread"], options)
+    check("the select offers Thread with the preview file, otbr-agent and the RCP image", options == ["Off", "Zigbee coordinator", "Thread"], options)
     await until("the probe finds the OpenThread RCP", lambda: "OpenThread RCP" in (home_assistant.value("radio_running_firmware") or ""), 20, home_assistant.summary)
     await until("the agent starts otbr-agent as its child in Thread mode", lambda: len(children(agent.pid, "otbr-agent")) == 1, 20, otbr_processes)
     await until("Radio status says Ready while otbr-agent runs", lambda: home_assistant.value("radio_status") == "Ready", 10, home_assistant.summary)
@@ -305,6 +307,7 @@ async def first_run(agent):
     status, body = rest("PUT", "/node/state", "enable")
     check("Home Assistant's OTBR flow can enable Thread", status in (200, 204), (status, body))
     await until("the border router forms the network and becomes leader", lambda: node_state() == "leader", 60, node_state)
+    await until("otbr-agent stores its settings in the Thread data directory", lambda: any(os.path.getsize(os.path.join(THREAD_DATA, name)) > 0 for name in os.listdir(THREAD_DATA)), 10, lambda: os.listdir(THREAD_DATA))
     status, dataset = rest("GET", "/node/dataset/active", accept="text/plain")
     check("the active dataset reads back as TLVs", status == 200 and len(dataset.strip()) > 40, (status, dataset))
     status, border_agent = rest("GET", "/node/ba-id")

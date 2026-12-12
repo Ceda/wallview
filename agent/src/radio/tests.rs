@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -269,6 +269,16 @@ fn the_border_router_runs_only_in_thread_mode_on_a_running_rcp_and_never_beside_
     }
     for mode in [Mode::Off, Mode::ZigbeeCoordinator, Mode::ZigbeeRouter] {
         assert_ne!(radio(mode, &[Firmware::OpenThreadRcp]).service(&state(&rcp)), Some(Service::BorderRouter), "{mode:?}");
+    }
+}
+
+#[test]
+fn thread_is_offered_only_through_the_preview_file_until_it_is_proven_on_the_panel() {
+    let thread = radio(Mode::Off, &[Firmware::OpenThreadRcp, Firmware::ZigbeeNcp]);
+    assert!(!thread.offered_with(false).contains(&Mode::Thread));
+    assert_eq!(thread.offered_with(true).contains(&Mode::Thread), Path::new(&super::border_router::program()).exists());
+    if !Path::new(super::THREAD_PREVIEW_FILE).exists() {
+        assert!(!thread.offered().contains(&Mode::Thread));
     }
 }
 
