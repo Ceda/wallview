@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ $# -eq 2 ]; then
+	echo "SKIP thread: needs OTBR_AGENT and OT_RCP_SIMULATION, run it by hand with four arguments"
+	exit 0
+fi
 if [ $# -ne 4 ]; then
 	echo "usage: sudo $0 AGENT_BINARY OTBR_AGENT OT_RCP_SIMULATION PYTHON_WITH_AIOESPHOMEAPI" >&2
 	exit 2
