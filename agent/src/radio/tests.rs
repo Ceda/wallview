@@ -10,7 +10,7 @@ use super::images::{Firmware, Image};
 use super::simulator::{Chip, Flash, RCP_VERSION};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
-use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
+use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, stored_mode, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
 use crate::update::Update;
 
 fn payload(firmware: Firmware) -> Payload {
@@ -196,6 +196,10 @@ fn a_bootloader_that_left_xmodem_gets_a_fresh_upload() {
 }
 
 fn radio(mode: Mode, images: &[Firmware]) -> Radio {
+    Radio { thread_open: true, ..gated_radio(mode, images) }
+}
+
+fn gated_radio(mode: Mode, images: &[Firmware]) -> Radio {
     let images = images
         .iter()
         .map(|firmware| Image { firmware: *firmware, version: "1".into(), path: PathBuf::from(format!("{}.gbl", firmware.id())), sha256: String::new() })
@@ -208,6 +212,7 @@ fn radio(mode: Mode, images: &[Firmware]) -> Radio {
         state: Arc::new(Mutex::new(State::default())),
         images: Arc::new(images),
         update: Update::load(),
+        thread_open: false,
     }
 }
 
@@ -274,12 +279,29 @@ fn the_border_router_runs_only_in_thread_mode_on_a_running_rcp_and_never_beside_
 
 #[test]
 fn thread_is_offered_only_through_the_preview_file_until_it_is_proven_on_the_panel() {
-    let thread = radio(Mode::Off, &[Firmware::OpenThreadRcp, Firmware::ZigbeeNcp]);
-    assert!(!thread.offered_with(false).contains(&Mode::Thread));
-    assert_eq!(thread.offered_with(true).contains(&Mode::Thread), Path::new(&super::border_router::program()).exists());
-    if !Path::new(super::THREAD_PREVIEW_FILE).exists() {
-        assert!(!thread.offered().contains(&Mode::Thread));
-    }
+    let images = [Firmware::OpenThreadRcp, Firmware::ZigbeeNcp];
+    assert!(!gated_radio(Mode::Off, &images).offered().contains(&Mode::Thread));
+    assert_eq!(radio(Mode::Off, &images).offered().contains(&Mode::Thread), Path::new(&super::border_router::program()).exists());
+    assert_eq!(stored_mode(Some("thread\n"), false), Mode::Off);
+    assert_eq!(stored_mode(Some("thread\n"), true), Mode::Thread);
+    assert_eq!(stored_mode(Some("zigbee-coordinator\n"), false), Mode::ZigbeeCoordinator);
+    assert_eq!(stored_mode(None, true), Mode::Off);
+}
+
+#[test]
+fn a_closed_thread_gate_turns_an_unfinished_rcp_flash_into_no_job_and_never_stores_thread() {
+    let images = [Firmware::OpenThreadRcp, Firmware::ZigbeeNcp];
+    let gated = gated_radio(Mode::Off, &images);
+    *gated.state.lock().unwrap() = State { marker: Some(Mode::Thread), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
+    gated.apply();
+    assert!(gated.state.lock().unwrap().job.is_none());
+    assert_eq!(gated.status(), "A radio flash did not finish: choose a mode and press Apply radio mode.");
+    gated.store_mode(Mode::Thread);
+    assert_eq!(gated.mode(), Mode::Off);
+    let open = radio(Mode::Off, &images);
+    *open.state.lock().unwrap() = State { marker: Some(Mode::Thread), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
+    open.apply();
+    assert_eq!(open.state.lock().unwrap().job, Some(super::Job::Switch(Mode::Thread)));
 }
 
 #[test]

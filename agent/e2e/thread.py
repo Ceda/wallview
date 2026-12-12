@@ -341,7 +341,7 @@ async def second_run(agent, dataset):
     api.select_command(home_assistant.keys["radio_mode"], "Off")
     await until("Off stops otbr-agent", lambda: not otbr_processes(), 15, otbr_processes)
     await until("Off is stored", lambda: read(MODE_FILE) == "off", 5, lambda: read(MODE_FILE))
-    check("IPv6 is disabled again without Thread", ipv6("all/disable_ipv6") == "1" and ipv6("default/disable_ipv6") == "1" and ipv6("all/forwarding") == "0", (ipv6("all/disable_ipv6"), ipv6("default/disable_ipv6"), ipv6("all/forwarding")))
+    await until("IPv6 is disabled again without Thread", lambda: ipv6("all/disable_ipv6") == "1" and ipv6("default/disable_ipv6") == "1" and ipv6("all/forwarding") == "0", 5, lambda: (ipv6("all/disable_ipv6"), ipv6("default/disable_ipv6"), ipv6("all/forwarding")))
     check("the radio UART is free without Thread", not uart_locked())
 
     api.select_command(home_assistant.keys["radio_mode"], "Thread")

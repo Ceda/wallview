@@ -301,6 +301,10 @@ fn thread_open() -> bool {
     THREAD_PROVEN || Path::new(THREAD_PREVIEW_FILE).exists()
 }
 
+fn stored_mode(text: Option<&str>, thread_open: bool) -> Mode {
+    text.and_then(|text| Mode::from_id(text.trim())).filter(|mode| *mode != Mode::Thread || thread_open).unwrap_or(Mode::Off)
+}
+
 fn file_name(image: &Image) -> String {
     image.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -314,15 +318,13 @@ pub struct Radio {
     state: Arc<Mutex<State>>,
     images: Arc<Vec<Image>>,
     update: Update,
+    thread_open: bool,
 }
 
 impl Radio {
     pub fn load(update: Update) -> Self {
-        let mode = fs::read_to_string(MODE_FILE)
-            .ok()
-            .and_then(|text| Mode::from_id(text.trim()))
-            .filter(|mode| *mode != Mode::Thread || thread_open())
-            .unwrap_or(Mode::Off);
+        let thread_open = thread_open();
+        let mode = stored_mode(fs::read_to_string(MODE_FILE).ok().as_deref(), thread_open);
         let (images, problems) = images::load(&images::directory());
         for problem in problems {
             crate::log_warning!("radio image: {problem}");
@@ -335,6 +337,7 @@ impl Radio {
             state: Arc::new(Mutex::new(State::default())),
             images: Arc::new(images),
             update,
+            thread_open,
         }
     }
 
@@ -360,17 +363,13 @@ impl Radio {
     }
 
     pub fn offered(&self) -> Vec<Mode> {
-        self.offered_with(thread_open())
-    }
-
-    fn offered_with(&self, thread_open: bool) -> Vec<Mode> {
         Mode::ALL
             .into_iter()
             .filter(|mode| match mode {
                 Mode::Off | Mode::ZigbeeCoordinator => true,
                 Mode::ZigbeeRouter => ROUTER_PROVEN && self.image(Firmware::ZigbeeRouter).is_some(),
                 Mode::Thread => {
-                    thread_open && Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some()
+                    self.thread_open && Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some()
                 }
             })
             .collect()
@@ -381,6 +380,7 @@ impl Radio {
     }
 
     fn store_mode(&self, mode: Mode) {
+        let mode = if mode == Mode::Thread && !self.thread_open { Mode::Off } else { mode };
         let _store = self.store.lock().unwrap();
         if self.mode() == mode {
             return;
@@ -418,6 +418,11 @@ impl Radio {
             return;
         }
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
+        if target == Mode::Thread && !self.thread_open {
+            drop(state);
+            self.changed();
+            return;
+        }
         let in_bootloader = matches!(state.running, Some(Running::Bootloader(_)));
         if target.needs().is_none() || (ready_for(&state, target) && !in_bootloader) {
             state.pending = None;
@@ -489,6 +494,9 @@ impl Radio {
                 "Press Apply radio mode to install {firmware} for {}. The radio is down for about a minute, and a Zigbee network on it is erased: back up ZHA first.",
                 mode.label()
             );
+        }
+        if state.marker == Some(Mode::Thread) && !self.thread_open {
+            return "A radio flash did not finish: choose a mode and press Apply radio mode.".into();
         }
         if let Some(mode) = state.marker {
             let firmware = mode.needs().map(Firmware::title).unwrap_or("the radio firmware");
