@@ -496,7 +496,7 @@ impl Radio {
             );
         }
         if state.marker == Some(Mode::Thread) && !self.thread_open {
-            return "A radio flash did not finish: choose a mode and press Apply radio mode.".into();
+            return "A radio flash did not finish: choose Zigbee coordinator and press Apply radio mode.".into();
         }
         if let Some(mode) = state.marker {
             let firmware = mode.needs().map(Firmware::title).unwrap_or("the radio firmware");

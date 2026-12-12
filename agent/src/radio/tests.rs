@@ -295,7 +295,7 @@ fn a_closed_thread_gate_turns_an_unfinished_rcp_flash_into_no_job_and_never_stor
     *gated.state.lock().unwrap() = State { marker: Some(Mode::Thread), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
     gated.apply();
     assert!(gated.state.lock().unwrap().job.is_none());
-    assert_eq!(gated.status(), "A radio flash did not finish: choose a mode and press Apply radio mode.");
+    assert_eq!(gated.status(), "A radio flash did not finish: choose Zigbee coordinator and press Apply radio mode.");
     gated.store_mode(Mode::Thread);
     assert_eq!(gated.mode(), Mode::Off);
     let open = radio(Mode::Off, &images);
