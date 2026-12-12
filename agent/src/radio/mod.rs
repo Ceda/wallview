@@ -1,4 +1,5 @@
 mod bootloader;
+mod border_router;
 mod check;
 mod ezsp;
 mod flasher;
@@ -27,6 +28,7 @@ use crate::command;
 use crate::storage;
 use crate::update::Update;
 use bootloader::{UploadEvent, UploadWatch};
+use border_router::BorderRouter;
 use flasher::{Outcome, Payload, Running, Step};
 use images::{Firmware, Image};
 use link::Serial;
@@ -36,7 +38,6 @@ pub use check::command as check_command;
 const MODE_FILE: &str = "/data/wallview/radio-mode";
 const FLOW_CONTROL_FILE: &str = "/data/wallview/radio-flow-control";
 const FLASH_FILE: &str = "/data/wallview/radio-flash";
-const OTBR_AGENT: &str = "/usr/sbin/otbr-agent";
 const BOOT_TOOL: &str = "wallview-boot";
 const NO_REBOOT_FILE: &str = "/run/wallview/no-reboot";
 const REBOOT_HOLD_SECONDS: &str = "600";
@@ -45,7 +46,6 @@ const HOLD_REREAD: Duration = Duration::from_millis(100);
 const HOLD_RENEWAL: Duration = Duration::from_secs(120);
 const HOLD_LIMIT: Duration = Duration::from_secs(900);
 const ROUTER_PROVEN: bool = false;
-const THREAD_READY: bool = false;
 const MARKER_PROBES: usize = 3;
 const MARKER_PROBE_GAP: Duration = Duration::from_secs(10);
 const REPROBES: usize = 3;
@@ -238,6 +238,20 @@ enum BridgeKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Service {
+    Bridge(BridgeKind),
+    BorderRouter,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+enum BorderRouterState {
+    #[default]
+    Stopped,
+    Running,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
     Switch(Mode),
     Update,
@@ -256,6 +270,7 @@ struct State {
     reprobe: bool,
     probe_after_upload: bool,
     probing: bool,
+    border_router: BorderRouterState,
 }
 
 pub struct UpdateReport {
@@ -343,7 +358,7 @@ impl Radio {
             .filter(|mode| match mode {
                 Mode::Off | Mode::ZigbeeCoordinator => true,
                 Mode::ZigbeeRouter => ROUTER_PROVEN && self.image(Firmware::ZigbeeRouter).is_some(),
-                Mode::Thread => THREAD_READY && Path::new(OTBR_AGENT).exists() && self.image(Firmware::OpenThreadRcp).is_some(),
+                Mode::Thread => Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some(),
             })
             .collect()
     }
@@ -469,6 +484,11 @@ impl Radio {
         match &state.running {
             Some(Running::Bootloader(_)) => "The radio waits in its bootloader: choose a mode and press Apply radio mode.".into(),
             Some(Running::Silent) => "The radio does not answer.".into(),
+            Some(_) if ready_for(&state, self.mode()) && self.mode() == Mode::Thread => match &state.border_router {
+                BorderRouterState::Running => "Ready".into(),
+                BorderRouterState::Stopped => "Starting the Thread border router".into(),
+                BorderRouterState::Failed(error) => format!("The Thread border router stopped ({error}); starting it again"),
+            },
             Some(_) if ready_for(&state, self.mode()) => "Ready".into(),
             Some(_) => "The radio firmware does not match the mode: press Apply radio mode.".into(),
             None => "Unknown".into(),
@@ -516,9 +536,35 @@ impl Radio {
         (self.mode() == Mode::ZigbeeCoordinator && state.marker.is_none()).then_some(BridgeKind::Coordinator)
     }
 
-    fn wanted_bridge(&self) -> Option<BridgeKind> {
+    fn runs_border_router(&self, state: &State) -> bool {
+        let rcp = state.running.as_ref().and_then(Running::firmware) == Some(Firmware::OpenThreadRcp);
+        !(state.busy || state.job.is_some() || state.reprobe) && self.mode() == Mode::Thread && state.marker.is_none() && rcp
+    }
+
+    fn service(&self, state: &State) -> Option<Service> {
+        match self.bridge_kind(state) {
+            Some(kind) => Some(Service::Bridge(kind)),
+            None => self.runs_border_router(state).then_some(Service::BorderRouter),
+        }
+    }
+
+    fn wanted_service(&self) -> Option<Service> {
         let state = self.state();
-        self.bridge_kind(&state)
+        self.service(&state)
+    }
+
+    fn keep_border_router(&self) -> bool {
+        let state = self.state();
+        self.service(&state) == Some(Service::BorderRouter)
+    }
+
+    fn set_border_router(&self, border_router: BorderRouterState) {
+        let mut state = self.state();
+        if state.border_router != border_router {
+            state.border_router = border_router;
+            drop(state);
+            self.changed();
+        }
     }
 
     fn keep_bridge(&self, kind: BridgeKind, host_connected: bool) -> bool {
@@ -791,13 +837,17 @@ pub fn run(radio: Radio, node_name: String, friendly_name: String, serial_number
             radio.execute(job);
             continue;
         }
-        let Some(kind) = radio.wanted_bridge() else {
+        let Some(service) = radio.wanted_service() else {
             retry = RETRY_FIRST;
             last_error.clear();
             thread::sleep(IDLE);
             continue;
         };
-        match bridge(&radio, kind, &node_name, &friendly_name, &serial_number) {
+        let result = match service {
+            Service::Bridge(kind) => bridge(&radio, kind, &node_name, &friendly_name, &serial_number),
+            Service::BorderRouter => border_router(&radio),
+        };
+        match result {
             Ok(()) => {
                 retry = RETRY_FIRST;
                 last_error.clear();
@@ -809,7 +859,7 @@ pub fn run(radio: Radio, node_name: String, friendly_name: String, serial_number
                     last_error = message;
                 }
                 let deadline = Instant::now() + retry;
-                while Instant::now() < deadline && radio.wanted_bridge() == Some(kind) {
+                while Instant::now() < deadline && radio.wanted_service() == Some(service) {
                     thread::sleep(IDLE);
                 }
                 retry = (retry * 2).min(RETRY_MAX);
@@ -871,6 +921,10 @@ fn flow_choice(kind: BridgeKind, setting: Option<&str>, running: Option<&Running
             _ => FlowChoice::None,
         },
     }
+}
+
+fn border_router_flow(setting: Option<&str>) -> bool {
+    setting.map(str::trim) == Some("hardware")
 }
 
 struct FlowGuard {
@@ -1058,6 +1112,41 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
     }
     crate::log_info!("radio: bridge on port {BRIDGE_PORT} closed");
     Ok(())
+}
+
+fn border_router(radio: &Radio) -> io::Result<()> {
+    let serial = link::serial_path();
+    let hardware_flow = border_router_flow(fs::read_to_string(FLOW_CONTROL_FILE).ok().as_deref());
+    let mut router = match BorderRouter::start(&serial, hardware_flow) {
+        Ok(router) => router,
+        Err(error) => {
+            radio.set_border_router(BorderRouterState::Failed(error.to_string()));
+            return Err(error);
+        }
+    };
+    crate::log_notice!(
+        "radio: otbr-agent started on {serial}, flow control {}, REST API on port {}",
+        if hardware_flow { "hardware" } else { "none" },
+        border_router::REST_PORT
+    );
+    radio.set_border_router(BorderRouterState::Running);
+    let result = loop {
+        if !radio.keep_border_router() {
+            break Ok(());
+        }
+        match router.exited() {
+            Ok(Some(status)) => break Err(io::Error::other(format!("otbr-agent exited, {status}"))),
+            Ok(None) => thread::sleep(IDLE),
+            Err(error) => break Err(error),
+        }
+    };
+    drop(router);
+    crate::log_notice!("radio: otbr-agent stopped");
+    radio.set_border_router(match &result {
+        Ok(()) => BorderRouterState::Stopped,
+        Err(error) => BorderRouterState::Failed(error.to_string()),
+    });
+    result
 }
 
 fn probe_after_hand_flash(serial: &mut dyn link::Link, hint: Option<Firmware>, may_hold_xmodem: bool) -> io::Result<Running> {

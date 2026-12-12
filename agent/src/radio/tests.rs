@@ -10,7 +10,7 @@ use super::images::{Firmware, Image};
 use super::simulator::{Chip, Flash, RCP_VERSION};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
-use super::{flashing, flow_choice, guard_upload, resolve_flow, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, State, FLASHING};
+use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
 use crate::update::Update;
 
 fn payload(firmware: Firmware) -> Payload {
@@ -234,6 +234,42 @@ fn the_bridge_opens_for_a_hand_flash_only_when_the_agent_cannot_recover_the_radi
     assert_eq!(coordinator.bridge_kind(&state(&ncp, None)), Some(BridgeKind::Coordinator));
     assert_eq!(coordinator.bridge_kind(&state(&ncp, Some(Mode::ZigbeeCoordinator))), None);
     assert_eq!(radio(Mode::Off, &[]).bridge_kind(&state(&ncp, None)), None);
+}
+
+#[test]
+fn otbr_agent_gets_hardware_flow_control_only_when_the_file_says_hardware() {
+    assert!(border_router_flow(Some("hardware\n")));
+    for setting in [None, Some("none\n"), Some(""), Some("auto")] {
+        assert!(!border_router_flow(setting), "{setting:?}");
+    }
+}
+
+#[test]
+fn the_border_router_runs_only_in_thread_mode_on_a_running_rcp_and_never_beside_a_job() {
+    let rcp = Some(Running::Spinel(RCP_VERSION.into()));
+    let ncp = Some(Running::Ezsp(ncp_info(Some(FlowControl::Hardware))));
+    let bootloader = Some(Running::Bootloader("1.12.00".into()));
+    let state = |running: &Option<Running>| State { running: running.clone(), ..Default::default() };
+    let thread = radio(Mode::Thread, &[Firmware::OpenThreadRcp, Firmware::ZigbeeNcp]);
+    assert_eq!(thread.service(&state(&rcp)), Some(Service::BorderRouter));
+    for running in [&ncp, &Some(Running::Silent), &None] {
+        assert_eq!(thread.service(&state(running)), None, "{running:?}");
+    }
+    assert_eq!(thread.service(&state(&bootloader)), Some(Service::Bridge(BridgeKind::Recovery)));
+    let marked = State { marker: Some(Mode::Thread), ..state(&bootloader) };
+    assert_eq!(thread.service(&marked), None);
+    for blocked in [
+        State { busy: true, ..state(&rcp) },
+        State { job: Some(super::Job::Switch(Mode::ZigbeeCoordinator)), ..state(&rcp) },
+        State { job: Some(super::Job::Update), ..state(&rcp) },
+        State { reprobe: true, ..state(&rcp) },
+        State { marker: Some(Mode::Thread), ..state(&rcp) },
+    ] {
+        assert_eq!(thread.service(&blocked), None);
+    }
+    for mode in [Mode::Off, Mode::ZigbeeCoordinator, Mode::ZigbeeRouter] {
+        assert_ne!(radio(mode, &[Firmware::OpenThreadRcp]).service(&state(&rcp)), Some(Service::BorderRouter), "{mode:?}");
+    }
 }
 
 #[test]

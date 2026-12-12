@@ -122,6 +122,7 @@ PR #9 was closed because WebKit became the conservative fallback engine; its pat
 | Source | What it does | Status | Missing |
 |---|---|---|---|
 | `buildroot/external.mk`: `ENABLE_WPE_PLATFORM*` options and `WPEWEBKIT_TARGET_CONFIGURE` dependencies | Builds WPE WebKit with the WPEPlatform DRM backend. | not sent | a Buildroot option and patch; dependencies include `xkeyboard-config`, without which the browser crashed at start ([performance](performance.md)), today selected in our defconfig; Signed-off-by |
+| `buildroot/package/ot-br-posix` | Buildroot has no OpenThread Border Router package; ours builds `otbr-agent` and `ot-ctl` from a pinned commit with its submodules. | not sent | a generic package with options for the features instead of our fixed set, `DEVELOPERS` entry, `check-package`, test in `support/testing`; Signed-off-by |
 | `buildroot/external.mk`: `-mno-outline-atomics` | Faster atomics on the Cortex-A35. | not for upstream: tuning for our CPU | |
 | `buildroot/board/wallview/*.fragment`, `post-build.sh`, `inittab-arm.sh` | BusyBox options and root file system changes. | not for upstream: product configuration | |
 

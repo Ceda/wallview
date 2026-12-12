@@ -41,6 +41,7 @@ When the coordinator bridge opens `ttyS5`, the agent decides from `/data/wallvie
 - While a host is connected, the bridge turns CRTSCTS off again when CTS stays deasserted for 1 s or when the radio prints `begin upload` (the Gecko bootloader uses no flow control and does not drive its RTS pin), and logs why. Changing the line settings of the PX30's DesignWare UART mid-session may clear its FIFOs, so a few bytes can be lost at that moment; ASH and XMODEM retry them. It stays off until the bridge opens again, so a flash by hand through the coordinator bridge does not stall; writing `none` to the file before such a flash (step 1 below) avoids even the 1 s wait.
 - In every case the agent raises RTS when it opens the port, so a hardware flow control image can transmit without CRTSCTS too.
 - The recovery bridge, the probes and the agent's own flash always run without flow control.
+- The same file governs `otbr-agent` in Radio mode Thread: only `hardware` adds `uart-flow-control` to its radio URL. An RCP cannot report its flow control, so there is no automatic choice for it, and `otbr-agent` gets no CTS check or release ([Thread border router](radio-modes.md#thread-border-router)).
 
 Way back from the automatic choice:
 - Write `none` to `/data/wallview/radio-flow-control`, then set Radio mode to Off and to Zigbee coordinator again: the file is read only when the bridge opens.

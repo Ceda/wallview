@@ -1,0 +1,374 @@
+import asyncio
+import base64
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tty
+import urllib.error
+import urllib.request
+import zlib
+
+from aioesphomeapi import APIClient
+
+AGENT = sys.argv[1]
+OTBR = sys.argv[2]
+RCP = sys.argv[3]
+WORK = sys.argv[4]
+IMAGES = os.path.join(WORK, "radio")
+SERIAL = os.path.join(WORK, "radio-tty")
+AGENT_LOG = os.path.join(WORK, "agent.log")
+TOOLS = os.path.join(WORK, "bin")
+BOOT_LOG = os.path.join(WORK, "wallview-boot.log")
+NO_REBOOT = "/run/wallview/no-reboot"
+MODE_FILE = "/data/wallview/radio-mode"
+FLASH_FILE = "/data/wallview/radio-flash"
+THREAD_DATA = "/data/wallview/thread"
+REST = "http://127.0.0.1:8081"
+IPV6_CONF = "/proc/sys/net/ipv6/conf"
+ZERO = base64.b64encode(bytes(32)).decode()
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f": {detail}"), flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as file:
+            return file.read().strip()
+    except FileNotFoundError:
+        return None
+
+
+def gbl_tag(identifier, value):
+    return struct.pack("<II", identifier, len(value)) + value
+
+
+def build_image(metadata):
+    code = bytearray(b"\xa5" * 4000)
+    code[0:8] = struct.pack("<II", 0x20001000, 0x4E9D)
+    data = gbl_tag(0x03A617EB, struct.pack("<II", 0x03000000, 0))
+    data += gbl_tag(0xF40A0AF4, bytes(28))
+    data += gbl_tag(0xF60808F6, json.dumps(metadata).encode())
+    data += gbl_tag(0xFE0101FE, struct.pack("<I", 0x4000) + bytes(code))
+    data += struct.pack("<II", 0xFC0404FC, 4)
+    return data + struct.pack("<I", zlib.crc32(data))
+
+
+def write_tool(name, body):
+    path = os.path.join(TOOLS, name)
+    with open(path, "w") as file:
+        file.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+
+
+def prepare():
+    os.makedirs(TOOLS)
+    write_tool("wallview-boot", f"""echo "$*" >> {BOOT_LOG}
+case "$1" in
+hold) mkdir -p /run/wallview; echo $(($(cut -d. -f1 /proc/uptime) + $2)) > {NO_REBOOT} ;;
+release) rm -f {NO_REBOOT} ;;
+esac
+""")
+    write_tool("reboot", "exit 0\n")
+    write_tool("wallview-log", "exit 0\n")
+    os.makedirs(IMAGES)
+    sums = []
+    for name, metadata in [
+        ("nspanel_pro_zigbee_ncp_test.gbl", {"metadata_version": 1, "fw_type": "zigbee_ncp", "ezsp_version": "9.1.1.2", "baudrate": 115200}),
+        ("nspanel_pro_openthread_rcp_test.gbl", {"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200}),
+    ]:
+        image = build_image(metadata)
+        with open(os.path.join(IMAGES, name), "wb") as file:
+            file.write(image)
+        sums.append(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
+    with open(os.path.join(IMAGES, "SHA256SUMS"), "w") as file:
+        file.writelines(sums)
+    with open(MODE_FILE, "w") as file:
+        file.write("thread\n")
+
+
+class SimulatedRcp:
+    def __init__(self):
+        self.master, self.slave = os.openpty()
+        tty.setraw(self.slave)
+        os.symlink(os.ttyname(self.slave), SERIAL)
+        self.process = None
+        self.starts = 0
+        self.running = True
+        self.lock = threading.Lock()
+        self.spawn()
+        threading.Thread(target=self.to_rcp, daemon=True).start()
+        threading.Thread(target=self.from_rcp, daemon=True).start()
+
+    def spawn(self):
+        with self.lock:
+            self.process = subprocess.Popen([RCP, "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            self.starts += 1
+
+    def alive(self):
+        with self.lock:
+            return self.process
+
+    def to_rcp(self):
+        while self.running:
+            ready, _, _ = select.select([self.master], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                data = os.read(self.master, 4096)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    time.sleep(0.05)
+                    continue
+                raise
+            try:
+                self.alive().stdin.write(data)
+            except (BrokenPipeError, OSError):
+                pass
+
+    def from_rcp(self):
+        while self.running:
+            process = self.alive()
+            data = process.stdout.read1(4096) if hasattr(process.stdout, "read1") else os.read(process.stdout.fileno(), 4096)
+            if not data:
+                process.wait()
+                if self.running:
+                    self.spawn()
+                continue
+            os.write(self.master, data)
+
+    def stop(self):
+        self.running = False
+        process = self.alive()
+        process.kill()
+        process.wait()
+
+
+def children(parent, name):
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as file:
+                stat = file.read()
+        except OSError:
+            continue
+        comm = stat[stat.index("(") + 1 : stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2 :].split()
+        if comm == name and fields[0] != "Z" and (parent is None or int(fields[1]) == parent):
+            found.append(int(entry))
+    return found
+
+
+def otbr_processes():
+    return children(None, "otbr-agent")
+
+
+def rest(method, path, body=None, accept="application/json"):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(REST + path, data=data, method=method, headers={"Accept": accept, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+    except OSError:
+        return None, ""
+
+
+def node_state():
+    status, body = rest("GET", "/node/state")
+    if status != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return body.strip()
+
+
+def uart_locked():
+    descriptor = os.open(SERIAL, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def ipv6(setting):
+    return read(f"{IPV6_CONF}/{setting}")
+
+
+def log_text():
+    return read(AGENT_LOG) or ""
+
+
+class HomeAssistant:
+    def __init__(self, api, entities):
+        self.api = api
+        self.entities = {entity.object_id: entity for entity in entities}
+        self.keys = {entity.object_id: entity.key for entity in entities}
+        self.states = {}
+        api.subscribe_states(self.received)
+
+    def received(self, state):
+        self.states[state.key] = state
+
+    def value(self, object_id):
+        state = self.states.get(self.keys[object_id])
+        return None if state is None else state.state
+
+    def summary(self):
+        names = ["radio_mode", "radio_status", "radio_running_firmware", "radio_last_error"]
+        return "; ".join(f"{name}={self.value(name)!r}" for name in names)
+
+
+async def until(name, condition, timeout=10.0, detail=lambda: ""):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    check(name, condition(), detail())
+
+
+async def connect():
+    api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
+    await api.connect(login=True)
+    entities, _ = await api.list_entities_services()
+    return api, HomeAssistant(api, entities)
+
+
+def start_agent():
+    environment = dict(
+        os.environ,
+        WALLVIEW_RADIO_SERIAL=SERIAL,
+        WALLVIEW_RADIO_IMAGES=IMAGES,
+        WALLVIEW_OTBR_AGENT=OTBR,
+        PATH=TOOLS + os.pathsep + os.environ.get("PATH", ""),
+    )
+    with open(AGENT_LOG, "a") as log:
+        agent = subprocess.Popen([AGENT], env=environment, stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(50):
+        time.sleep(0.2)
+        try:
+            socket.create_connection(("127.0.0.1", 6053), timeout=1).close()
+            break
+        except OSError:
+            pass
+    return agent
+
+
+async def first_run(agent):
+    api, home_assistant = await connect()
+    options = home_assistant.entities["radio_mode"].options
+    check("the select offers Thread when otbr-agent and the RCP image are present", options == ["Off", "Zigbee coordinator", "Thread"], options)
+    await until("the probe finds the OpenThread RCP", lambda: "OpenThread RCP" in (home_assistant.value("radio_running_firmware") or ""), 20, home_assistant.summary)
+    await until("the agent starts otbr-agent as its child in Thread mode", lambda: len(children(agent.pid, "otbr-agent")) == 1, 20, otbr_processes)
+    await until("Radio status says Ready while otbr-agent runs", lambda: home_assistant.value("radio_status") == "Ready", 10, home_assistant.summary)
+    await until("the REST API answers on port 8081", lambda: node_state() is not None, 30, lambda: rest("GET", "/node/state"))
+    check("IPv6 is enabled with forwarding while Thread runs", ipv6("all/disable_ipv6") == "0" and ipv6("all/forwarding") == "1", (ipv6("all/disable_ipv6"), ipv6("all/forwarding")))
+    check("the backbone accepts router advertisements while forwarding", ipv6("wlan0/accept_ra") == "2" and ipv6("wlan0/accept_ra_rt_info_max_plen") == "64", (ipv6("wlan0/accept_ra"), ipv6("wlan0/accept_ra_rt_info_max_plen")))
+    check("otbr-agent holds the exclusive lock on the radio UART", uart_locked())
+    check("the Thread data directory is private", oct(os.stat(THREAD_DATA).st_mode & 0o777) == "0o700", oct(os.stat(THREAD_DATA).st_mode))
+
+    status, _ = rest("GET", "/node/dataset/active", accept="text/plain")
+    check("a new border router has no active dataset", status == 204, status)
+    status, body = rest("PUT", "/node/dataset/active", {"NetworkName": "ha-thread-e2e", "Channel": 15})
+    check("Home Assistant's OTBR flow can create the active dataset", status in (200, 201), (status, body))
+    status, body = rest("PUT", "/node/state", "enable")
+    check("Home Assistant's OTBR flow can enable Thread", status in (200, 204), (status, body))
+    await until("the border router forms the network and becomes leader", lambda: node_state() == "leader", 60, node_state)
+    status, dataset = rest("GET", "/node/dataset/active", accept="text/plain")
+    check("the active dataset reads back as TLVs", status == 200 and len(dataset.strip()) > 40, (status, dataset))
+    status, border_agent = rest("GET", "/node/ba-id")
+    check("the border agent id reads back", status == 200 and len(json.loads(border_agent)) == 32, (status, border_agent))
+
+    log_mark = len(log_text())
+    api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
+    await until("selecting Zigbee coordinator only marks it pending", lambda: (home_assistant.value("radio_status") or "").startswith("Press Apply radio mode"), 10, home_assistant.summary)
+    check("otbr-agent keeps running while the mode is only pending", len(otbr_processes()) == 1, otbr_processes())
+    api.button_command(home_assistant.keys["apply_radio_mode"])
+    await until("Apply stops otbr-agent", lambda: not otbr_processes(), 15, otbr_processes)
+    await until("the flash attempt ends with an error from the simulated RCP", lambda: bool(home_assistant.value("radio_last_error")), 120, home_assistant.summary)
+    after = log_text()[log_mark:]
+    stopped = after.find("otbr-agent stopped")
+    flashing = min([index for index in (after.find("Starting the radio bootloader"), after.find("radio: installing"), after.find("radio: running")) if index >= 0], default=-1)
+    check("otbr-agent had exited before the agent touched the radio", stopped >= 0 and flashing > stopped, (stopped, flashing))
+    check("the mode stays Thread and no marker is left after the refused flash", read(MODE_FILE) == "thread" and not os.path.exists(FLASH_FILE), (read(MODE_FILE), os.path.exists(FLASH_FILE)))
+    await until("otbr-agent starts again after the job", lambda: len(children(agent.pid, "otbr-agent")) == 1, 30, otbr_processes)
+    await until("the network comes back from the stored settings", lambda: node_state() == "leader", 60, node_state)
+    check("the active dataset is the same after the restart", rest("GET", "/node/dataset/active", accept="text/plain")[1] == dataset)
+    await api.disconnect()
+    return dataset
+
+
+async def second_run(agent, dataset):
+    api, home_assistant = await connect()
+    await until("after an agent restart otbr-agent runs again", lambda: len(children(agent.pid, "otbr-agent")) == 1, 30, otbr_processes)
+    await until("the network comes back after an agent restart", lambda: node_state() == "leader", 60, node_state)
+    check("the dataset survives an agent restart", rest("GET", "/node/dataset/active", accept="text/plain")[1] == dataset)
+
+    api.select_command(home_assistant.keys["radio_mode"], "Off")
+    await until("Off stops otbr-agent", lambda: not otbr_processes(), 15, otbr_processes)
+    await until("Off is stored", lambda: read(MODE_FILE) == "off", 5, lambda: read(MODE_FILE))
+    check("IPv6 is disabled again without Thread", ipv6("all/disable_ipv6") == "1" and ipv6("default/disable_ipv6") == "1" and ipv6("all/forwarding") == "0", (ipv6("all/disable_ipv6"), ipv6("default/disable_ipv6"), ipv6("all/forwarding")))
+    check("the radio UART is free without Thread", not uart_locked())
+
+    api.select_command(home_assistant.keys["radio_mode"], "Thread")
+    await until("selecting Thread with the RCP running applies at once", lambda: read(MODE_FILE) == "thread", 5, lambda: read(MODE_FILE))
+    await until("otbr-agent starts again", lambda: len(children(agent.pid, "otbr-agent")) == 1, 30, otbr_processes)
+    await until("the network comes back", lambda: node_state() == "leader", 60, node_state)
+    await api.disconnect()
+
+
+def main():
+    prepare()
+    rcp = SimulatedRcp()
+    try:
+        agent = start_agent()
+        try:
+            dataset = asyncio.run(first_run(agent))
+        finally:
+            agent.send_signal(signal.SIGKILL)
+            agent.wait(10)
+        deadline = time.monotonic() + 15
+        while otbr_processes() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        check("otbr-agent stops when the agent is killed", not otbr_processes(), otbr_processes())
+        for pid in otbr_processes():
+            os.kill(pid, signal.SIGKILL)
+
+        agent = start_agent()
+        try:
+            asyncio.run(second_run(agent, dataset))
+        finally:
+            agent.terminate()
+            agent.wait(20)
+        deadline = time.monotonic() + 15
+        while otbr_processes() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        check("otbr-agent stops with the agent", not otbr_processes(), otbr_processes())
+        for pid in otbr_processes():
+            os.kill(pid, signal.SIGKILL)
+    finally:
+        rcp.stop()
+    sys.exit(0 if results and all(results) else 1)
+
+
+main()
