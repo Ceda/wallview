@@ -12,12 +12,17 @@ const HIGH_PASS_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const CAPTURE_TO_OUTPUT: f64 = 1.0 / 65_536.0;
 const FULL_SCALE: f64 = 32_768.0;
 
+pub type Meter = Box<dyn FnMut(f64) + Send>;
+
 pub struct Conditioner {
     settle: usize,
     high_pass: Biquad,
     pending: Vec<u8>,
     partial: Vec<u8>,
     echo: Option<EchoPath>,
+    meter: Option<Meter>,
+    metered_sum: f64,
+    metered_samples: usize,
 }
 
 pub fn high_pass() -> Biquad {
@@ -31,7 +36,24 @@ fn emit(pending: &mut Vec<u8>, output: f32, factor: f32) {
 
 impl Conditioner {
     pub fn new() -> Self {
-        Conditioner { settle: SETTLE_SAMPLES, high_pass: high_pass(), pending: Vec::new(), partial: Vec::new(), echo: None }
+        Conditioner { settle: SETTLE_SAMPLES, high_pass: high_pass(), pending: Vec::new(), partial: Vec::new(), echo: None, meter: None, metered_sum: 0.0, metered_samples: 0 }
+    }
+
+    pub fn metered(self, meter: Meter) -> Self {
+        Conditioner { meter: Some(meter), ..self }
+    }
+
+    fn measure(&mut self, output: f64) {
+        let Some(meter) = &mut self.meter else {
+            return;
+        };
+        self.metered_sum += output * output;
+        self.metered_samples += 1;
+        if self.metered_samples == CHUNK_SAMPLES {
+            meter(self.metered_sum / CHUNK_SAMPLES as f64);
+            self.metered_sum = 0.0;
+            self.metered_samples = 0;
+        }
     }
 
     pub fn with_echo(echo: EchoPath) -> Self {
@@ -53,11 +75,13 @@ impl Conditioner {
         for frame in frames.chunks_exact(frame_bytes) {
             let offset = MICROPHONE_CHANNEL * CAPTURE_SAMPLE_BYTES;
             let input = i32::from_le_bytes([frame[offset], frame[offset + 1], frame[offset + 2], frame[offset + 3]]) as f64 * CAPTURE_TO_OUTPUT;
-            let output = self.high_pass.run(input) as f32;
+            let filtered = self.high_pass.run(input);
             if self.settle > 0 {
                 self.settle -= 1;
                 continue;
             }
+            self.measure(filtered);
+            let output = filtered as f32;
             match self.echo {
                 None => emit(&mut self.pending, output, factor),
                 Some(_) => normalised.push(output / FULL_SCALE as f32),
@@ -137,6 +161,24 @@ mod tests {
         let plain = Conditioner::new().push(&data, 12);
         let mut echo = Conditioner::with_echo(EchoPath::new(Preset::Balanced, SharedLoopback::default(), Vec::new()));
         assert_eq!(echo.push(&data, 12), plain);
+    }
+
+    #[test]
+    fn the_meter_reads_each_block_after_settling_before_the_gain() {
+        let tone: Vec<(i16, i16)> = (0..SAMPLE_RATE as usize * 2)
+            .map(|index| (((index as f64 * 2.0 * std::f64::consts::PI * 1000.0 / SAMPLE_RATE as f64).sin() * 1000.0) as i16, 9000))
+            .collect();
+        let blocks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = blocks.clone();
+        let mut conditioner = Conditioner::new().metered(Box::new(move |mean_square| seen.lock().unwrap().push(mean_square)));
+        let data = capture(&tone);
+        let (first, second) = data.split_at(data.len() / 3 + 5);
+        conditioner.push(first, 30);
+        conditioner.push(second, 30);
+        let blocks = blocks.lock().unwrap();
+        assert_eq!(blocks.len(), (tone.len() - SETTLE_SAMPLES) / CHUNK_SAMPLES);
+        let last = *blocks.last().unwrap();
+        assert!((last / 500_000.0 - 1.0).abs() < 0.02, "{last}");
     }
 
     #[test]

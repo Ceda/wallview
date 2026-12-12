@@ -16,12 +16,13 @@ use crate::device::Device;
 use crate::esphome::message_type;
 use crate::esphome::Sender;
 use crate::media::{Claim, Download, Format};
+use crate::sound::SPEAKER_HOLD_OFF;
 
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
-use super::microphone::SETTLE_SAMPLES;
+use super::microphone::{Meter, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
 use super::wake::detector::Detection;
 use super::{Mode, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -447,12 +448,15 @@ impl Worker {
                 self.finish_run();
             }
             self.device.voice.report_session(&self.control, self.status(mode), self.pipeline.streaming());
+            self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
+            self.device.sound.tick(now);
             self.hold_speaker();
         }
         self.inbox.close();
         let unheard = self.device.voice.close_session() != self.listen_requests;
         let cut = self.pipeline.press_answered();
         self.release_devices();
+        self.device.sound.set_listening(false);
         self.report_levels();
         if let Some(run) = &mut self.run {
             run.fail("disconnected");
@@ -1130,16 +1134,16 @@ impl Worker {
     }
 
     fn manage_microphone(&mut self, now: Instant, mode: Mode) -> Vec<Action> {
-        let wanted = microphone_wanted(self.device.voice.muted(), mode, self.listener.is_some(), self.pipeline.wants_microphone());
-        let injected_for_another_mode = self.capture_mode != mode && self.capture.as_ref().is_some_and(|capture| capture.injected());
-        if !wanted || injected_for_another_mode {
+        let wanted = microphone_wanted(self.device.voice.muted(), mode, self.listener.is_some(), self.pipeline.wants_microphone(), self.device.sound.enabled());
+        let injected = self.capture.as_ref().is_some_and(|capture| capture.injected());
+        if !wanted || injected_capture_outlived(injected, self.capture_mode, mode, self.pipeline.wants_microphone()) {
             self.capture = None;
             return Vec::new();
         }
         if self.capture.is_some() {
             return Vec::new();
         }
-        if now < self.capture_retry && mode.listens_continuously() {
+        if now < self.capture_retry && (mode.listens_continuously() || !self.pipeline.wants_microphone()) {
             if !self.microphone_failed {
                 return Vec::new();
             }
@@ -1155,13 +1159,16 @@ impl Worker {
         let gate = self.device.voice.clone();
         let deliver = move |chunk: Vec<u8>| gate.muted() || chunks.microphone(generation, chunk);
         let ended = move |_: &AtomicBool| ends.post(Inbound::MicrophoneEnded(generation));
+        let (sound, speaker, metered) = (self.device.sound.clone(), self.device.media.speaker().clone(), self.device.voice.clone());
+        let meter: Meter = Box::new(move |mean_square| {
+            if !metered.muted() {
+                let now = Instant::now();
+                sound.block(now, mean_square, speaker.sounding_within(now, SPEAKER_HOLD_OFF));
+            }
+        });
         let echo_cancellation = voice.echo_cancellation();
-        let injection = match mode {
-            Mode::Button => Some(Injection::Command),
-            Mode::PanelWakeWord if self.listener.is_some() => Some(Injection::WakeWord),
-            _ => None,
-        };
-        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, deliver, ended));
+        let injection = capture_injection(mode, self.pipeline.wants_microphone(), self.listener.is_some());
+        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, deliver, ended));
         match opened {
             None => Vec::new(),
             Some(Ok(capture)) => {
@@ -1190,8 +1197,20 @@ fn muted_this_turn(muted: bool, seen: &mut u64, mutings: u64) -> bool {
     muted || std::mem::replace(seen, mutings) != mutings
 }
 
-fn microphone_wanted(muted: bool, mode: Mode, listener: bool, run_wants_it: bool) -> bool {
-    !muted && (mode == Mode::WakeWord || (mode == Mode::PanelWakeWord && listener) || run_wants_it)
+fn microphone_wanted(muted: bool, mode: Mode, listener: bool, run_wants_it: bool, sound: bool) -> bool {
+    !muted && (mode == Mode::WakeWord || (mode == Mode::PanelWakeWord && listener) || run_wants_it || sound)
+}
+
+fn capture_injection(mode: Mode, run_wants_it: bool, listener: bool) -> Option<Injection> {
+    match mode {
+        Mode::Button if run_wants_it => Some(Injection::Command),
+        Mode::PanelWakeWord if listener => Some(Injection::WakeWord),
+        _ => None,
+    }
+}
+
+fn injected_capture_outlived(injected: bool, capture_mode: Mode, mode: Mode, run_wants_it: bool) -> bool {
+    injected && (capture_mode != mode || (mode == Mode::Button && !run_wants_it))
 }
 
 pub fn play_error_tone(device: &Device) {
@@ -1265,7 +1284,7 @@ mod tests {
         let muted = muted_this_turn(voice.muted(), seen, voice.mutings());
         let mode = if muted { Mode::Off } else { mode };
         let actions = pipeline.tick(now, mode);
-        (actions, microphone_wanted(voice.muted(), mode, true, pipeline.wants_microphone()))
+        (actions, microphone_wanted(voice.muted(), mode, true, pipeline.wants_microphone(), false))
     }
 
     #[test]
@@ -1281,9 +1300,44 @@ mod tests {
             assert_eq!(turn(&mut pipeline, now + Duration::from_secs(10), &voice, &mut seen, mode), (vec![], false));
             for listener in [false, true] {
                 for run_wants_it in [false, true] {
-                    assert!(!microphone_wanted(true, mode, listener, run_wants_it));
+                    for sound in [false, true] {
+                        assert!(!microphone_wanted(true, mode, listener, run_wants_it, sound));
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_sound_sensor_keeps_the_microphone_open_in_every_mode_unless_muted() {
+        for mode in Mode::ALL {
+            assert!(microphone_wanted(false, mode, false, false, true));
+            assert!(!microphone_wanted(true, mode, false, false, true));
+        }
+        assert!(!microphone_wanted(false, Mode::Off, false, false, false));
+        assert!(!microphone_wanted(false, Mode::Button, false, false, false));
+    }
+
+    #[test]
+    fn a_capture_opened_for_the_sound_sensor_in_button_only_reads_the_microphone() {
+        for listener in [false, true] {
+            assert_eq!(capture_injection(Mode::Button, false, listener), None);
+            assert_eq!(capture_injection(Mode::Button, true, listener), Some(Injection::Command));
+            assert_eq!(capture_injection(Mode::Off, false, listener), None);
+            assert_eq!(capture_injection(Mode::WakeWord, true, listener), None);
+        }
+        assert_eq!(capture_injection(Mode::PanelWakeWord, false, true), Some(Injection::WakeWord));
+        assert_eq!(capture_injection(Mode::PanelWakeWord, false, false), None);
+    }
+
+    #[test]
+    fn an_injected_capture_closes_when_its_run_or_mode_ends() {
+        assert!(injected_capture_outlived(true, Mode::Button, Mode::Button, false));
+        assert!(!injected_capture_outlived(true, Mode::Button, Mode::Button, true));
+        assert!(injected_capture_outlived(true, Mode::PanelWakeWord, Mode::Button, true));
+        assert!(!injected_capture_outlived(true, Mode::PanelWakeWord, Mode::PanelWakeWord, false));
+        for mode in Mode::ALL {
+            assert!(!injected_capture_outlived(false, Mode::PanelWakeWord, mode, false));
         }
     }
 

@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use super::aec::Preset;
 use super::echo::{self, EchoPath, Reference, ReferenceConditioner, SharedLoopback};
 use super::measure::{self, InjectedInput};
-use super::microphone::{high_pass, Conditioner, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
+use super::microphone::{high_pass, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
 use crate::media::{Claim, Format, Speaker, Tuning};
 
 pub use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
@@ -260,6 +260,7 @@ impl Capture {
         gain: impl Fn() -> i32 + Send + 'static,
         echo_cancellation: Option<Preset>,
         injection: Option<measure::Injection>,
+        meter: Meter,
         deliver: impl Fn(Vec<u8>) -> bool + Send + 'static,
         ended: impl FnOnce(&AtomicBool) + Send + 'static,
     ) -> io::Result<Self> {
@@ -268,7 +269,7 @@ impl Capture {
             let stopping = Arc::new(AtomicBool::new(false));
             let feeding = Arc::new(AtomicBool::new(injection == measure::Injection::WakeWord));
             let input = InjectedInput::new(file, feeding.clone(), stopping.clone());
-            let reader = spawn_reader(input, Conditioner::new(), gain, deliver, ended, stopping.clone())?;
+            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, deliver, ended, stopping.clone())?;
             return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding) });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
@@ -309,7 +310,7 @@ impl Capture {
             }
         }
         let stopping = Arc::new(AtomicBool::new(false));
-        match spawn_reader(stdout, conditioner, gain, deliver, ended, stopping.clone()) {
+        match spawn_reader(stdout, conditioner.metered(meter), gain, deliver, ended, stopping.clone()) {
             Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None }),
             Err(error) => {
                 stop(&mut child);
