@@ -37,10 +37,10 @@ fn counters(file: &File) -> io::Result<Counters> {
     Ok(counters)
 }
 
-fn errors(before: &Counters, after: &Counters) -> String {
+fn errors(before: &Counters, after: &Counters, hardware_flow: bool) -> String {
+    let cts = if hardware_flow { format!("CTS changes {}, ", after.cts - before.cts) } else { String::new() };
     format!(
-        "CTS changes {}, overrun {}, buffer overrun {}, framing {}, parity {}, break {}",
-        after.cts - before.cts,
+        "{cts}overrun {}, buffer overrun {}, framing {}, parity {}, break {}",
         after.overrun - before.overrun,
         after.buf_overrun - before.buf_overrun,
         after.frame - before.frame,
@@ -78,6 +78,7 @@ fn refusal() -> Option<String> {
 
 struct HeldReset {
     held_bytes: usize,
+    early_answer: bool,
     cts_low_samples: usize,
     cts_changes: usize,
     samples: usize,
@@ -89,12 +90,15 @@ fn reset_held_back(serial: &mut Serial) -> io::Result<HeldReset> {
     set_rts(serial.file(), false)?;
     serial.discard_input();
     serial.send(&ezsp::reset_request())?;
-    let mut held = HeldReset { held_bytes: 0, cts_low_samples: 0, cts_changes: 0, samples: 0, answered: false, delay: Duration::ZERO };
+    let mut held = HeldReset { held_bytes: 0, early_answer: false, cts_low_samples: 0, cts_changes: 0, samples: 0, answered: false, delay: Duration::ZERO };
     let mut buffer = [0u8; 256];
+    let mut early = ezsp::Decoder::default();
     let mut last_cts = None;
     let deadline = Instant::now() + HELD_WAIT;
     while Instant::now() < deadline {
-        held.held_bytes += serial.receive(&mut buffer, SAMPLE)?;
+        let count = serial.receive(&mut buffer, SAMPLE)?;
+        held.held_bytes += count;
+        held.early_answer |= early.push(&buffer[..count]).contains(&ezsp::Frame::ResetAck);
         let cts = link::clear_to_send(serial.file())?;
         held.samples += 1;
         held.cts_low_samples += usize::from(!cts);
@@ -114,8 +118,9 @@ fn reset_held_back(serial: &mut Serial) -> io::Result<HeldReset> {
 }
 
 fn echo_phase(serial: &mut Serial, hardware_flow: bool) -> io::Result<()> {
-    link::set_hardware_flow(serial.file(), hardware_flow)?;
     let name = if hardware_flow { "hardware" } else { "none" };
+    println!("echo, flow control {name}: modem lines before {}", lines(serial.file())?);
+    link::set_hardware_flow(serial.file(), hardware_flow)?;
     let before = counters(serial.file())?;
     let started = Instant::now();
     let report = ezsp::echo(serial, ECHO_ROUNDS, ezsp::MAX_ECHO)?;
@@ -123,11 +128,12 @@ fn echo_phase(serial: &mut Serial, hardware_flow: bool) -> io::Result<()> {
     let after = counters(serial.file())?;
     match report {
         Some(EchoReport { answered, wrong, lost, resets }) => println!(
-            "echo, flow control {name}: {answered}/{ECHO_ROUNDS} answered, {wrong} wrong, {lost} lost, {resets} ASH resets, {:.1} s; {}",
+            "echo, flow control {name}: {answered} answered, {wrong} wrong, {lost} lost of {} sent ({ECHO_ROUNDS} planned), {resets} ASH resets, {:.1} s; {}",
+            answered + wrong + lost,
             elapsed.as_secs_f32(),
-            errors(&before, &after)
+            errors(&before, &after, hardware_flow)
         ),
-        None => println!("echo, flow control {name}: the NCP did not answer the ASH reset; {}", errors(&before, &after)),
+        None => println!("echo, flow control {name}: the NCP did not answer the ASH reset; {}", errors(&before, &after, hardware_flow)),
     }
     Ok(())
 }
@@ -152,9 +158,10 @@ fn run() -> io::Result<bool> {
     );
     let held = reset_held_back(&mut serial)?;
     println!(
-        "ASH reset with RTS deasserted: {} bytes from the NCP in {:.1} s, CTS deasserted in {} of {} samples, {} CTS changes; after RTS asserted: reset {} in {} ms; modem lines {}",
+        "ASH reset with RTS deasserted: {} bytes from the NCP in {:.1} s{}, CTS deasserted in {} of {} samples, {} CTS changes; after RTS asserted: reset {} in {} ms; modem lines {}",
         held.held_bytes,
         HELD_WAIT.as_secs_f32(),
+        if held.early_answer { " including the reset acknowledgement" } else { "" },
         held.cts_low_samples,
         held.samples,
         held.cts_changes,

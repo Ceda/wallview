@@ -22,7 +22,11 @@ const STANDALONE_BOOTLOADER_NORMAL_MODE: u8 = 1;
 const CUSTOM_FRAME: u16 = 0x0047;
 const ECHO: u16 = 0x0081;
 const SUCCESS: u8 = 0x00;
+const XNCP_FROM: u8 = 13;
+const SL_STATUS_FROM: u8 = 14;
+const XNCP_GET_SUPPORTED_FEATURES: u16 = 0x0000;
 const XNCP_GET_FLOW_CONTROL_TYPE: u16 = 0x0004;
+const XNCP_FEATURE_FLOW_CONTROL_TYPE: u32 = 1 << 4;
 const XNCP_RESPONSE: u16 = 0x8000;
 const XNCP_SOFTWARE: u8 = 0x00;
 const XNCP_HARDWARE: u8 = 0x01;
@@ -292,32 +296,47 @@ impl<'a> Session<'a> {
         self.version(info.protocol)
     }
 
-    fn flow_control(&mut self) -> io::Result<Option<FlowControl>> {
+    fn xncp(&mut self, command: u16) -> io::Result<Option<Vec<u8>>> {
         let mut request = vec![3];
-        request.extend_from_slice(&XNCP_GET_FLOW_CONTROL_TYPE.to_le_bytes());
+        request.extend_from_slice(&command.to_le_bytes());
         request.push(SUCCESS);
-        Ok(self.command(CUSTOM_FRAME, &request)?.as_deref().and_then(flow_control_of))
+        Ok(self.command(CUSTOM_FRAME, &request)?.and_then(|response| xncp_reply(&response, self.protocol, command)))
+    }
+
+    fn flow_control(&mut self) -> io::Result<Option<FlowControl>> {
+        if self.protocol < XNCP_FROM {
+            return Ok(None);
+        }
+        let Some(features) = self.xncp(XNCP_GET_SUPPORTED_FEATURES)? else {
+            return Ok(None);
+        };
+        let [a, b, c, d, ..] = features[..] else {
+            return Ok(None);
+        };
+        if u32::from_le_bytes([a, b, c, d]) & XNCP_FEATURE_FLOW_CONTROL_TYPE == 0 {
+            return Ok(None);
+        }
+        Ok(self.xncp(XNCP_GET_FLOW_CONTROL_TYPE)?.as_deref().and_then(|reply| match reply.first() {
+            Some(&XNCP_SOFTWARE) => Some(FlowControl::Software),
+            Some(&XNCP_HARDWARE) => Some(FlowControl::Hardware),
+            _ => None,
+        }))
     }
 }
 
-fn flow_control_of(response: &[u8]) -> Option<FlowControl> {
-    let [status, length, reply @ ..] = response else {
-        return None;
-    };
-    if *status != SUCCESS || *length as usize != reply.len() {
+fn xncp_reply(response: &[u8], protocol: u8, command: u16) -> Option<Vec<u8>> {
+    let status_size = if protocol >= SL_STATUS_FROM { 4 } else { 1 };
+    if response.len() < status_size + 1 || response[..status_size].iter().any(|&byte| byte != SUCCESS) {
         return None;
     }
-    let [low, high, xncp_status, kind, ..] = reply else {
-        return None;
-    };
-    if u16::from_le_bytes([*low, *high]) != XNCP_GET_FLOW_CONTROL_TYPE | XNCP_RESPONSE || *xncp_status != SUCCESS {
+    let (length, reply) = (response[status_size] as usize, &response[status_size + 1..]);
+    if length != reply.len() || reply.len() < 3 {
         return None;
     }
-    match *kind {
-        XNCP_SOFTWARE => Some(FlowControl::Software),
-        XNCP_HARDWARE => Some(FlowControl::Hardware),
-        _ => None,
+    if u16::from_le_bytes([reply[0], reply[1]]) != command | XNCP_RESPONSE || reply[2] != SUCCESS {
+        return None;
     }
+    Some(reply[3..].to_vec())
 }
 
 pub fn probe(link: &mut dyn Link) -> io::Result<Option<Info>> {
@@ -422,14 +441,17 @@ mod tests {
     }
 
     #[test]
-    fn xncp_flow_control_answers_are_read_strictly() {
-        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x01]), Some(FlowControl::Hardware));
-        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x00]), Some(FlowControl::Software));
-        assert_eq!(flow_control_of(&[0x70, 0x00]), None);
-        assert_eq!(flow_control_of(&[0x00, 0x04, 0xFF, 0xFF, 0x00, 0x01]), None);
-        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x2D, 0x01]), None);
-        assert_eq!(flow_control_of(&[0x00, 0x05, 0x04, 0x80, 0x00, 0x01]), None);
-        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x02]), None);
+    fn xncp_replies_are_read_with_the_status_width_of_the_protocol() {
+        let flow = XNCP_GET_FLOW_CONTROL_TYPE;
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x00, 0x01], 19, flow), Some(vec![0x01]));
+        assert_eq!(xncp_reply(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x00], 13, flow), Some(vec![0x00]));
+        assert_eq!(xncp_reply(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x00, 0x01], 13, flow), None);
+        assert_eq!(xncp_reply(&[0x70, 0, 0, 0, 0x00], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0xFF, 0xFF, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x2D, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x05, 0x04, 0x80, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x07, 0x00, 0x80, 0x00, 0x10, 0, 0, 0], 19, XNCP_GET_SUPPORTED_FEATURES), Some(vec![0x10, 0, 0, 0]));
     }
 
     #[test]

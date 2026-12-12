@@ -282,9 +282,10 @@ impl Chip {
                 self.ncp_send(&response);
             }
             0x0047 => {
-                match self.faults.ncp_flow_control {
-                    Some(kind) => response.extend_from_slice(&[0x00, 0x04, 0x04, 0x80, 0x00, kind]),
-                    None => response.extend_from_slice(&[0x70, 0x00]),
+                match (self.faults.ncp_flow_control, parameters) {
+                    (Some(_), [3, 0x00, 0x00, 0x00]) => response.extend_from_slice(&[0, 0, 0, 0, 7, 0x00, 0x80, 0x00, 0x10, 0, 0, 0]),
+                    (Some(kind), [3, 0x04, 0x00, 0x00]) => response.extend_from_slice(&[0, 0, 0, 0, 4, 0x04, 0x80, 0x00, kind]),
+                    _ => response.extend_from_slice(&[0x0F, 0, 0, 0, 0]),
                 }
                 self.ncp_send(&response);
             }

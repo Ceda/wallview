@@ -918,25 +918,26 @@ impl FlowGuard {
     }
 }
 
+fn resolve_flow(choice: FlowChoice, clear_to_send: impl FnOnce() -> io::Result<bool>) -> (bool, Option<String>) {
+    match choice {
+        FlowChoice::None => (false, None),
+        FlowChoice::Hardware => (true, None),
+        FlowChoice::Automatic => match clear_to_send() {
+            Ok(true) => (true, None),
+            Ok(false) => (false, Some("the NCP uses hardware flow control but CTS is not asserted, running without".into())),
+            Err(error) => (false, Some(format!("cannot read CTS ({error}), running without flow control"))),
+        },
+    }
+}
+
 fn open_serial(kind: BridgeKind, running: Option<&Running>) -> io::Result<(File, bool)> {
     let path = link::serial_path();
     let setting = fs::read_to_string(FLOW_CONTROL_FILE).ok();
     let file = link::open_raw(&path, false)?;
-    let hardware_flow = match flow_choice(kind, setting.as_deref(), running) {
-        FlowChoice::None => false,
-        FlowChoice::Hardware => true,
-        FlowChoice::Automatic => match link::clear_to_send(&file) {
-            Ok(true) => true,
-            Ok(false) => {
-                crate::log_notice!("radio: the NCP uses hardware flow control but CTS is not asserted, running without");
-                false
-            }
-            Err(error) => {
-                crate::log_notice!("radio: cannot read CTS ({error}), running without flow control");
-                false
-            }
-        },
-    };
+    let (hardware_flow, notice) = resolve_flow(flow_choice(kind, setting.as_deref(), running), || link::clear_to_send(&file));
+    if let Some(notice) = notice {
+        crate::log_notice!("radio: {notice}");
+    }
     if hardware_flow {
         link::set_hardware_flow(&file, true)?;
     }
@@ -1045,6 +1046,10 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
     if let Some(session) = session {
         close(session);
     }
+    if flow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).hardware {
+        let _ = link::set_hardware_flow(&serial, false);
+    }
+    crate::log_info!("radio: bridge on port {BRIDGE_PORT} closed");
     Ok(())
 }
 

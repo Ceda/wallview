@@ -54,6 +54,14 @@ pub fn open_raw(path: &str, hardware_flow: bool) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(path)?;
     let fd = file.as_raw_fd();
     unsafe {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) < 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(io::ErrorKind::WouldBlock, format!("{path} is in use by another program, such as otbr-agent"))
+            } else {
+                error
+            });
+        }
         check(libc::ioctl(fd, libc::TIOCEXCL))?;
         let mut termios: libc::termios = std::mem::zeroed();
         check(libc::tcgetattr(fd, &mut termios))?;

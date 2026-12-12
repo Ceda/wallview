@@ -10,7 +10,7 @@ use super::images::{Firmware, Image};
 use super::simulator::{Chip, Flash, RCP_VERSION};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
-use super::{flashing, flow_choice, guard_upload, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, State, FLASHING};
+use super::{flashing, flow_choice, guard_upload, resolve_flow, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, State, FLASHING};
 use crate::update::Update;
 
 fn payload(firmware: Firmware) -> Payload {
@@ -409,4 +409,13 @@ fn hardware_flow_control_is_released_when_cts_stays_low_or_the_bootloader_upload
     let mut off = FlowGuard::new(false);
     assert_eq!(off.release(false, true, start), None);
     assert_eq!(off.release(false, false, start + CTS_LOST * 2), None);
+}
+
+#[test]
+fn automatic_flow_control_needs_cts_asserted_when_the_port_opens() {
+    assert_eq!(resolve_flow(FlowChoice::Automatic, || Ok(true)), (true, None));
+    assert!(matches!(resolve_flow(FlowChoice::Automatic, || Ok(false)), (false, Some(_))));
+    assert!(matches!(resolve_flow(FlowChoice::Automatic, || Err(std::io::Error::other("no modem lines"))), (false, Some(_))));
+    assert_eq!(resolve_flow(FlowChoice::Hardware, || panic!("CTS is not read for a forced setting")), (true, None));
+    assert_eq!(resolve_flow(FlowChoice::None, || panic!("CTS is not read without flow control")), (false, None));
 }

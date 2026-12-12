@@ -36,16 +36,21 @@ When the coordinator bridge opens `ttyS5`, the agent decides from `/data/wallvie
 | absent or anything else | an NCP that reports hardware flow control over Nabu Casa's XNCP extension, with CTS asserted when the bridge opens | CRTSCTS |
 | absent or anything else | any other radio, or CTS not asserted | no flow control |
 
-- The probe asks an NCP with EZSP 8 or newer for its flow control type with the XNCP command `GET_FLOW_CONTROL_TYPE` (EZSP `customFrame`, as bellows does). The project's NCP carries the XNCP extension and reports hardware; ITEAD's images do not carry it, so they run without flow control unless the file says `hardware`.
+- The probe asks an NCP with EZSP 13 or newer, as bellows does, for its XNCP features (EZSP `customFrame`, XNCP `GET_SUPPORTED_FEATURES`) and, if it lists the flow control type, for that type (`GET_FLOW_CONTROL_TYPE`). From EZSP 14 the `customFrame` status is a 4-byte `sl_status_t`. Older NCPs, such as the factory 6.10.1 (EZSP 8), get no custom frame, since some vendors use their own protocol there. The project's NCP carries the XNCP extension and reports hardware; ITEAD's 8.0.2 does not carry it, so it runs without flow control unless the file says `hardware`.
 - The CTS check guards against a line that is not driven: with CRTSCTS the UART would not send while CTS is deasserted, and the bridge would look dead. The agent logs the choice (`radio: /dev/ttyS5, flow control hardware`).
-- While a host is connected, the bridge turns CRTSCTS off again when CTS stays deasserted for 1 s or when the radio prints `begin upload` (the Gecko bootloader uses no flow control and does not drive its RTS pin), and logs why. Bytes waiting for CTS are sent then, not dropped. It stays off until the bridge opens again, so a flash by hand through the coordinator bridge does not stall; writing `none` to the file before such a flash (step 1 below) avoids even the 1 s wait.
+- While a host is connected, the bridge turns CRTSCTS off again when CTS stays deasserted for 1 s or when the radio prints `begin upload` (the Gecko bootloader uses no flow control and does not drive its RTS pin), and logs why. Changing the line settings of the PX30's DesignWare UART mid-session may clear its FIFOs, so a few bytes can be lost at that moment; ASH and XMODEM retry them. It stays off until the bridge opens again, so a flash by hand through the coordinator bridge does not stall; writing `none` to the file before such a flash (step 1 below) avoids even the 1 s wait.
 - In every case the agent raises RTS when it opens the port, so a hardware flow control image can transmit without CRTSCTS too.
 - The recovery bridge, the probes and the agent's own flash always run without flow control.
 
-`wallview-agent radio-check` measures the flow control lines against the running NCP. It refuses unless Radio mode is Off and no flash is marked, and it never enters the bootloader or writes the radio's flash; it only sends ASH resets and EZSP `version`, XNCP `GET_FLOW_CONTROL_TYPE` and `echo` commands. It prints:
+`wallview-agent radio-check` measures the flow control lines against the running NCP:
+- It refuses unless Radio mode is Off and no flash is marked.
+- It takes the same `flock` on the UART as the agent, so an agent that opens the port meanwhile fails instead of interleaving bytes. An agent without that lock (releases before it) must be stopped first.
+- It never enters the bootloader or writes the radio's flash: it only sends ASH resets and EZSP `version`, `customFrame` (XNCP `GET_SUPPORTED_FEATURES`, `GET_FLOW_CONTROL_TYPE`) and `echo` commands. Each ASH reset restarts the NCP's application.
+
+It prints:
 - the modem lines, and the version and XNCP flow control type from the probe;
-- an ASH reset sent while RTS is deasserted: an NCP that honours its CTS sends nothing until RTS is asserted again, then acknowledges the reset at once (proves host RTS to radio CTS). CTS is sampled every millisecond meanwhile; a restarting NCP releases its RTS pin, so CTS changes show that radio RTS reaches host CTS;
-- 200 EZSP `echo` round trips of 100 bytes without and with CRTSCTS, with the UART's overrun, framing and CTS counters (`TIOCGICOUNT`) for each.
+- an ASH reset sent while RTS is deasserted: an NCP that honours its CTS sends nothing until RTS is asserted again, then acknowledges the reset at once, which proves that host RTS reaches radio CTS. CTS is sampled every millisecond meanwhile. A restarting NCP releases its RTS pin and the host's CTS pin has no pull, so CTS changes are only consistent with radio RTS reaching host CTS, and no changes do not disprove it;
+- 200 EZSP `echo` round trips of 100 bytes without and with CRTSCTS, with the UART's overrun and framing counters (`TIOCGICOUNT`), and the CTS change count with CRTSCTS (without it the kernel does not count them). One frame is in flight at a time, which the NCP's 128-byte receive buffer always takes, so the radio never needs to stop the host: a clean run with CRTSCTS shows that it breaks nothing, not that backpressure works.
 
 ## Procedure
 
