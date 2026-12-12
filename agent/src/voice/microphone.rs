@@ -39,7 +39,6 @@ impl Conditioner {
         Conditioner { settle: SETTLE_SAMPLES, high_pass: high_pass(), pending: Vec::new(), partial: Vec::new(), echo: None, meter: None, metered_sum: 0.0, metered_samples: 0 }
     }
 
-    #[allow(dead_code)]
     pub fn metered(self, meter: Meter) -> Self {
         Conditioner { meter: Some(meter), ..self }
     }

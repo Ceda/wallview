@@ -185,6 +185,13 @@ async def run():
     await never("in Button only the sound sensor keeps its microphone", lambda: captures() != capture, 2.0, describe)
     check("the sound sensor's capture leaves the test input to a Listen run", os.path.exists(f"{TEST_DIRECTORY}/input.raw"), os.listdir(TEST_DIRECTORY))
     check("the level still comes from the microphone", home_assistant.value("sound_level") == LOUD, describe())
+    sensor = home_assistant.keys["sound_sensor"]
+    api.switch_command(sensor, False)
+    await until("switching the sensor off in Button only closes the microphone", lambda: not captures(), detail=describe)
+    api.switch_command(sensor, True)
+    await until("switching the sensor on in Button only opens the microphone", lambda: len(captures()) == 1, detail=describe)
+    await until("the reopened capture measures the microphone", lambda: home_assistant.value("sound_level") == LOUD, detail=describe)
+    check("a capture opened in Button only leaves the test input to a Listen run", os.path.exists(f"{TEST_DIRECTORY}/input.raw"), os.listdir(TEST_DIRECTORY))
     os.remove(f"{TEST_DIRECTORY}/input.raw")
     api.select_command(voice_mode, "Off")
     await until("Voice assistant switches back to Off", lambda: home_assistant.value("voice_assistant") == "Off", detail=describe)
