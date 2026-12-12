@@ -105,14 +105,16 @@ impl Meter {
             self.present = Some(false);
             changed = true;
         }
-        let publish = match self.published {
-            None => true,
-            Some((shown, at)) => (level - shown).abs() >= BIG_CHANGE_DB || (level != shown && now.duration_since(at) >= SMALL_CHANGE_EVERY),
-        };
+        changed |= self.expire(now, settings);
+        let publish = changed
+            || match self.published {
+                None => true,
+                Some((shown, at)) => (level - shown).abs() >= BIG_CHANGE_DB || (level != shown && now.duration_since(at) >= SMALL_CHANGE_EVERY),
+            };
         if publish {
             self.published = Some((level, now));
         }
-        changed | publish | self.expire(now, settings)
+        changed | publish
     }
 
     fn expire(&mut self, now: Instant, settings: &Settings) -> bool {
@@ -343,6 +345,17 @@ mod tests {
         let changes = sound.changes();
         window(&sound, start + Duration::from_secs(33), -76.0);
         assert_eq!(sound.changes(), changes);
+    }
+
+    #[test]
+    fn a_presence_change_publishes_the_level_that_caused_it() {
+        let sound = enabled();
+        let start = Instant::now();
+        window(&sound, start, -62.0);
+        window(&sound, start + Duration::from_secs(1), -60.0);
+        assert_eq!((sound.level(), sound.present()), (Some(-60), Some(true)));
+        window(&sound, start + Duration::from_secs(12), -61.0);
+        assert_eq!((sound.level(), sound.present()), (Some(-61), Some(false)));
     }
 
     #[test]
