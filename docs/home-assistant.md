@@ -222,7 +222,7 @@ The bridge serves one host at a time and refuses further connections while it is
 - ZHA stores the panel's IP address (`socket://<IP>:6638`), not its name, and does not follow a changed address. Give the panel a DHCP reservation. The ESPHome serial proxy (planned) removes this limitation.
 - Over Wi-Fi, a stall of several seconds makes bellows reset the ASH connection; ZHA reconnects by itself.
 
-Tested 2026-11-27 in the build VM against a pseudo terminal that answers like the panel's NCP (`WALLVIEW_RADIO_SERIAL` overrides the UART path): ASH reset answered through the bridge, a second host refused while the first is connected and accepted after it left, select and sensor states with aioesphomeapi, mDNS record with `radio_type=ezsp` and `serial_number`. Not yet tested on the panel with ZHA.
+Tested 2026-11-27 in the build VM against a pseudo terminal that answers like the panel's NCP (`WALLVIEW_RADIO_SERIAL` overrides the UART path): ASH reset answered through the bridge, a second host refused while the first is connected and accepted after it left, select and sensor states with aioesphomeapi, mDNS record with `radio_type=ezsp` and `serial_number`. On 2026-12-12 bellows and zigpy (`ControllerApplication.probe`, the call ZHA's setup makes) reached the panel's NCP through the bridge with and without host flow control ([test log](test-log.md)); not yet tested with Home Assistant's own ZHA or a Zigbee network.
 
 ## Bluetooth proxy
 

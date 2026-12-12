@@ -200,3 +200,19 @@ ITEAD's `ncp-uart-hw_nspanelpro86-120_v8.0.2.0.gbl` (from the owner's own Androi
   - **Later boot path:** `installed from /data/wallview/bluetooth`, `RTL: fw version 0xaa897e1b`, controller back.
   - **No firmware path:** state `none`, `cannot be read`, `Bluetooth stays off`, no controller.
   - **Way back:** `not found`, no controller, two loop devices, `vendor` hash unchanged, voice `off`, Bluetooth proxy switch `on`, dev81.
+
+## 2026-12-12 – panel 2: Zigbee host flow control on the EmberZNet 9.1.1.2 NCP (#323, PR #324)
+
+Agent from PR #324 (head `3ebb2d35`, release, Lima VM) copied to `/tmp` and run under the panel lock with the stock agent stopped; nothing installed, no reboot, no flash, no bootloader, no network formed. Only `/data/wallview/radio-mode`, `/data/wallview/radio-flow-control` and the RAM changed, and both files were restored.
+
+- **Pins:** UART5 TX, RX, CTS and RTS (gpio3-1, 3-2, 3-3, 3-5) belong to `ff178000.serial` in `pinmux-pins`.
+- **`wallview-agent radio-check`** (Radio mode Off): modem lines RTS CTS DTR; EmberZNet 9.1.1.0 (EZSP 19, the agent prints the version without the build), XNCP flow control hardware.
+  - ASH reset with RTS deasserted: no byte from the NCP in 1.5 s; CTS deasserted in 45 of 1356 samples, 2 changes (the restarting NCP). RTS asserted: reset acknowledged after 1 ms. Host RTS reaches radio CTS.
+  - 200 EZSP `echo` round trips of 100 bytes without CRTSCTS: 200 answered, none wrong or lost, 7.6 s, no overrun, framing, parity or break errors. With CRTSCTS: the same, 7.9 s, 1 CTS change.
+- **Test agent in Zigbee coordinator mode**, then from the Mac with bellows 1.3.0 and zigpy 2.5.2 over the bridge, 3 rounds each of an EZSP connect (ASH reset, `version`, XNCP features, flow control type, board info, `networkState`, `getEui64`; no `networkInit`) and `ControllerApplication.probe` (the call ZHA's setup makes):
+  - No `radio-flow-control` file: the agent logged `flow control hardware`. All rounds passed: EZSP 19, XNCP features 383 including `FLOW_CONTROL_TYPE`, `FlowControlType.HARDWARE`, board "WallView" "NSPanel Pro 86", stack 9.1.1.2, NO_NETWORK; connect 3.2 s, probe 3.6 s.
+  - `none`: logged `flow control none`, the same results.
+  - `hardware`: logged `flow control hardware`, the same results.
+  - The CTS guard never released hardware flow control; no warning or error in the agent's log.
+- **Way back:** Radio mode `off`, `radio-flow-control` removed, stock agent started, `/tmp/radio` deleted.
+- Not tested: a Zigbee network on the panel's radio (forming writes NVM3), Home Assistant's own ZHA against the panel, and backpressure (one EZSP frame is in flight at a time).
