@@ -45,7 +45,7 @@ When the coordinator bridge opens `ttyS5`, the agent decides from `/data/wallvie
 Way back from the automatic choice:
 - Write `none` to `/data/wallview/radio-flow-control`, then set Radio mode to Off and to Zigbee coordinator again: the file is read only when the bridge opens.
 - Radio mode Off closes the port and clears CRTSCTS in any case.
-- The previous slot's agent never turns CRTSCTS on by itself; it uses it only with `hardware` in the file.
+- An agent from before this change, such as the other slot right after the update that brings it, never turns CRTSCTS on by itself; it uses it only with `hardware` in the file.
 
 `wallview-agent radio-check` measures the flow control lines against the running NCP:
 - It refuses unless Radio mode is Off and no flash is marked.
