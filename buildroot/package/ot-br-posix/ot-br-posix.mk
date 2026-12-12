@@ -5,16 +5,18 @@ OT_BR_POSIX_GIT_SUBMODULES = YES
 OT_BR_POSIX_LICENSE = BSD-3-Clause, MIT, Apache-2.0 or GPL-2.0+ (mbedtls)
 OT_BR_POSIX_LICENSE_FILES = \
 	LICENSE \
+	NOTICE \
 	third_party/openthread/repo/LICENSE \
 	third_party/cJSON/repo/LICENSE \
 	third_party/cpp-httplib/repo/LICENSE \
 	third_party/openthread/repo/third_party/mbedtls/repo/LICENSE
 
 OT_BR_POSIX_CONF_OPTS = \
+	-DBUILD_SHARED_LIBS=OFF \
 	-DBUILD_TESTING=OFF \
 	-DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-	-DOTBR_VERSION= \
-	-DOT_PACKAGE_VERSION= \
+	-DOTBR_VERSION=0.3.0-76fb21d6 \
+	-DOT_PACKAGE_VERSION=ecd308b \
 	-DOTBR_VENDOR_NAME=WallView \
 	-DOTBR_PRODUCT_NAME="NSPanel Pro 86" \
 	-DOTBR_MDNS=openthread \
