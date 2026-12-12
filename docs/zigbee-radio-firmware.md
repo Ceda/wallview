@@ -25,7 +25,27 @@ Packet trace (PTI) and antenna diversity routes stay disabled. Any router or Ope
 
 ## Flow control
 
-The 8.0.2 image expects RTS/CTS. The agent reads `/data/wallview/radio-flow-control` when the bridge opens `ttyS5`: `hardware` sets CRTSCTS, anything else (or no file) runs without flow control. In both cases the agent raises RTS, so a hardware flow control image can transmit before the file is written. The Gecko bootloader uses no flow control, so the file must be absent while flashing. `px30.dtsi` muxes UART5 TX, RX, CTS and RTS.
+The 8.0.2 image and the project's own images expect RTS/CTS; the factory 6.10.1 NCP uses software flow control (XON/XOFF). `px30.dtsi` muxes UART5 TX, RX, CTS (GPIO3_A3) and RTS (GPIO3_A5), so no device tree change is needed.
+
+When the coordinator bridge opens `ttyS5`, the agent decides from `/data/wallview/radio-flow-control` and from the last probe of the radio:
+
+| File | Radio | Bridge |
+| --- | --- | --- |
+| `hardware` | any | CRTSCTS |
+| `none` | any | no flow control |
+| absent or anything else | an NCP that reports hardware flow control over Nabu Casa's XNCP extension, with CTS asserted when the bridge opens | CRTSCTS |
+| absent or anything else | any other radio, or CTS not asserted | no flow control |
+
+- The probe asks an NCP with EZSP 8 or newer for its flow control type with the XNCP command `GET_FLOW_CONTROL_TYPE` (EZSP `customFrame`, as bellows does). The project's NCP carries the XNCP extension and reports hardware; ITEAD's images do not carry it, so they run without flow control unless the file says `hardware`.
+- The CTS check guards against a line that is not driven: with CRTSCTS the UART would not send while CTS is deasserted, and the bridge would look dead. The agent logs the choice (`radio: /dev/ttyS5, flow control hardware`).
+- While a host is connected, the bridge turns CRTSCTS off again when CTS stays deasserted for 1 s or when the radio prints `begin upload` (the Gecko bootloader uses no flow control and does not drive its RTS pin), and logs why. Bytes waiting for CTS are sent then, not dropped. It stays off until the bridge opens again, so a flash by hand through the coordinator bridge does not stall; writing `none` to the file before such a flash (step 1 below) avoids even the 1 s wait.
+- In every case the agent raises RTS when it opens the port, so a hardware flow control image can transmit without CRTSCTS too.
+- The recovery bridge, the probes and the agent's own flash always run without flow control.
+
+`wallview-agent radio-check` measures the flow control lines against the running NCP. It refuses unless Radio mode is Off and no flash is marked, and it never enters the bootloader or writes the radio's flash; it only sends ASH resets and EZSP `version`, XNCP `GET_FLOW_CONTROL_TYPE` and `echo` commands. It prints:
+- the modem lines, and the version and XNCP flow control type from the probe;
+- an ASH reset sent while RTS is deasserted: an NCP that honours its CTS sends nothing until RTS is asserted again, then acknowledges the reset at once (proves host RTS to radio CTS). CTS is sampled every millisecond meanwhile; a restarting NCP releases its RTS pin, so CTS changes show that radio RTS reaches host CTS;
+- 200 EZSP `echo` round trips of 100 bytes without and with CRTSCTS, with the UART's overrun, framing and CTS counters (`TIOCGICOUNT`) for each.
 
 ## Procedure
 
@@ -35,18 +55,18 @@ Read-only checks first:
 - `/sys/kernel/debug/pinctrl/*/pinmux-pins`: the UART5 TX, RX, CTS and RTS pins belong to the serial device.
 - Manufacturing tokens (board name, EUI64) read over EZSP match an NSPanel Pro.
 
-1. Radio mode Zigbee coordinator, no host connected (ZHA and Zigbee2MQTT not using port 6638), `/data/wallview/radio-flow-control` absent.
+1. Radio mode Zigbee coordinator, no host connected (ZHA and Zigbee2MQTT not using port 6638), `none` in `/data/wallview/radio-flow-control`.
 2. Record the EZSP and stack version (`universal-silabs-flasher --device socket://<panel>:6638 probe`); the bootloader version comes from the entry test.
 3. Check the image: `universal-silabs-flasher dump-gbl-metadata --firmware <gbl>` parses it, and its CRC is valid.
 4. Flash: `universal-silabs-flasher --device socket://<panel>:6638 flash --firmware <gbl>`. It probes the application, enters the bootloader, uploads with XMODEM and runs the new application.
-5. Verify the new EZSP version at 115200, then prove re-entry: `launchStandaloneBootloader`, menu, `2` (run), probe again. Then write `hardware` to `/data/wallview/radio-flow-control`, switch Radio mode Off and on again, and verify EZSP again.
+5. Verify the new EZSP version at 115200, then prove re-entry: `launchStandaloneBootloader`, menu, `2` (run), probe again. Then remove `/data/wallview/radio-flow-control`, switch Radio mode Off and on again, check the agent's log for the flow control it chose, and verify EZSP again.
 6. Release the lock; log the result in `test-log.md`.
 
 ## Way back
 
 - **Image rejected:** a bootloader that does not accept the GBL header or tag rejects it in the first XMODEM block, before anything is erased; `run` then returns to 6.10.1.
 - **Upload interrupted:** the application area may be partly written, and Gecko Bootloader v1.12 only checks the reset vector before starting an application, so it may start a partial image. Retry the upload from the bootloader menu at once; never reset or power-cycle the panel with a partial image.
-- **New application runs but does not answer:** while the file says `hardware`, writes block when CTS is not asserted, so first remove `/data/wallview/radio-flow-control` and retry, then retry with it set. If EZSP still does not answer, the bootloader cannot be entered from software and the radio needs a confirmed reset/bootloader GPIO or SWD (panel opened). This is the residual risk of the upgrade, and its worst case needs the panel opened.
+- **New application runs but does not answer:** with CRTSCTS, writes block when CTS is not asserted, so first write `none` to `/data/wallview/radio-flow-control` and retry, then retry with `hardware`. If EZSP still does not answer, the bootloader cannot be entered from software and the radio needs a confirmed reset/bootloader GPIO or SWD (panel opened). This is the residual risk of the upgrade, and its worst case needs the panel opened.
 - **Back from a newer image:** the ITEAD 8.0.2 GBL can be flashed again from the bootloader. EmberZNet does not migrate NVM3 data backwards, so restore the network from a ZHA backup.
 - **No way back to 6.10.1:** the factory application cannot be read out without SWD, and EmberZNet does not support downgrades of its NVM3 data. The upgrade is one-way. Only images built for this board's [radio pins](#radio-pins) and proven on the panel can be left again from software: ITEAD's 8.0.2 and the project's own NCP and OpenThread RCP from `radio-firmware/manifests/`, whose bootloader re-entry was proven on 2026-11-30 (`radio-modes.md`, `test-log.md`). The project's router image is built for these pins but not flashed yet, because it could restart in a loop that only SWD ends (`radio-modes.md`). A generic Silicon Labs image uses other UART pins and would lock the radio out until SWD.
 - Network state lives in the radio's NVM3 tokens and migrates forward. Back up first in every case: `bellows backup`, manufacturing tokens and the `probe` output.

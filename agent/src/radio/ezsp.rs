@@ -19,11 +19,34 @@ const EXTENDED_FROM: u8 = 8;
 const VERSION: u16 = 0x0000;
 const LAUNCH_STANDALONE_BOOTLOADER: u16 = 0x008F;
 const STANDALONE_BOOTLOADER_NORMAL_MODE: u8 = 1;
+const CUSTOM_FRAME: u16 = 0x0047;
+const ECHO: u16 = 0x0081;
+const SUCCESS: u8 = 0x00;
+const XNCP_GET_FLOW_CONTROL_TYPE: u16 = 0x0004;
+const XNCP_RESPONSE: u16 = 0x8000;
+const XNCP_SOFTWARE: u8 = 0x00;
+const XNCP_HARDWARE: u8 = 0x01;
+pub const MAX_ECHO: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowControl {
+    Software,
+    Hardware,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
     pub protocol: u8,
     pub stack_version: String,
+    pub flow_control: Option<FlowControl>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EchoReport {
+    pub answered: usize,
+    pub wrong: usize,
+    pub lost: usize,
+    pub resets: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +109,12 @@ pub fn encode_ack(ack: u8) -> Vec<u8> {
 
 pub fn encode_control(control: u8) -> Vec<u8> {
     frame(vec![control])
+}
+
+pub fn reset_request() -> Vec<u8> {
+    let mut request = vec![CANCEL];
+    request.extend_from_slice(&encode_control(RESET));
+    request
 }
 
 #[cfg(test)]
@@ -173,9 +202,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn reset(link: &'a mut dyn Link) -> io::Result<Option<Session<'a>>> {
         link.discard_input();
-        let mut request = vec![CANCEL];
-        request.extend_from_slice(&encode_control(RESET));
-        link.send(&request)?;
+        link.send(&reset_request())?;
         let mut session = Session { link, decoder: Decoder::default(), next_frame: 0, ack: 0, sequence: 0, protocol: LEGACY_PROTOCOL };
         let deadline = Instant::now() + RESET_TIMEOUT;
         while let Some(frames) = session.frames_until(deadline)? {
@@ -246,7 +273,11 @@ impl<'a> Session<'a> {
         if response.len() < 4 {
             return Ok(None);
         }
-        Ok(Some(Info { protocol: response[0], stack_version: stack_version(u16::from_le_bytes([response[2], response[3]])) }))
+        Ok(Some(Info {
+            protocol: response[0],
+            stack_version: stack_version(u16::from_le_bytes([response[2], response[3]])),
+            flow_control: None,
+        }))
     }
 
     fn negotiate(&mut self) -> io::Result<Option<Info>> {
@@ -260,13 +291,85 @@ impl<'a> Session<'a> {
         self.protocol = info.protocol;
         self.version(info.protocol)
     }
+
+    fn flow_control(&mut self) -> io::Result<Option<FlowControl>> {
+        let mut request = vec![3];
+        request.extend_from_slice(&XNCP_GET_FLOW_CONTROL_TYPE.to_le_bytes());
+        request.push(SUCCESS);
+        Ok(self.command(CUSTOM_FRAME, &request)?.as_deref().and_then(flow_control_of))
+    }
+}
+
+fn flow_control_of(response: &[u8]) -> Option<FlowControl> {
+    let [status, length, reply @ ..] = response else {
+        return None;
+    };
+    if *status != SUCCESS || *length as usize != reply.len() {
+        return None;
+    }
+    let [low, high, xncp_status, kind, ..] = reply else {
+        return None;
+    };
+    if u16::from_le_bytes([*low, *high]) != XNCP_GET_FLOW_CONTROL_TYPE | XNCP_RESPONSE || *xncp_status != SUCCESS {
+        return None;
+    }
+    match *kind {
+        XNCP_SOFTWARE => Some(FlowControl::Software),
+        XNCP_HARDWARE => Some(FlowControl::Hardware),
+        _ => None,
+    }
 }
 
 pub fn probe(link: &mut dyn Link) -> io::Result<Option<Info>> {
     let Some(mut session) = Session::reset(link)? else {
         return Ok(None);
     };
-    session.version(LEGACY_PROTOCOL)
+    let Some(info) = session.version(LEGACY_PROTOCOL)? else {
+        return Ok(None);
+    };
+    if info.protocol < EXTENDED_FROM {
+        return Ok(Some(info));
+    }
+    session.protocol = info.protocol;
+    let flow_control = match session.version(info.protocol)? {
+        Some(_) => session.flow_control()?,
+        None => None,
+    };
+    Ok(Some(Info { flow_control, ..info }))
+}
+
+fn echo_data(round: usize, size: usize) -> Vec<u8> {
+    let mut request = vec![size as u8];
+    request.extend((0..size).map(|index| (round * 31 + index * 7) as u8));
+    request
+}
+
+pub fn echo(link: &mut dyn Link, rounds: usize, size: usize) -> io::Result<Option<EchoReport>> {
+    let size = size.min(MAX_ECHO);
+    let mut report = EchoReport::default();
+    let mut round = 0;
+    while round < rounds {
+        let Some(mut session) = Session::reset(&mut *link)? else {
+            return Ok((report.resets > 0).then_some(report));
+        };
+        report.resets += 1;
+        if session.negotiate()?.is_none() {
+            return Ok(Some(report));
+        }
+        while round < rounds {
+            let request = echo_data(round, size);
+            round += 1;
+            match session.command(ECHO, &request)? {
+                Some(response) if response == request => report.answered += 1,
+                Some(_) => report.wrong += 1,
+                None => {
+                    report.lost += 1;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(report))
 }
 
 pub fn launch_bootloader(link: &mut dyn Link) -> io::Result<Result<(), String>> {
@@ -316,6 +419,17 @@ mod tests {
         substituted.extend_from_slice(&[XON]);
         substituted.extend_from_slice(&encode_ack(1));
         assert_eq!(decoder.push(&substituted), vec![Frame::Ack(1)]);
+    }
+
+    #[test]
+    fn xncp_flow_control_answers_are_read_strictly() {
+        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x01]), Some(FlowControl::Hardware));
+        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x00]), Some(FlowControl::Software));
+        assert_eq!(flow_control_of(&[0x70, 0x00]), None);
+        assert_eq!(flow_control_of(&[0x00, 0x04, 0xFF, 0xFF, 0x00, 0x01]), None);
+        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x2D, 0x01]), None);
+        assert_eq!(flow_control_of(&[0x00, 0x05, 0x04, 0x80, 0x00, 0x01]), None);
+        assert_eq!(flow_control_of(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x02]), None);
     }
 
     #[test]

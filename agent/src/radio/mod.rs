@@ -1,4 +1,5 @@
 mod bootloader;
+mod check;
 mod ezsp;
 mod flasher;
 mod gbl;
@@ -30,6 +31,8 @@ use flasher::{Outcome, Payload, Running, Step};
 use images::{Firmware, Image};
 use link::Serial;
 
+pub use check::command as check_command;
+
 const MODE_FILE: &str = "/data/wallview/radio-mode";
 const FLOW_CONTROL_FILE: &str = "/data/wallview/radio-flow-control";
 const FLASH_FILE: &str = "/data/wallview/radio-flash";
@@ -59,6 +62,7 @@ const KEEPALIVE_INTERVAL_S: i32 = 5;
 const KEEPALIVE_COUNT: i32 = 3;
 const USER_TIMEOUT_MS: i32 = 25_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CTS_LOST: Duration = Duration::from_secs(1);
 const DO_NOT_POWER_OFF: &str = "Do not restart or power off the panel.";
 const CHECKING: &str = "Checking the radio";
 const RUN_KEY: u8 = b'2';
@@ -848,22 +852,102 @@ fn check(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn hardware_flow_control() -> bool {
-    fs::read_to_string(FLOW_CONTROL_FILE).map(|value| value.trim() == "hardware").unwrap_or(false)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FlowChoice {
+    None,
+    Hardware,
+    Automatic,
 }
 
-fn open_serial(kind: BridgeKind) -> io::Result<File> {
+fn flow_choice(kind: BridgeKind, setting: Option<&str>, running: Option<&Running>) -> FlowChoice {
+    if kind != BridgeKind::Coordinator {
+        return FlowChoice::None;
+    }
+    match setting.map(str::trim) {
+        Some("hardware") => FlowChoice::Hardware,
+        Some("none") => FlowChoice::None,
+        _ => match running {
+            Some(Running::Ezsp(info)) if info.flow_control == Some(ezsp::FlowControl::Hardware) => FlowChoice::Automatic,
+            _ => FlowChoice::None,
+        },
+    }
+}
+
+struct FlowGuard {
+    hardware: bool,
+    deasserted_since: Option<Instant>,
+}
+
+impl FlowGuard {
+    fn new(hardware: bool) -> Self {
+        FlowGuard { hardware, deasserted_since: None }
+    }
+
+    fn release(&mut self, clear_to_send: bool, bootloader: bool, now: Instant) -> Option<&'static str> {
+        if !self.hardware {
+            return None;
+        }
+        if bootloader {
+            self.hardware = false;
+            return Some("the bootloader is uploading");
+        }
+        if clear_to_send {
+            self.deasserted_since = None;
+            return None;
+        }
+        let since = *self.deasserted_since.get_or_insert(now);
+        if now.duration_since(since) < CTS_LOST {
+            return None;
+        }
+        self.hardware = false;
+        Some("CTS stayed deasserted")
+    }
+
+    fn check(&mut self, serial: &File, events: &[UploadEvent]) {
+        if !self.hardware {
+            return;
+        }
+        let clear_to_send = link::clear_to_send(serial).unwrap_or(false);
+        let Some(reason) = self.release(clear_to_send, events.contains(&UploadEvent::Began), Instant::now()) else {
+            return;
+        };
+        match link::set_hardware_flow(serial, false) {
+            Ok(()) => crate::log_notice!("radio: {reason}, hardware flow control off until the bridge opens again"),
+            Err(error) => crate::log_warning!("radio: {reason}, cannot turn hardware flow control off: {error}"),
+        }
+    }
+}
+
+fn open_serial(kind: BridgeKind, running: Option<&Running>) -> io::Result<(File, bool)> {
     let path = link::serial_path();
-    let hardware_flow = kind == BridgeKind::Coordinator && hardware_flow_control();
+    let setting = fs::read_to_string(FLOW_CONTROL_FILE).ok();
+    let file = link::open_raw(&path, false)?;
+    let hardware_flow = match flow_choice(kind, setting.as_deref(), running) {
+        FlowChoice::None => false,
+        FlowChoice::Hardware => true,
+        FlowChoice::Automatic => match link::clear_to_send(&file) {
+            Ok(true) => true,
+            Ok(false) => {
+                crate::log_notice!("radio: the NCP uses hardware flow control but CTS is not asserted, running without");
+                false
+            }
+            Err(error) => {
+                crate::log_notice!("radio: cannot read CTS ({error}), running without flow control");
+                false
+            }
+        },
+    };
+    if hardware_flow {
+        link::set_hardware_flow(&file, true)?;
+    }
     crate::log_info!("radio: {path}, flow control {}", if hardware_flow { "hardware" } else { "none" });
-    let file = link::open_raw(&path, hardware_flow)?;
     let fd = file.as_raw_fd();
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         check(flags)?;
         check(libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK))?;
     }
-    Ok(file)
+    Ok((file, hardware_flow))
 }
 
 fn flush_serial(serial: &File) {
@@ -893,7 +977,8 @@ fn set_keepalive(stream: &TcpStream) -> io::Result<()> {
 fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str, serial_number: &str) -> io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", BRIDGE_PORT))?;
     listener.set_nonblocking(true)?;
-    let serial = open_serial(kind)?;
+    let running = radio.state().running.clone();
+    let (serial, hardware_flow) = open_serial(kind, running.as_ref())?;
     let _advertisement = match kind {
         BridgeKind::Coordinator => {
             crate::log_info!("radio: Zigbee bridge on port {BRIDGE_PORT}");
@@ -904,6 +989,7 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
             None
         }
     };
+    let flow = Arc::new(Mutex::new(FlowGuard::new(hardware_flow)));
     let mut session: Option<Session> = None;
     let mut refused_logged: Vec<std::net::IpAddr> = Vec::new();
     let close = |finished: Session| {
@@ -941,7 +1027,7 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
-                match Session::start(stream, &serial, radio.clone(), kind == BridgeKind::Recovery) {
+                match Session::start(stream, &serial, radio.clone(), kind == BridgeKind::Recovery, flow.clone()) {
                     Ok(started) => {
                         crate::log_info!("radio: Zigbee host {peer} connected");
                         session = Some(started);
@@ -1032,7 +1118,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(stream: TcpStream, serial: &File, radio: Radio, recovery: bool) -> io::Result<Self> {
+    fn start(stream: TcpStream, serial: &File, radio: Radio, recovery: bool, flow: Arc<Mutex<FlowGuard>>) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -1057,10 +1143,15 @@ impl Session {
                 if let Some(hold) = hold.as_mut() {
                     hold.renew();
                 }
-                match from_serial.read(&mut buffer) {
+                let read = from_serial.read(&mut buffer);
+                let events = match &read {
+                    Ok(count) => watch.feed(&buffer[..*count]),
+                    Err(_) => Vec::new(),
+                };
+                flow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).check(&from_serial, &events);
+                match read {
                     Ok(0) => {}
                     Ok(count) => {
-                        let events = watch.feed(&buffer[..count]);
                         if !guard_upload(&uplink_radio, &events, &mut hold, &uplink_gate) {
                             break;
                         }

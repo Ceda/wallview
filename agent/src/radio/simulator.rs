@@ -40,6 +40,8 @@ pub struct Faults {
     pub launch_refused: bool,
     pub silent_application: bool,
     pub leave_after_block: Option<(usize, Option<u8>, Duration)>,
+    pub ncp_flow_control: Option<u8>,
+    pub drop_echo: Option<usize>,
 }
 
 pub struct Chip {
@@ -58,6 +60,7 @@ pub struct Chip {
     ash: ezsp::Decoder,
     hdlc: spinel::Decoder,
     ncp_frame: u8,
+    echoes: usize,
 }
 
 fn firmware_of(data: &[u8]) -> Option<Firmware> {
@@ -81,7 +84,7 @@ impl Chip {
         Chip {
             state: State::Bootloader,
             flash,
-            faults: Faults::default(),
+            faults: Faults { ncp_flow_control: Some(0x01), ..Faults::default() },
             partial_started: false,
             uploads: 0,
             menu_input: Vec::new(),
@@ -94,6 +97,7 @@ impl Chip {
             ash: ezsp::Decoder::default(),
             hdlc: spinel::Decoder::default(),
             ncp_frame: 0,
+            echoes: 0,
         }
     }
 
@@ -275,6 +279,21 @@ impl Chip {
             0x0000 => {
                 response.extend_from_slice(&[19, 2]);
                 response.extend_from_slice(&0x9112u16.to_le_bytes());
+                self.ncp_send(&response);
+            }
+            0x0047 => {
+                match self.faults.ncp_flow_control {
+                    Some(kind) => response.extend_from_slice(&[0x00, 0x04, 0x04, 0x80, 0x00, kind]),
+                    None => response.extend_from_slice(&[0x70, 0x00]),
+                }
+                self.ncp_send(&response);
+            }
+            0x0081 => {
+                self.echoes += 1;
+                if self.faults.drop_echo == Some(self.echoes) {
+                    return;
+                }
+                response.extend_from_slice(parameters);
                 self.ncp_send(&response);
             }
             0x008F if !parameters.is_empty() => {

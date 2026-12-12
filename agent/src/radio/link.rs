@@ -26,6 +26,30 @@ fn check(result: libc::c_int) -> io::Result<()> {
     }
 }
 
+pub fn set_hardware_flow(file: &File, hardware_flow: bool) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        check(libc::tcgetattr(fd, &mut termios))?;
+        if hardware_flow {
+            termios.c_cflag |= libc::CRTSCTS;
+        } else {
+            termios.c_cflag &= !libc::CRTSCTS;
+        }
+        check(libc::tcsetattr(fd, libc::TCSANOW, &termios))
+    }
+}
+
+pub fn modem_lines(file: &File) -> io::Result<libc::c_int> {
+    let mut lines: libc::c_int = 0;
+    check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCMGET, &mut lines) })?;
+    Ok(lines)
+}
+
+pub fn clear_to_send(file: &File) -> io::Result<bool> {
+    Ok(modem_lines(file)? & libc::TIOCM_CTS != 0)
+}
+
 pub fn open_raw(path: &str, hardware_flow: bool) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(path)?;
     let fd = file.as_raw_fd();
@@ -60,6 +84,10 @@ pub struct Serial {
 impl Serial {
     pub fn open() -> io::Result<Serial> {
         Ok(Serial { file: open_raw(&serial_path(), false)? })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     fn wait(&self, events: libc::c_short, timeout: Duration) -> io::Result<bool> {

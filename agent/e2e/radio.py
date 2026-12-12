@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import tty
@@ -164,6 +165,7 @@ class Chip:
         self.ash = Decoder(ash_valid)
         self.hdlc = Decoder(hdlc_valid)
         self.ncp_frame = 0
+        self.flow_control = 0x01
         threading.Thread(target=self.serve, daemon=True).start()
 
     def emit(self, data):
@@ -300,8 +302,16 @@ class Chip:
         else:
             frame_id = payload[2]
             response = bytes([sequence, 0x80, payload[2]])
+        parameters = payload[5:] if payload[2] == 0x01 else payload[3:]
         if frame_id == 0x0000:
             self.ncp_send(response + bytes([19, 2]) + struct.pack("<H", 0x9112))
+        elif frame_id == 0x0047:
+            self.ncp_send(response + bytes([0x00, 0x04, 0x04, 0x80, 0x00, self.flow_control]))
+        elif frame_id == 0x0081:
+            self.ncp_send(response + parameters)
+
+    def hardware_flow(self):
+        return bool(termios.tcgetattr(self.master)[2] & termios.CRTSCTS)
 
     def ncp_send(self, payload):
         self.emit(ash_frame(bytes([(self.ncp_frame & 7) << 4]) + randomize(payload)))
@@ -341,6 +351,12 @@ class HomeAssistant:
     def summary(self):
         names = ["radio_mode", "radio_status", "radio_running_firmware", "radio_last_error", "radio_client_connected"]
         return "; ".join(f"{name}={self.value(name)!r}" for name in names if name in self.keys)
+
+
+def log_since(offset):
+    with open(AGENT_LOG) as file:
+        file.seek(offset)
+        return file.read()
 
 
 def write_tool(name, body):
@@ -452,14 +468,31 @@ async def run(chip, image):
         except OSError:
             await asyncio.sleep(0.2)
     check("the Zigbee bridge forwards to the new firmware", connection is not None and b"\xc1\x02\x0b" in frames, connection and frames)
+    with open(AGENT_LOG) as file:
+        bridge_log = file.read()
+    check("an NCP that reports hardware flow control gets it only while CTS can be read", "cannot read CTS" in bridge_log and "flow control none" in bridge_log and not chip.hardware_flow(), bridge_log[-2000:])
     await home_assistant.until("the bridge reports the connected host", lambda: home_assistant.value("radio_client_connected") is True)
     api.select_command(home_assistant.keys["radio_mode"], "Off")
     await home_assistant.until("Off applies at once and stops the bridge", lambda: read(MODE_FILE) == "off" and home_assistant.value("radio_client_connected") is False)
     if connection:
         connection.close()
+    with open(FLOW_CONTROL_FILE, "w") as file:
+        file.write("hardware\n")
+    log_start = os.path.getsize(AGENT_LOG)
     api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
     await home_assistant.until("selecting the coordinator again needs no flash", lambda: read(MODE_FILE) == "zigbee-coordinator" and home_assistant.value("radio_status") == "Ready")
     check("still only one upload", chip.uploads == 1, chip.uploads)
+    await home_assistant.until("hardware in the flow control file sets CRTSCTS on the coordinator bridge", lambda: "flow control hardware" in log_since(log_start) and chip.hardware_flow())
+    api.select_command(home_assistant.keys["radio_mode"], "Off")
+    await home_assistant.until("Off is stored", lambda: read(MODE_FILE) == "off")
+    await asyncio.sleep(2)
+    with open(FLOW_CONTROL_FILE, "w") as file:
+        file.write("none\n")
+    log_start = os.path.getsize(AGENT_LOG)
+    api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
+    await home_assistant.until("none in the flow control file keeps CRTSCTS off", lambda: "flow control none" in log_since(log_start) and not chip.hardware_flow())
+    check("the forced setting skips the CTS check", "cannot read CTS" not in log_since(log_start), log_since(log_start))
+    os.remove(FLOW_CONTROL_FILE)
     await api.disconnect()
 
 
