@@ -8,6 +8,7 @@ from aioesphomeapi import APIClient, EntityCategory, NumberMode, VoiceAssistantT
 
 STUBS = os.environ["STUBS"]
 SETTINGS = "/data/wallview/sound"
+TEST_DIRECTORY = "/run/wallview/voice-test"
 QUIET = -75
 LOUD = -40
 results = []
@@ -173,6 +174,20 @@ async def run():
     api.switch_command(mute, False)
     await until("the unmute opens the microphone again", lambda: len(captures()) == 1, detail=describe)
     await until("the level comes back after the unmute", lambda: home_assistant.value("sound_level") == LOUD and home_assistant.value("sound_presence") is True, detail=describe)
+
+    voice_mode = home_assistant.keys["voice_assistant"]
+    capture = captures()
+    os.makedirs(TEST_DIRECTORY, exist_ok=True)
+    with open(f"{TEST_DIRECTORY}/input.raw", "wb") as file:
+        file.write(bytes(16 * 16000))
+    api.select_command(voice_mode, "Button only")
+    await until("Voice assistant switches to Button only", lambda: home_assistant.value("voice_assistant") == "Button only", detail=describe)
+    await never("in Button only the sound sensor keeps its microphone", lambda: captures() != capture, 2.0, describe)
+    check("the sound sensor's capture leaves the test input to a Listen run", os.path.exists(f"{TEST_DIRECTORY}/input.raw"), os.listdir(TEST_DIRECTORY))
+    check("the level still comes from the microphone", home_assistant.value("sound_level") == LOUD, describe())
+    os.remove(f"{TEST_DIRECTORY}/input.raw")
+    api.select_command(voice_mode, "Off")
+    await until("Voice assistant switches back to Off", lambda: home_assistant.value("voice_assistant") == "Off", detail=describe)
     await api.disconnect()
     await until("without Home Assistant the microphone closes", lambda: not captures(), detail=describe)
 

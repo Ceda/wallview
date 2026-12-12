@@ -1135,8 +1135,10 @@ impl Worker {
 
     fn manage_microphone(&mut self, now: Instant, mode: Mode) -> Vec<Action> {
         let wanted = microphone_wanted(self.device.voice.muted(), mode, self.listener.is_some(), self.pipeline.wants_microphone(), self.device.sound.enabled());
-        let injected_for_another_mode = self.capture_mode != mode && self.capture.as_ref().is_some_and(|capture| capture.injected());
-        if !wanted || injected_for_another_mode {
+        let injected = self.capture.as_ref().is_some_and(|capture| capture.injected());
+        let injected_for_another_mode = injected && self.capture_mode != mode;
+        let injected_after_its_run = injected && mode == Mode::Button && !self.pipeline.wants_microphone();
+        if !wanted || injected_for_another_mode || injected_after_its_run {
             self.capture = None;
             return Vec::new();
         }
@@ -1168,7 +1170,7 @@ impl Worker {
         });
         let echo_cancellation = voice.echo_cancellation();
         let injection = match mode {
-            Mode::Button => Some(Injection::Command),
+            Mode::Button if self.pipeline.wants_microphone() => Some(Injection::Command),
             Mode::PanelWakeWord if self.listener.is_some() => Some(Injection::WakeWord),
             _ => None,
         };

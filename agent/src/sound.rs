@@ -82,6 +82,11 @@ impl Meter {
         *self = Meter { open, ..Meter::default() };
     }
 
+    fn restart_window(&mut self) {
+        self.sum = 0.0;
+        self.blocks = 0;
+    }
+
     fn block(&mut self, now: Instant, mean_square: f64, settings: &Settings) -> bool {
         self.sum += mean_square;
         self.blocks += 1;
@@ -89,8 +94,7 @@ impl Meter {
             return false;
         }
         let level = dbfs(self.sum / self.blocks as f64);
-        self.sum = 0.0;
-        self.blocks = 0;
+        self.restart_window();
         self.level = Some(level);
         let mut changed = false;
         if level >= settings.threshold {
@@ -173,8 +177,8 @@ impl Sound {
     }
 
     pub fn set_listening(&self, listening: bool) {
-        let open = listening && self.enabled();
         let mut meter = self.shared.meter.lock().unwrap();
+        let open = listening && self.enabled();
         if meter.open == open {
             return;
         }
@@ -188,6 +192,9 @@ impl Sound {
     pub fn block(&self, now: Instant, mean_square: f64, speaker_sounding: bool) {
         let settings = self.settings();
         let mut meter = self.shared.meter.lock().unwrap();
+        if speaker_sounding {
+            meter.restart_window();
+        }
         if !meter.open || !settings.enabled || speaker_sounding {
             return;
         }
@@ -336,6 +343,18 @@ mod tests {
         let changes = sound.changes();
         window(&sound, start + Duration::from_secs(33), -76.0);
         assert_eq!(sound.changes(), changes);
+    }
+
+    #[test]
+    fn a_window_cut_by_the_speaker_starts_again_after_it() {
+        let sound = enabled();
+        let start = Instant::now();
+        for _ in 1..WINDOW_BLOCKS {
+            sound.block(start, mean_square_at(-20.0), false);
+        }
+        sound.block(start, mean_square_at(-20.0), true);
+        window(&sound, start, -80.0);
+        assert_eq!((sound.level(), sound.present()), (Some(-80), Some(false)));
     }
 
     #[test]
