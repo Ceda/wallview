@@ -22,6 +22,7 @@ const DRAG_TIMEOUT: Duration = Duration::from_secs(1);
 const RAMP_PUSH_EVERY: Duration = Duration::from_millis(200);
 pub const FADE: Duration = Duration::from_millis(400);
 pub const DARK_LUX: f64 = 1.0;
+const CLOCK_BY_DAY: f64 = 0.7;
 const BRIGHT_LUX: f64 = 300.0;
 pub const DEFAULT_MINIMUM: u32 = 5;
 pub const DEFAULT_MAXIMUM: u32 = 100;
@@ -378,7 +379,8 @@ impl State {
             return None;
         }
         if !self.settings.auto {
-            let shown = level == Level::Percent(backlight.percent(backlight.duty));
+            let present = if self.dimmed.is_some() { backlight.duty } else { self.settled_duty(backlight) };
+            let shown = level == Level::Percent(backlight.percent(present));
             return (!shown).then_some(level.duty(backlight.max_brightness));
         }
         self.end_silent_drag(now);
@@ -455,7 +457,7 @@ impl State {
         let minimum = duty_of_percent(self.settings.minimum.min(self.settings.maximum), backlight.max_brightness);
         match self.wake_duty() {
             Some(duty) if dark => duty.min(minimum),
-            Some(duty) => duty,
+            Some(duty) => ((duty as f64 * CLOCK_BY_DAY).round() as u32).max(duty.min(minimum)),
             None => minimum,
         }
     }
@@ -712,7 +714,8 @@ impl Brightness {
     }
 
     pub fn shown_duty(&self, backlight: &Backlight) -> u32 {
-        self.lock().wake_duty().unwrap_or(backlight.duty)
+        let state = self.lock();
+        state.wake_duty().unwrap_or_else(|| state.settled_duty(backlight))
     }
 
     pub fn take_wake_duty(&self) -> Option<Option<u32>> {
@@ -1266,16 +1269,28 @@ mod tests {
     }
 
     #[test]
-    fn by_day_the_clock_follows_plain_auto_and_the_wake_changes_nothing() {
+    fn by_day_the_clock_follows_auto_at_seventy_percent_of_the_brightness_to_wake_to() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
         panel.set(70);
-        assert_eq!(panel.dim(), 70);
+        assert_eq!(panel.dim(), 49);
         panel.state.clear_adjustment();
-        assert_eq!(panel.settle(), 50);
+        assert_eq!(panel.settle(), 35);
         panel.room(70);
-        assert_eq!(panel.settle(), 70);
+        assert_eq!(panel.settle(), 49);
         assert_eq!(panel.restore(), 70);
         assert!(!panel.step());
+    }
+
+    #[test]
+    fn by_day_the_clock_stays_at_the_auto_minimum_unless_the_brightness_to_wake_to_is_lower() {
+        let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.state.set_auto(false);
+        panel.set(12);
+        assert_eq!(panel.dim(), 10);
+        assert_eq!(panel.restore(), 12);
+        panel.set(5);
+        assert_eq!(panel.dim(), 5);
+        assert_eq!(panel.restore(), 5);
     }
 
     #[test]
@@ -1291,11 +1306,11 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_keeps_a_fixed_brightness_by_day_and_dims_it_in_a_dark_room() {
+    fn the_clock_takes_seventy_percent_of_a_fixed_brightness_by_day_and_the_auto_minimum_in_a_dark_room() {
         let mut panel = Panel::new(10, 80, Curve::Linear, 50);
         panel.state.set_auto(false);
         panel.set(60);
-        assert_eq!(panel.dim(), 60);
+        assert_eq!(panel.dim(), 42);
         panel.dark = true;
         assert_eq!(panel.settle(), 10);
         assert_eq!(panel.dim(), 10);
@@ -1313,8 +1328,8 @@ mod tests {
         panel.set(60);
         panel.dim();
         assert!(panel.set(40));
-        assert_eq!(panel.shown(), 60);
-        assert_eq!(panel.settle(), 40);
+        assert_eq!(panel.shown(), 42);
+        assert_eq!(panel.settle(), 28);
         assert_eq!(panel.restore(), 40);
         let mut dark = Panel::new(10, 80, Curve::Linear, 50);
         dark.dark = true;
@@ -1419,10 +1434,27 @@ mod tests {
         assert_eq!(panel.restore(), 50);
         panel.dim();
         panel.state.restored(&panel.backlight, panel.now);
+        assert_eq!(panel.state.settled_duty(&panel.backlight), duty_of_percent(50, MAX));
         assert!(panel.set(30));
         assert_eq!(panel.state.fade, None);
         assert!(!panel.step());
         assert_eq!(panel.shown(), 30);
+    }
+
+    #[test]
+    fn a_fixed_brightness_equal_to_the_percent_shown_during_a_wake_fade_still_stops_it_there() {
+        let mut panel = Panel::new(10, 80, Curve::Linear, 50);
+        panel.state.set_auto(false);
+        panel.dark = true;
+        panel.dim();
+        panel.state.restored(&panel.backlight, panel.now);
+        panel.now += FADE / 2;
+        panel.step();
+        let shown = panel.shown();
+        assert!(panel.set(shown));
+        assert_eq!(panel.state.fade, None);
+        assert!(!panel.step());
+        assert_eq!(panel.shown(), shown);
     }
 
     #[test]
