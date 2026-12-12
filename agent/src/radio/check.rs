@@ -117,7 +117,7 @@ fn reset_held_back(serial: &mut Serial) -> io::Result<HeldReset> {
     Ok(held)
 }
 
-fn echo_phase(serial: &mut Serial, hardware_flow: bool) -> io::Result<()> {
+fn echo_phase(serial: &mut Serial, hardware_flow: bool) -> io::Result<bool> {
     let name = if hardware_flow { "hardware" } else { "none" };
     println!("echo, flow control {name}: modem lines before {}", lines(serial.file())?);
     link::set_hardware_flow(serial.file(), hardware_flow)?;
@@ -127,15 +127,20 @@ fn echo_phase(serial: &mut Serial, hardware_flow: bool) -> io::Result<()> {
     let elapsed = started.elapsed();
     let after = counters(serial.file())?;
     match report {
-        Some(EchoReport { answered, wrong, lost, resets }) => println!(
-            "echo, flow control {name}: {answered} answered, {wrong} wrong, {lost} lost of {} sent ({ECHO_ROUNDS} planned), {resets} ASH resets, {:.1} s; {}",
-            answered + wrong + lost,
-            elapsed.as_secs_f32(),
-            errors(&before, &after, hardware_flow)
-        ),
-        None => println!("echo, flow control {name}: the NCP did not answer the ASH reset; {}", errors(&before, &after, hardware_flow)),
+        Some(EchoReport { answered, wrong, lost, resets }) => {
+            println!(
+                "echo, flow control {name}: {answered} answered, {wrong} wrong, {lost} lost of {} sent ({ECHO_ROUNDS} planned), {resets} ASH resets, {:.1} s; {}",
+                answered + wrong + lost,
+                elapsed.as_secs_f32(),
+                errors(&before, &after, hardware_flow)
+            );
+            Ok(answered == ECHO_ROUNDS)
+        }
+        None => {
+            println!("echo, flow control {name}: the NCP did not answer the ASH reset; {}", errors(&before, &after, hardware_flow));
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 fn run() -> io::Result<bool> {
@@ -169,12 +174,13 @@ fn run() -> io::Result<bool> {
         held.delay.as_millis(),
         lines(serial.file())?
     );
-    echo_phase(&mut serial, false)?;
-    echo_phase(&mut serial, true)?;
+    let mut passed = held.answered;
+    passed &= echo_phase(&mut serial, false)?;
+    passed &= echo_phase(&mut serial, true)?;
     link::set_hardware_flow(serial.file(), false)?;
     set_rts(serial.file(), true)?;
     println!("modem lines at the end {}", lines(serial.file())?);
-    Ok(true)
+    Ok(passed)
 }
 
 pub fn command(arguments: &[String]) -> i32 {

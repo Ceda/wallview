@@ -42,6 +42,7 @@ pub struct Faults {
     pub leave_after_block: Option<(usize, Option<u8>, Duration)>,
     pub ncp_flow_control: Option<u8>,
     pub drop_echo: Option<usize>,
+    pub drop_all_echoes: bool,
 }
 
 pub struct Chip {
@@ -291,7 +292,7 @@ impl Chip {
             }
             0x0081 => {
                 self.echoes += 1;
-                if self.faults.drop_echo == Some(self.echoes) {
+                if self.faults.drop_all_echoes || self.faults.drop_echo == Some(self.echoes) {
                     return;
                 }
                 response.extend_from_slice(parameters);

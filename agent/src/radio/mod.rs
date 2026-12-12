@@ -883,6 +883,10 @@ impl FlowGuard {
         FlowGuard { hardware, deasserted_since: None }
     }
 
+    fn session_started(&mut self) {
+        self.deasserted_since = None;
+    }
+
     fn release(&mut self, clear_to_send: bool, bootloader: bool, now: Instant) -> Option<&'static str> {
         if !self.hardware {
             return None;
@@ -913,7 +917,10 @@ impl FlowGuard {
         };
         match link::set_hardware_flow(serial, false) {
             Ok(()) => crate::log_notice!("radio: {reason}, hardware flow control off until the bridge opens again"),
-            Err(error) => crate::log_warning!("radio: {reason}, cannot turn hardware flow control off: {error}"),
+            Err(error) => {
+                self.hardware = true;
+                crate::log_warning!("radio: {reason}, cannot turn hardware flow control off: {error}");
+            }
         }
     }
 }
@@ -1134,6 +1141,7 @@ impl Session {
         let mut to_client = stream.try_clone()?;
         let mut from_client = stream.try_clone()?;
         flush_serial(serial);
+        flow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).session_started();
         let stop = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(Gate::default());
 

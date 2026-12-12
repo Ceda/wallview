@@ -24,6 +24,7 @@ const ECHO: u16 = 0x0081;
 const SUCCESS: u8 = 0x00;
 const XNCP_FROM: u8 = 13;
 const SL_STATUS_FROM: u8 = 14;
+const SILENT_RESETS: usize = 3;
 const XNCP_GET_SUPPORTED_FEATURES: u16 = 0x0000;
 const XNCP_GET_FLOW_CONTROL_TYPE: u16 = 0x0004;
 const XNCP_FEATURE_FLOW_CONTROL_TYPE: u32 = 1 << 4;
@@ -346,7 +347,7 @@ pub fn probe(link: &mut dyn Link) -> io::Result<Option<Info>> {
     let Some(info) = session.version(LEGACY_PROTOCOL)? else {
         return Ok(None);
     };
-    if info.protocol < EXTENDED_FROM {
+    if info.protocol < XNCP_FROM {
         return Ok(Some(info));
     }
     session.protocol = info.protocol;
@@ -367,6 +368,7 @@ pub fn echo(link: &mut dyn Link, rounds: usize, size: usize) -> io::Result<Optio
     let size = size.min(MAX_ECHO);
     let mut report = EchoReport::default();
     let mut round = 0;
+    let mut silent_resets = 0;
     while round < rounds {
         let Some(mut session) = Session::reset(&mut *link)? else {
             return Ok((report.resets > 0).then_some(report));
@@ -375,6 +377,7 @@ pub fn echo(link: &mut dyn Link, rounds: usize, size: usize) -> io::Result<Optio
         if session.negotiate()?.is_none() {
             return Ok(Some(report));
         }
+        let mut answered = false;
         while round < rounds {
             let request = echo_data(round, size);
             round += 1;
@@ -386,6 +389,11 @@ pub fn echo(link: &mut dyn Link, rounds: usize, size: usize) -> io::Result<Optio
                     break;
                 }
             }
+            answered = true;
+        }
+        silent_resets = if answered { 0 } else { silent_resets + 1 };
+        if silent_resets == SILENT_RESETS {
+            break;
         }
     }
     Ok(Some(report))

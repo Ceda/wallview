@@ -387,6 +387,9 @@ fn echo_rounds_survive_a_lost_answer_with_a_new_ash_reset() {
     let mut lossy = Chip::running(Firmware::ZigbeeNcp);
     lossy.faults.drop_echo = Some(2);
     assert_eq!(ezsp::echo(&mut lossy, 5, ezsp::MAX_ECHO).unwrap(), Some(EchoReport { answered: 4, wrong: 0, lost: 1, resets: 2 }));
+    let mut mute = Chip::running(Firmware::ZigbeeNcp);
+    mute.faults.drop_all_echoes = true;
+    assert_eq!(ezsp::echo(&mut mute, 200, ezsp::MAX_ECHO).unwrap(), Some(EchoReport { answered: 0, wrong: 0, lost: 3, resets: 3 }));
     let mut silent = Chip::running(Firmware::ZigbeeNcp);
     silent.faults.silent_application = true;
     assert_eq!(ezsp::echo(&mut silent, 5, ezsp::MAX_ECHO).unwrap(), None);
@@ -401,6 +404,12 @@ fn hardware_flow_control_is_released_when_cts_stays_low_or_the_bootloader_upload
     assert_eq!(guard.release(false, false, start + CTS_LOST * 2), None);
     assert!(guard.release(false, false, start + CTS_LOST * 3).is_some());
     assert_eq!(guard.release(false, true, start + CTS_LOST * 4), None);
+
+    let mut next_session = FlowGuard::new(true);
+    assert_eq!(next_session.release(false, false, start), None);
+    next_session.session_started();
+    assert_eq!(next_session.release(false, false, start + CTS_LOST * 10), None);
+    assert!(next_session.release(false, false, start + CTS_LOST * 11).is_some());
 
     let mut uploading = FlowGuard::new(true);
     assert!(uploading.release(true, true, start).is_some());

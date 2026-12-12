@@ -36,16 +36,22 @@ When the coordinator bridge opens `ttyS5`, the agent decides from `/data/wallvie
 | absent or anything else | an NCP that reports hardware flow control over Nabu Casa's XNCP extension, with CTS asserted when the bridge opens | CRTSCTS |
 | absent or anything else | any other radio, or CTS not asserted | no flow control |
 
-- The probe asks an NCP with EZSP 13 or newer, as bellows does, for its XNCP features (EZSP `customFrame`, XNCP `GET_SUPPORTED_FEATURES`) and, if it lists the flow control type, for that type (`GET_FLOW_CONTROL_TYPE`). From EZSP 14 the `customFrame` status is a 4-byte `sl_status_t`. Older NCPs, such as the factory 6.10.1 (EZSP 8), get no custom frame, since some vendors use their own protocol there. The project's NCP carries the XNCP extension and reports hardware; ITEAD's 8.0.2 does not carry it, so it runs without flow control unless the file says `hardware`.
+- The probe asks an NCP with EZSP 13 or newer, as bellows does, for its XNCP features (EZSP `customFrame`, XNCP `GET_SUPPORTED_FEATURES`) and, if it lists the flow control type, for that type (`GET_FLOW_CONTROL_TYPE`). From EZSP 14 the `customFrame` status is a 4-byte `sl_status_t`. Older NCPs, such as the factory 6.10.1 (EZSP 8), get no custom frame, since some vendors use their own protocol there. The project's NCP carries the XNCP extension and reports hardware; ITEAD's 8.0.2 is not expected to carry it (not run against a panel), so it runs without flow control unless the file says `hardware`.
 - The CTS check guards against a line that is not driven: with CRTSCTS the UART would not send while CTS is deasserted, and the bridge would look dead. The agent logs the choice (`radio: /dev/ttyS5, flow control hardware`).
 - While a host is connected, the bridge turns CRTSCTS off again when CTS stays deasserted for 1 s or when the radio prints `begin upload` (the Gecko bootloader uses no flow control and does not drive its RTS pin), and logs why. Changing the line settings of the PX30's DesignWare UART mid-session may clear its FIFOs, so a few bytes can be lost at that moment; ASH and XMODEM retry them. It stays off until the bridge opens again, so a flash by hand through the coordinator bridge does not stall; writing `none` to the file before such a flash (step 1 below) avoids even the 1 s wait.
 - In every case the agent raises RTS when it opens the port, so a hardware flow control image can transmit without CRTSCTS too.
 - The recovery bridge, the probes and the agent's own flash always run without flow control.
 
+Way back from the automatic choice:
+- Write `none` to `/data/wallview/radio-flow-control`, then set Radio mode to Off and to Zigbee coordinator again: the file is read only when the bridge opens.
+- Radio mode Off closes the port and clears CRTSCTS in any case.
+- The previous slot's agent never turns CRTSCTS on by itself; it uses it only with `hardware` in the file.
+
 `wallview-agent radio-check` measures the flow control lines against the running NCP:
 - It refuses unless Radio mode is Off and no flash is marked.
+- It exits 0 only when the reset held back by RTS was acknowledged and every echo came back unchanged, 1 on a refusal, an error or a failed measurement, and 2 with an argument.
 - It takes the same `flock` on the UART as the agent, so an agent that opens the port meanwhile fails instead of interleaving bytes. An agent without that lock (releases before it) must be stopped first.
-- It never enters the bootloader or writes the radio's flash: it only sends ASH resets and EZSP `version`, `customFrame` (XNCP `GET_SUPPORTED_FEATURES`, `GET_FLOW_CONTROL_TYPE`) and `echo` commands. Each ASH reset restarts the NCP's application.
+- It never enters the bootloader and does not write the application or the bootloader: it only sends ASH resets and EZSP `version`, `customFrame` (XNCP `GET_SUPPORTED_FEATURES`, `GET_FLOW_CONTROL_TYPE`) and `echo` commands. Each ASH reset restarts the NCP's application.
 
 It prints:
 - the modem lines, and the version and XNCP flow control type from the probe;

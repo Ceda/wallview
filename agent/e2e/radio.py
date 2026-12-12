@@ -376,6 +376,15 @@ def lines(path):
         return []
 
 
+def radio_check(*arguments):
+    environment = dict(os.environ, WALLVIEW_RADIO_SERIAL=SERIAL)
+    try:
+        finished = subprocess.run([AGENT, "radio-check", *arguments], env=environment, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
+    return finished.returncode, finished.stdout + finished.stderr
+
+
 def prepare():
     os.makedirs(TOOLS)
     write_tool("wallview-boot", f"""echo "$*" >> {BOOT_LOG}
@@ -461,6 +470,8 @@ async def run(chip, image):
     check("no error is reported", home_assistant.value("radio_last_error") == "", home_assistant.value("radio_last_error"))
     update = home_assistant.state("radio_firmware")
     check("the update entity reports the running version", update.current_version == NCP_VERSION and update.latest_version == NCP_VERSION and not update.in_progress, update)
+    status, output = radio_check()
+    check("radio-check refuses while the Radio mode is not Off", status == 1 and "Radio mode is zigbee-coordinator; set it to Off first" in output, (status, output))
 
     connection = None
     for _ in range(50):
@@ -493,6 +504,12 @@ async def run(chip, image):
     api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
     await home_assistant.until("none in the flow control file keeps CRTSCTS off", lambda: "flow control none" in log_since(log_start) and not chip.hardware_flow())
     check("the forced setting skips the CTS check", "cannot read CTS" not in log_since(log_start), log_since(log_start))
+    with open(MODE_FILE, "w") as file:
+        file.write("off\n")
+    status, output = radio_check()
+    check("radio-check cannot open the port while the bridge holds it", status == 1 and "in use by another program" in output, (status, output))
+    with open(MODE_FILE, "w") as file:
+        file.write("zigbee-coordinator\n")
     os.remove(FLOW_CONTROL_FILE)
     await api.disconnect()
 
@@ -626,6 +643,8 @@ def stop_agent(agent):
 
 def main():
     image = prepare()
+    status, output = radio_check("now")
+    check("radio-check takes no argument", status == 2 and "usage" in output, (status, output))
     chip = Chip(image)
     agent = start_agent(IMAGES)
     try:
@@ -639,6 +658,8 @@ def main():
         file.write("off\n")
     with open(FLASH_FILE, "w") as file:
         file.write("zigbee_ncp zigbee-coordinator\n")
+    status, output = radio_check()
+    check("radio-check refuses while a radio flash is unfinished", status == 1 and f"{FLASH_FILE} exists" in output, (status, output))
     log_start = os.path.getsize(AGENT_LOG)
     agent = start_agent(EMPTY_IMAGES)
     try:
