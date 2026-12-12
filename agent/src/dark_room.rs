@@ -225,19 +225,21 @@ mod tests {
 
     #[test]
     fn noise_around_the_limit_does_not_keep_a_dark_room_from_being_dark() {
-        let mut seed = 1u32;
-        let mut counts = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 16) % 13
-        };
-        let mut seconds = Vec::new();
-        for _ in 0..200 {
-            let mut room = Room::new();
-            seconds.push((1..=3600).find(|_| room.after(1, Some(counts() as f64 * LONGEST_INTEGRATION_STEP)) == Some(true)).unwrap_or(u32::MAX));
+        for (levels, step) in [(13, LONGEST_INTEGRATION_STEP), (2, PANEL_STEP)] {
+            let mut seed = 1u32;
+            let mut counts = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) % levels
+            };
+            let mut seconds = Vec::new();
+            for _ in 0..200 {
+                let mut room = Room::new();
+                seconds.push((1..=3600).find(|_| room.after(1, Some(counts() as f64 * step)) == Some(true)).unwrap_or(u32::MAX));
+            }
+            seconds.sort();
+            assert!(seconds[190] <= 180, "{step}: {seconds:?}");
+            assert!(seconds[199] <= 600, "{step}: {seconds:?}");
         }
-        seconds.sort();
-        assert!(seconds[190] <= 180, "{seconds:?}");
-        assert!(seconds[199] <= 600, "{seconds:?}");
     }
 
     #[test]

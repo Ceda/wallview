@@ -144,7 +144,7 @@ impl Detector {
         let stuck = self.near_since.is_some_and(|since| now.duration_since(since) >= STUCK);
         let elapsed = self.updated_at.map_or(Duration::ZERO, |updated_at| now.duration_since(updated_at));
         let follow = (elapsed.as_secs_f64() / BASELINE_FOLLOW.as_secs_f64()).min(1.0);
-        self.baseline = Some(if self.near && !stuck { baseline } else { baseline + (raw - baseline) * follow });
+        self.baseline = Some(if (self.near || self.above_since.is_some()) && !stuck { baseline } else { baseline + (raw - baseline) * follow });
         self.updated_at = Some(now);
         self.near
     }
@@ -211,7 +211,9 @@ impl Presence {
     }
 
     pub fn on_near_change(&self, watcher: impl Fn() -> bool + Send + 'static) {
-        self.shared.watchers.lock().unwrap().push(Box::new(watcher));
+        let mut watchers = self.shared.watchers.lock().unwrap();
+        watchers.retain(|watcher| watcher());
+        watchers.push(Box::new(watcher));
     }
 
     fn set_near(&self, near: Option<bool>) {
@@ -403,6 +405,23 @@ mod tests {
         }
         assert_eq!(heard.load(Ordering::SeqCst), 3);
         assert!(presence.shared.watchers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_watcher_clears_out_the_ones_that_are_gone() {
+        let presence = Presence::load();
+        presence.on_near_change(|| false);
+        presence.on_near_change(|| true);
+        presence.on_near_change(|| true);
+        assert_eq!(presence.shared.watchers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_steady_rise_just_above_the_threshold_is_near() {
+        let mut detector = Detector::default();
+        let start = Instant::now();
+        let hand: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..=50).map(|tick| (tick * 20, 15.5))).collect();
+        assert!(*feed(&mut detector, start, &hand, 12.0).last().unwrap());
     }
 
     #[test]
