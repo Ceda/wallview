@@ -288,6 +288,7 @@ struct DiagnosticsCalls {
 enum Incoming {
     Message(u16, Vec<u8>),
     Closed(io::Error),
+    Presence,
 }
 
 enum Ending {
@@ -388,6 +389,8 @@ fn serve_client(
     device.tokens.connection_opened();
     device.engine.api_connection_opened();
     let (incoming, messages) = mpsc::channel();
+    let presence_changed = incoming.clone();
+    device.presence.on_near_change(move || presence_changed.send(Incoming::Presence).is_ok());
     thread::spawn(move || loop {
         match connection.receive() {
             Ok((message_type, data)) => {
@@ -445,8 +448,8 @@ fn serve_client(
             Ok(Incoming::Closed(error)) => {
                 return if error.kind() == io::ErrorKind::UnexpectedEof { Ok(Ending::Closed) } else { Err(error) };
             }
+            Ok(Incoming::Presence) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(Ending::Closed),
-            Err(RecvTimeoutError::Timeout) => {}
         }
         let step = incidents.poll(session, Instant::now());
         for message in step.messages {
@@ -555,6 +558,12 @@ fn serve_client(
             let (message_type, data) = entities::sign_in_state(device);
             sender.send(message_type, &data)?;
         }
+        if let Some((near, state)) = entities::presence_state(device).filter(|_| subscriptions.states) {
+            if last_presence != Some(near) {
+                last_presence = Some(near);
+                sender.send(state.0, &state.1)?;
+            }
+        }
         if !subscriptions.states || last_states.elapsed() < POLL_INTERVAL {
             continue;
         }
@@ -569,12 +578,6 @@ fn serve_client(
             presence_changes = device.presence.changes();
             let (message_type, data) = entities::presence_sensitivity_state(device);
             sender.send(message_type, &data)?;
-        }
-        if let Some((near, state)) = entities::presence_state(device) {
-            if last_presence != Some(near) {
-                last_presence = Some(near);
-                sender.send(state.0, &state.1)?;
-            }
         }
         if last_sensors.elapsed() >= SENSOR_INTERVAL {
             last_sensors = Instant::now();

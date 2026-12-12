@@ -9,14 +9,13 @@ use crate::device::Device;
 const TICK: Duration = Duration::from_secs(1);
 const LEAVE_LUX: f64 = 2.0 * DARK_LUX;
 const MEDIAN_OF: usize = 9;
-const SHORTEST_INTEGRATION_S: f64 = 0.189;
 const DARK_HOLD: Duration = Duration::from_secs(60);
 const LIGHT_HOLD: Duration = Duration::from_secs(5);
 const MISSING: Duration = Duration::from_secs(10);
 const STUCK: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn usable(lux: f64, step: f64, integration_s: f64) -> Option<f64> {
-    let sees_darkness = step > 0.0 && step <= DARK_LUX && integration_s >= SHORTEST_INTEGRATION_S;
+fn usable(lux: f64, step: f64) -> Option<f64> {
+    let sees_darkness = step > 0.0 && step <= DARK_LUX;
     (sees_darkness && lux.is_finite() && lux >= 0.0).then_some(lux)
 }
 
@@ -124,7 +123,7 @@ impl DarkRoom {
 }
 
 fn read(device: &Device) -> Option<f64> {
-    usable(device.illuminance()?, device.illuminance_step()?, device.illuminance_integration_s()?)
+    usable(device.illuminance()?, device.illuminance_step()?)
 }
 
 pub fn run(device: Device) {
@@ -147,9 +146,9 @@ mod tests {
     use super::*;
 
     const DRIVER_DEFAULT_STEP: f64 = 6.4;
-    const PANEL_STEP: f64 = 0.1;
-    const DRIVER_DEFAULT_INTEGRATION_S: f64 = 0.00074;
-    const PANEL_INTEGRATION_S: f64 = 0.18944;
+    const LONGEST_INTEGRATION_STEP: f64 = 0.1;
+    const PANEL_STEP: f64 = 0.8;
+    const DRIVER_DEFAULT_INTEGRATION_STEP: f64 = 1.6;
 
     struct Room {
         detector: Detector,
@@ -197,7 +196,7 @@ mod tests {
     #[test]
     fn is_not_dark_just_above_the_limit() {
         let mut room = Room::new();
-        assert_eq!(room.hold(Some(DARK_LUX + PANEL_STEP), 600), Some(false));
+        assert_eq!(room.hold(Some(DARK_LUX + LONGEST_INTEGRATION_STEP), 600), Some(false));
     }
 
     #[test]
@@ -234,7 +233,7 @@ mod tests {
         let mut seconds = Vec::new();
         for _ in 0..200 {
             let mut room = Room::new();
-            seconds.push((1..=3600).find(|_| room.after(1, Some(counts() as f64 * PANEL_STEP)) == Some(true)).unwrap_or(u32::MAX));
+            seconds.push((1..=3600).find(|_| room.after(1, Some(counts() as f64 * LONGEST_INTEGRATION_STEP)) == Some(true)).unwrap_or(u32::MAX));
         }
         seconds.sort();
         assert!(seconds[190] <= 180, "{seconds:?}");
@@ -250,9 +249,9 @@ mod tests {
     #[test]
     fn ends_after_five_seconds_of_light() {
         let mut room = Room::dark();
-        assert_eq!(room.after(1, Some(LEAVE_LUX + PANEL_STEP)), Some(true));
-        assert_eq!(room.after(4, Some(LEAVE_LUX + PANEL_STEP)), Some(true));
-        assert_eq!(room.after(1, Some(LEAVE_LUX + PANEL_STEP)), Some(false));
+        assert_eq!(room.after(1, Some(LEAVE_LUX + LONGEST_INTEGRATION_STEP)), Some(true));
+        assert_eq!(room.after(4, Some(LEAVE_LUX + LONGEST_INTEGRATION_STEP)), Some(true));
+        assert_eq!(room.after(1, Some(LEAVE_LUX + LONGEST_INTEGRATION_STEP)), Some(false));
         assert_eq!(room.hold(Some(0.0), 59), Some(false));
         assert_eq!(room.after(1, Some(0.0)), Some(true));
     }
@@ -348,24 +347,24 @@ mod tests {
         let mut room = Room::dark();
         for _ in 0..3 {
             assert_eq!(room.hold(Some(0.5), 80_000), Some(true));
-            assert_eq!(room.after(1, Some(PANEL_STEP)), Some(true));
+            assert_eq!(room.after(1, Some(LONGEST_INTEGRATION_STEP)), Some(true));
         }
     }
 
     #[test]
     fn a_sensor_that_cannot_see_darkness_is_not_used() {
-        assert_eq!(usable(0.0, PANEL_STEP, PANEL_INTEGRATION_S), Some(0.0));
-        assert_eq!(usable(0.0, DARK_LUX, SHORTEST_INTEGRATION_S), Some(0.0));
-        assert_eq!(usable(0.0, DRIVER_DEFAULT_STEP, PANEL_INTEGRATION_S), None);
-        assert_eq!(usable(0.0, PANEL_STEP, DRIVER_DEFAULT_INTEGRATION_S), None);
-        assert_eq!(usable(0.0, PANEL_STEP, 0.09472), None);
-        assert_eq!(usable(0.0, 0.0, PANEL_INTEGRATION_S), None);
+        assert_eq!(usable(0.0, LONGEST_INTEGRATION_STEP), Some(0.0));
+        assert_eq!(usable(0.0, PANEL_STEP), Some(0.0));
+        assert_eq!(usable(0.0, DARK_LUX), Some(0.0));
+        assert_eq!(usable(0.0, DRIVER_DEFAULT_STEP), None);
+        assert_eq!(usable(0.0, DRIVER_DEFAULT_INTEGRATION_STEP), None);
+        assert_eq!(usable(0.0, 0.0), None);
     }
 
     #[test]
     fn a_reading_that_is_no_light_level_is_not_used() {
         for lux in [-0.1, f64::NAN, f64::INFINITY] {
-            assert_eq!(usable(lux, PANEL_STEP, PANEL_INTEGRATION_S), None);
+            assert_eq!(usable(lux, PANEL_STEP), None);
         }
     }
 

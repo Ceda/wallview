@@ -8,11 +8,11 @@ use crate::device::Device;
 use crate::storage;
 
 const SETTINGS_FILE: &str = "/data/wallview/presence";
-const TICK: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(20);
 const MOST_SENSITIVE_RISE: f64 = 2.0;
 const LEAST_SENSITIVE_RISE: f64 = 1000.0;
 const RELEASE_FRACTION: f64 = 0.5;
-const BASELINE_FOLLOW: f64 = 0.01;
+const BASELINE_FOLLOW: Duration = Duration::from_secs(10);
 pub const HOLD: Duration = Duration::from_secs(1);
 pub const STUCK: Duration = Duration::from_secs(600);
 const FAILURES_BEFORE_RESET: u32 = 10;
@@ -20,8 +20,9 @@ const PROXIMITY_SCALE: &str = "0.1";
 pub const INTEGRATION_TIMES: [&str; 7] = ["0.011840", "0.005920", "0.002960", "0.001480", "0.000741", "0.000370", "0.000185"];
 pub const BASELINE_CEILING: f64 = 1600.0;
 const NOISE_MARGIN: f64 = 2.0;
-const SETTLE: Duration = Duration::from_millis(400);
-const CALIBRATION_SAMPLES: usize = 10;
+const SETTLE: Duration = Duration::from_secs(1);
+const CALIBRATION_SAMPLES: usize = 20;
+const CALIBRATION_GAP: Duration = Duration::from_millis(100);
 const MINIMUM_CALIBRATION_SAMPLES: usize = 5;
 pub const MINIMUM_SENSITIVITY: u32 = 1;
 pub const MAXIMUM_SENSITIVITY: u32 = 100;
@@ -76,7 +77,7 @@ fn calibrate_sensor(device: &Device) -> f64 {
             if let Some(raw) = device.proximity() {
                 samples.push(raw);
             }
-            thread::sleep(TICK);
+            thread::sleep(CALIBRATION_GAP);
         }
         Some(samples)
     });
@@ -111,6 +112,7 @@ pub struct Detector {
     near: bool,
     near_since: Option<Instant>,
     last_near: Option<Instant>,
+    updated_at: Option<Instant>,
 }
 
 impl Detector {
@@ -128,7 +130,10 @@ impl Detector {
             self.near_since = None;
         }
         let stuck = self.near_since.is_some_and(|since| now.duration_since(since) >= STUCK);
-        self.baseline = Some(if self.near && !stuck { baseline } else { baseline + (raw - baseline) * BASELINE_FOLLOW });
+        let elapsed = self.updated_at.map_or(Duration::ZERO, |updated_at| now.duration_since(updated_at));
+        let follow = (elapsed.as_secs_f64() / BASELINE_FOLLOW.as_secs_f64()).min(1.0);
+        self.baseline = Some(if self.near && !stuck { baseline } else { baseline + (raw - baseline) * follow });
+        self.updated_at = Some(now);
         self.near
     }
 }
@@ -138,10 +143,13 @@ struct State {
     near: Option<bool>,
 }
 
+type Watcher = Box<dyn Fn() -> bool + Send>;
+
 struct Shared {
     state: Mutex<State>,
     store: Mutex<()>,
     changes: AtomicU64,
+    watchers: Mutex<Vec<Watcher>>,
 }
 
 #[derive(Clone)]
@@ -157,6 +165,7 @@ impl Presence {
                 state: Mutex::new(State { sensitivity, near: None }),
                 store: Mutex::new(()),
                 changes: AtomicU64::new(0),
+                watchers: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -189,8 +198,15 @@ impl Presence {
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn on_near_change(&self, watcher: impl Fn() -> bool + Send + 'static) {
+        self.shared.watchers.lock().unwrap().push(Box::new(watcher));
+    }
+
     fn set_near(&self, near: Option<bool>) {
-        self.shared.state.lock().unwrap().near = near;
+        let before = std::mem::replace(&mut self.shared.state.lock().unwrap().near, near);
+        if before != near {
+            self.shared.watchers.lock().unwrap().retain(|watcher| watcher());
+        }
     }
 }
 
@@ -327,6 +343,30 @@ mod tests {
         let near = feed(&mut detector, start, &object, 20.0);
         assert!(near[1..(STUCK.as_millis() as usize / 100)].iter().all(|near| *near));
         assert!(!near.last().unwrap());
+    }
+
+    #[test]
+    fn the_baseline_follows_at_the_same_pace_however_often_it_is_sampled() {
+        for tick in [20, 100] {
+            let mut detector = Detector::default();
+            let start = Instant::now();
+            let raised: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..=1000 / tick).map(|step| (step * tick, 13.0))).collect();
+            assert!(feed(&mut detector, start, &raised, 20.0).iter().all(|near| !near));
+            assert!(detector.update(24.5, 20.0, start + Duration::from_millis(1000 + tick)), "{tick} ms");
+        }
+    }
+
+    #[test]
+    fn watchers_hear_each_change_of_near_and_leave_when_they_are_gone() {
+        let presence = Presence::load();
+        let heard = Arc::new(AtomicU64::new(0));
+        let counter = heard.clone();
+        presence.on_near_change(move || counter.fetch_add(1, Ordering::SeqCst) < 2);
+        for near in [Some(false), Some(false), Some(true), Some(true), None, Some(false)] {
+            presence.set_near(near);
+        }
+        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert!(presence.shared.watchers.lock().unwrap().is_empty());
     }
 
     #[test]
