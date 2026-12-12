@@ -18,6 +18,8 @@ MAX_BRIGHTNESS = 1666
 FIXED_DUTY = 833
 CLOCK_DUTY = 83
 FORTY = 666
+SIXTY = 1000
+LIGHT = 173
 FAR = 100
 NEAR = 2000
 DELAY = 30
@@ -57,7 +59,7 @@ def prepare():
     for name, value in {"brightness": FIXED_DUTY, "max_brightness": MAX_BRIGHTNESS, "bl_power": 0, "scale": "linear"}.items():
         write(f"{BACKLIGHT}/{name}", value)
     os.makedirs(SENSOR)
-    sensor = {"name": "stk3310", "in_illuminance_raw": 173, "in_illuminance_scale": 0.1, "in_illuminance_integration_time": 0.18944, "in_proximity_raw": FAR}
+    sensor = {"name": "stk3310", "in_illuminance_raw": LIGHT, "in_illuminance_scale": 0.1, "in_illuminance_integration_time": 0.18944, "in_proximity_raw": FAR}
     for name, value in sensor.items():
         write(f"{SENSOR}/{name}", value)
     os.makedirs(f"{INPUT_CLASS}/device")
@@ -126,8 +128,11 @@ class Ui:
         return self.state
 
     async def sleep_is(self, sleep, timeout=2.0):
+        return await self.display_is("sleep", sleep, timeout)
+
+    async def display_is(self, key, value, timeout=2.0):
         deadline = time.monotonic() + timeout
-        while self.state["display"]["sleep"] != sleep:
+        while self.state["display"][key] != value:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -273,18 +278,20 @@ async def clock_and_home_assistant(home_assistant, panel):
     check("the clock comes a delay after the UI told its screen", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
     elapsed = time.monotonic() - shown
     check("and not earlier", DELAY - 0.5 < elapsed < DELAY + 1.5, f"{elapsed:.1f} s")
-    check("the clock lights the backlight at the Auto minimum", lit() and duty() == CLOCK_DUTY, (read(f"{BACKLIGHT}/bl_power"), duty()))
+    check("by day the clock keeps the brightness it wakes to", lit() and duty() == FIXED_DUTY, (read(f"{BACKLIGHT}/bl_power"), duty()))
     await home_assistant.until("the Display light is on during the clock", lambda: home_assistant.value("display") is True)
     await home_assistant.until("and shows the brightness the panel wakes to", lambda: home_assistant.percent() == 50)
     await home_assistant.until("Screen says screensaver", lambda: home_assistant.value("screen") == "screensaver")
     panel.screen("screensaver")
     home_assistant.light(state=True, brightness=0.6)
     await home_assistant.until("a light brightness during the clock changes the brightness to wake to", lambda: home_assistant.percent() == 60)
+    await until("and by day moves the clock to it", lambda: abs(duty() - SIXTY) <= 1, 3, duty)
     home_assistant.light(state=True, transition_length=1.0)
-    await never("and neither it nor a transition wakes the panel", lambda: panel.state["display"]["sleep"] != "clock" or duty() != CLOCK_DUTY, 1.5, lambda: (panel.state["display"], duty()))
+    await never("and neither it nor a transition wakes the panel", lambda: panel.state["display"]["sleep"] != "clock", 1.5, lambda: panel.state["display"])
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 40)
     await home_assistant.until("Display brightness during the clock changes it too", lambda: home_assistant.percent() == 40)
-    check("the clock stays at its minimum", panel.state["display"]["sleep"] == "clock" and duty() == CLOCK_DUTY, (panel.state["display"], duty()))
+    await until("and moves the clock with it", lambda: duty() == FORTY, 3, duty)
+    check("the clock stays", panel.state["display"]["sleep"] == "clock", panel.state["display"])
     home_assistant.light(state=False)
     check("the light turned off during the clock turns the display off", await panel.sleep_is("off"), panel.state["display"])
     check("the backlight is off", not lit(), read(f"{BACKLIGHT}/bl_power"))
@@ -348,8 +355,9 @@ async def auto_brightness(home_assistant, panel):
     plain = duty()
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 90)
     await home_assistant.until("an adjustment of Auto", lambda: home_assistant.effect() == "Auto (adjusted)")
-    check("with Auto on the clock is at the Auto minimum", await panel.sleep_is("clock", DELAY + 8) and duty() == CLOCK_DUTY, (panel.state["display"], duty()))
+    check("with Auto on the clock comes", await panel.sleep_is("clock", DELAY + 8), panel.state["display"])
     await home_assistant.until("and the adjustment is cleared", lambda: home_assistant.effect() == "Auto")
+    await until("so by day the clock follows plain Auto", lambda: abs(duty() - plain) <= 1, 3, lambda: (duty(), plain))
     home_assistant.light(state=True)
     check("a plain turn on wakes the panel", await panel.sleep_is("none", 1), panel.state["display"])
     check("at plain Auto at once", abs(duty() - plain) <= 1, (duty(), plain))
@@ -369,6 +377,24 @@ async def auto_brightness(home_assistant, panel):
     await home_assistant.until("Auto brightness off", lambda: home_assistant.value("auto_brightness") is False)
     home_assistant.api.number_command(home_assistant.keys["display_brightness"], 40)
     await until("a fixed 40 % again", lambda: duty() == FORTY, 3, duty)
+
+
+async def in_a_dark_room(home_assistant, panel):
+    write(f"{SENSOR}/in_illuminance_raw", 0)
+    check("the clock comes while the room turns dark", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
+    check("and keeps the brightness it wakes to until the room is known to be dark", panel.state["display"]["dark_room"] is not True and duty() == FORTY, (panel.state["display"], duty()))
+    check("the room turns dark", await panel.display_is("dark_room", True, 60), panel.state["display"])
+    await until("then the clock goes down to the Auto minimum", lambda: lit() and duty() == CLOCK_DUTY, 3, duty)
+    home_assistant.api.number_command(home_assistant.keys["display_brightness"], 50)
+    await home_assistant.until("a brightness during the clock in the dark changes the brightness to wake to", lambda: home_assistant.percent() == 50)
+    await never("and leaves the clock at the Auto minimum", lambda: duty() != CLOCK_DUTY or panel.state["display"]["sleep"] != "clock", 1.5, lambda: (panel.state["display"], duty()))
+    panel.send({"type": "wake"})
+    check("a wake ends the clock in the dark", await panel.sleep_is("none", 1), panel.state["display"])
+    await until("and fades to the brightness set during the clock", lambda: duty() == FIXED_DUTY, 1, duty)
+    home_assistant.api.number_command(home_assistant.keys["display_brightness"], 40)
+    await until("a fixed 40 % again", lambda: duty() == FORTY, 3, duty)
+    write(f"{SENSOR}/in_illuminance_raw", LIGHT)
+    check("the room is light again", await panel.display_is("dark_room", False, 20), panel.state["display"])
 
 
 async def presence(home_assistant, panel, touchscreen):
@@ -432,10 +458,10 @@ async def ui_leaving_and_screens(home_assistant, panel):
     panel.screen("dashboard")
     check("the clock with a UI", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
     panel.close()
-    await never("a UI that leaves during the clock keeps it for a while", lambda: not lit() or duty() != CLOCK_DUTY, 8)
+    await never("a UI that leaves during the clock keeps it for a while", lambda: not lit() or duty() != FORTY, 8)
     panel = await Ui.open()
     panel.screen("dashboard")
-    await never("and a UI back within 10 s keeps it", lambda: not lit() or duty() != CLOCK_DUTY, 4)
+    await never("and a UI back within 10 s keeps it", lambda: not lit() or duty() != FORTY, 4)
     panel.close()
     await never("the clock stays for nearly 10 s after the UI left again", lambda: not lit(), 9)
     await until("then it turns black", lambda: not lit(), 2)
@@ -458,7 +484,7 @@ async def clock_before_a_restart(panel):
     check("a set line restarts the timer", await panel.sleep_is("clock", DELAY + 3), panel.state["display"])
     elapsed = time.monotonic() - active
     check("so the clock comes a delay after it", DELAY - 0.5 < elapsed < DELAY + 1.5, f"{elapsed:.1f} s")
-    check("the clock before a restart", duty() == CLOCK_DUTY, (panel.state["display"], duty()))
+    check("by day the clock before a restart keeps the brightness to wake to", duty() == FORTY, (panel.state["display"], duty()))
     check("the brightness to wake to is kept outside the agent", read(WAKE_DUTY) == str(FORTY), read(WAKE_DUTY))
 
 
@@ -472,6 +498,7 @@ async def run():
     await holds_and_touches(home_assistant, panel, touchscreen)
     await black_and_modes(home_assistant, panel, touchscreen)
     await auto_brightness(home_assistant, panel)
+    await in_a_dark_room(home_assistant, panel)
     await presence(home_assistant, panel, touchscreen)
     await two_uis(home_assistant, panel)
     panel = await ui_leaving_and_screens(home_assistant, panel)
