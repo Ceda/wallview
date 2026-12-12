@@ -19,11 +19,39 @@ const EXTENDED_FROM: u8 = 8;
 const VERSION: u16 = 0x0000;
 const LAUNCH_STANDALONE_BOOTLOADER: u16 = 0x008F;
 const STANDALONE_BOOTLOADER_NORMAL_MODE: u8 = 1;
+const CUSTOM_FRAME: u16 = 0x0047;
+const ECHO: u16 = 0x0081;
+const SUCCESS: u8 = 0x00;
+const XNCP_FROM: u8 = 13;
+const SL_STATUS_FROM: u8 = 14;
+const SILENT_RESETS: usize = 3;
+const XNCP_GET_SUPPORTED_FEATURES: u16 = 0x0000;
+const XNCP_GET_FLOW_CONTROL_TYPE: u16 = 0x0004;
+const XNCP_FEATURE_FLOW_CONTROL_TYPE: u32 = 1 << 4;
+const XNCP_RESPONSE: u16 = 0x8000;
+const XNCP_SOFTWARE: u8 = 0x00;
+const XNCP_HARDWARE: u8 = 0x01;
+pub const MAX_ECHO: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowControl {
+    Software,
+    Hardware,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
     pub protocol: u8,
     pub stack_version: String,
+    pub flow_control: Option<FlowControl>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EchoReport {
+    pub answered: usize,
+    pub wrong: usize,
+    pub lost: usize,
+    pub resets: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +114,12 @@ pub fn encode_ack(ack: u8) -> Vec<u8> {
 
 pub fn encode_control(control: u8) -> Vec<u8> {
     frame(vec![control])
+}
+
+pub fn reset_request() -> Vec<u8> {
+    let mut request = vec![CANCEL];
+    request.extend_from_slice(&encode_control(RESET));
+    request
 }
 
 #[cfg(test)]
@@ -173,9 +207,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn reset(link: &'a mut dyn Link) -> io::Result<Option<Session<'a>>> {
         link.discard_input();
-        let mut request = vec![CANCEL];
-        request.extend_from_slice(&encode_control(RESET));
-        link.send(&request)?;
+        link.send(&reset_request())?;
         let mut session = Session { link, decoder: Decoder::default(), next_frame: 0, ack: 0, sequence: 0, protocol: LEGACY_PROTOCOL };
         let deadline = Instant::now() + RESET_TIMEOUT;
         while let Some(frames) = session.frames_until(deadline)? {
@@ -246,7 +278,11 @@ impl<'a> Session<'a> {
         if response.len() < 4 {
             return Ok(None);
         }
-        Ok(Some(Info { protocol: response[0], stack_version: stack_version(u16::from_le_bytes([response[2], response[3]])) }))
+        Ok(Some(Info {
+            protocol: response[0],
+            stack_version: stack_version(u16::from_le_bytes([response[2], response[3]])),
+            flow_control: None,
+        }))
     }
 
     fn negotiate(&mut self) -> io::Result<Option<Info>> {
@@ -260,13 +296,107 @@ impl<'a> Session<'a> {
         self.protocol = info.protocol;
         self.version(info.protocol)
     }
+
+    fn xncp(&mut self, command: u16) -> io::Result<Option<Vec<u8>>> {
+        let mut request = vec![3];
+        request.extend_from_slice(&command.to_le_bytes());
+        request.push(SUCCESS);
+        Ok(self.command(CUSTOM_FRAME, &request)?.and_then(|response| xncp_reply(&response, self.protocol, command)))
+    }
+
+    fn flow_control(&mut self) -> io::Result<Option<FlowControl>> {
+        if self.protocol < XNCP_FROM {
+            return Ok(None);
+        }
+        let Some(features) = self.xncp(XNCP_GET_SUPPORTED_FEATURES)? else {
+            return Ok(None);
+        };
+        let [a, b, c, d, ..] = features[..] else {
+            return Ok(None);
+        };
+        if u32::from_le_bytes([a, b, c, d]) & XNCP_FEATURE_FLOW_CONTROL_TYPE == 0 {
+            return Ok(None);
+        }
+        Ok(self.xncp(XNCP_GET_FLOW_CONTROL_TYPE)?.as_deref().and_then(|reply| match reply.first() {
+            Some(&XNCP_SOFTWARE) => Some(FlowControl::Software),
+            Some(&XNCP_HARDWARE) => Some(FlowControl::Hardware),
+            _ => None,
+        }))
+    }
+}
+
+fn xncp_reply(response: &[u8], protocol: u8, command: u16) -> Option<Vec<u8>> {
+    let status_size = if protocol >= SL_STATUS_FROM { 4 } else { 1 };
+    if response.len() < status_size + 1 || response[..status_size].iter().any(|&byte| byte != SUCCESS) {
+        return None;
+    }
+    let (length, reply) = (response[status_size] as usize, &response[status_size + 1..]);
+    if length != reply.len() || reply.len() < 3 {
+        return None;
+    }
+    if u16::from_le_bytes([reply[0], reply[1]]) != command | XNCP_RESPONSE || reply[2] != SUCCESS {
+        return None;
+    }
+    Some(reply[3..].to_vec())
 }
 
 pub fn probe(link: &mut dyn Link) -> io::Result<Option<Info>> {
     let Some(mut session) = Session::reset(link)? else {
         return Ok(None);
     };
-    session.version(LEGACY_PROTOCOL)
+    let Some(info) = session.version(LEGACY_PROTOCOL)? else {
+        return Ok(None);
+    };
+    if info.protocol < XNCP_FROM {
+        return Ok(Some(info));
+    }
+    session.protocol = info.protocol;
+    let flow_control = match session.version(info.protocol)? {
+        Some(_) => session.flow_control()?,
+        None => None,
+    };
+    Ok(Some(Info { flow_control, ..info }))
+}
+
+fn echo_data(round: usize, size: usize) -> Vec<u8> {
+    let mut request = vec![size as u8];
+    request.extend((0..size).map(|index| (round * 31 + index * 7) as u8));
+    request
+}
+
+pub fn echo(link: &mut dyn Link, rounds: usize, size: usize) -> io::Result<Option<EchoReport>> {
+    let size = size.min(MAX_ECHO);
+    let mut report = EchoReport::default();
+    let mut round = 0;
+    let mut silent_resets = 0;
+    while round < rounds {
+        let Some(mut session) = Session::reset(&mut *link)? else {
+            return Ok((report.resets > 0).then_some(report));
+        };
+        report.resets += 1;
+        if session.negotiate()?.is_none() {
+            return Ok(Some(report));
+        }
+        let mut answered = false;
+        while round < rounds {
+            let request = echo_data(round, size);
+            round += 1;
+            match session.command(ECHO, &request)? {
+                Some(response) if response == request => report.answered += 1,
+                Some(_) => report.wrong += 1,
+                None => {
+                    report.lost += 1;
+                    break;
+                }
+            }
+            answered = true;
+        }
+        silent_resets = if answered { 0 } else { silent_resets + 1 };
+        if silent_resets == SILENT_RESETS {
+            break;
+        }
+    }
+    Ok(Some(report))
 }
 
 pub fn launch_bootloader(link: &mut dyn Link) -> io::Result<Result<(), String>> {
@@ -316,6 +446,20 @@ mod tests {
         substituted.extend_from_slice(&[XON]);
         substituted.extend_from_slice(&encode_ack(1));
         assert_eq!(decoder.push(&substituted), vec![Frame::Ack(1)]);
+    }
+
+    #[test]
+    fn xncp_replies_are_read_with_the_status_width_of_the_protocol() {
+        let flow = XNCP_GET_FLOW_CONTROL_TYPE;
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x00, 0x01], 19, flow), Some(vec![0x01]));
+        assert_eq!(xncp_reply(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x00], 13, flow), Some(vec![0x00]));
+        assert_eq!(xncp_reply(&[0x00, 0x04, 0x04, 0x80, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x00, 0x01], 13, flow), None);
+        assert_eq!(xncp_reply(&[0x70, 0, 0, 0, 0x00], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0xFF, 0xFF, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x04, 0x04, 0x80, 0x2D, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x05, 0x04, 0x80, 0x00, 0x01], 19, flow), None);
+        assert_eq!(xncp_reply(&[0, 0, 0, 0, 0x07, 0x00, 0x80, 0x00, 0x10, 0, 0, 0], 19, XNCP_GET_SUPPORTED_FEATURES), Some(vec![0x10, 0, 0, 0]));
     }
 
     #[test]

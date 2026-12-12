@@ -1,15 +1,16 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::bootloader::{upload, Upload, UploadEvent, UploadWatch, BLOCK};
 use super::flasher::{install, probe, Outcome, Payload, Running};
 use super::gbl::tests::image;
 use super::images::{Firmware, Image};
 use super::simulator::{Chip, Flash, RCP_VERSION};
+use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
-use super::{flashing, guard_upload, probe_after_hand_flash, BridgeKind, Mode, Radio, RebootHold, State, FLASHING};
+use super::{flashing, flow_choice, guard_upload, resolve_flow, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, State, FLASHING};
 use crate::update::Update;
 
 fn payload(firmware: Firmware) -> Payload {
@@ -19,6 +20,10 @@ fn payload(firmware: Firmware) -> Payload {
         Firmware::ZigbeeRouter => r#"{"fw_type":"zigbee_router","sdk_version":"2026.6.1","baudrate":115200}"#,
     };
     Payload { firmware, name: firmware.id().into(), data: image(metadata, 1000) }
+}
+
+fn ncp_info(flow_control: Option<FlowControl>) -> Info {
+    Info { protocol: 19, stack_version: "9.1.1.2".into(), flow_control }
 }
 
 fn run(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> Outcome {
@@ -91,7 +96,7 @@ fn a_lost_reply_to_the_end_of_the_upload_keeps_the_upload() {
 
 #[test]
 fn an_unfinished_flash_never_counts_as_ready() {
-    let ncp = Running::Ezsp(super::ezsp::Info { protocol: 19, stack_version: "9.1.1.2".into() });
+    let ncp = Running::Ezsp(ncp_info(Some(FlowControl::Hardware)));
     let mut state = super::State { running: Some(ncp), ..Default::default() };
     assert!(super::ready_for(&state, super::Mode::ZigbeeCoordinator));
     state.marker = Some(super::Mode::ZigbeeCoordinator);
@@ -209,7 +214,7 @@ fn radio(mode: Mode, images: &[Firmware]) -> Radio {
 #[test]
 fn the_bridge_opens_for_a_hand_flash_only_when_the_agent_cannot_recover_the_radio() {
     let bootloader = Some(Running::Bootloader("1.12.00".into()));
-    let ncp = Some(Running::Ezsp(super::ezsp::Info { protocol: 19, stack_version: "9.1.1.2".into() }));
+    let ncp = Some(Running::Ezsp(ncp_info(Some(FlowControl::Hardware))));
     let state = |running: &Option<Running>, marker: Option<Mode>| State { running: running.clone(), marker, ..Default::default() };
     for mode in Mode::ALL {
         let bare = radio(mode, &[]);
@@ -342,4 +347,84 @@ fn a_reprobe_after_an_interrupted_hand_upload_finds_the_bootloader() {
     let running = probe_after_hand_flash(&mut chip, Some(Firmware::ZigbeeNcp), true).unwrap();
     assert!(matches!(running, Running::Bootloader(_)), "{running:?}");
     assert!(!chip.partial_started);
+}
+
+#[test]
+fn the_probe_reads_the_flow_control_the_ncp_reports() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(ncp_info(Some(FlowControl::Hardware))));
+    chip.faults.ncp_flow_control = Some(0x00);
+    assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(ncp_info(Some(FlowControl::Software))));
+    chip.faults.ncp_flow_control = None;
+    assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(ncp_info(None)));
+}
+
+#[test]
+fn the_coordinator_bridge_uses_hardware_flow_control_when_the_ncp_reports_it_or_the_file_asks() {
+    let hardware = Some(Running::Ezsp(ncp_info(Some(FlowControl::Hardware))));
+    let software = Some(Running::Ezsp(ncp_info(Some(FlowControl::Software))));
+    let unknown = Some(Running::Ezsp(ncp_info(None)));
+    let coordinator = BridgeKind::Coordinator;
+    assert_eq!(flow_choice(coordinator, None, hardware.as_ref()), FlowChoice::Automatic);
+    assert_eq!(flow_choice(coordinator, Some("\n"), hardware.as_ref()), FlowChoice::Automatic);
+    assert_eq!(flow_choice(coordinator, Some("none\n"), hardware.as_ref()), FlowChoice::None);
+    assert_eq!(flow_choice(coordinator, None, software.as_ref()), FlowChoice::None);
+    assert_eq!(flow_choice(coordinator, None, unknown.as_ref()), FlowChoice::None);
+    assert_eq!(flow_choice(coordinator, None, None), FlowChoice::None);
+    assert_eq!(flow_choice(coordinator, Some("hardware\n"), unknown.as_ref()), FlowChoice::Hardware);
+    assert_eq!(flow_choice(coordinator, Some("hardware"), None), FlowChoice::Hardware);
+    let bootloader = Some(Running::Bootloader("1.12.00".into()));
+    for setting in [None, Some("hardware"), Some("none")] {
+        assert_eq!(flow_choice(BridgeKind::Recovery, setting, hardware.as_ref()), FlowChoice::None);
+        assert_eq!(flow_choice(BridgeKind::Recovery, setting, bootloader.as_ref()), FlowChoice::None);
+    }
+}
+
+#[test]
+fn echo_rounds_survive_a_lost_answer_with_a_new_ash_reset() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    assert_eq!(ezsp::echo(&mut chip, 5, ezsp::MAX_ECHO).unwrap(), Some(EchoReport { answered: 5, wrong: 0, lost: 0, resets: 1 }));
+    let mut lossy = Chip::running(Firmware::ZigbeeNcp);
+    lossy.faults.drop_echo = Some(2);
+    assert_eq!(ezsp::echo(&mut lossy, 5, ezsp::MAX_ECHO).unwrap(), Some(EchoReport { answered: 4, wrong: 0, lost: 1, resets: 2 }));
+    let mut mute = Chip::running(Firmware::ZigbeeNcp);
+    mute.faults.drop_all_echoes = true;
+    assert_eq!(ezsp::echo(&mut mute, 200, ezsp::MAX_ECHO).unwrap(), Some(EchoReport { answered: 0, wrong: 0, lost: 3, resets: 3 }));
+    let mut silent = Chip::running(Firmware::ZigbeeNcp);
+    silent.faults.silent_application = true;
+    assert_eq!(ezsp::echo(&mut silent, 5, ezsp::MAX_ECHO).unwrap(), None);
+}
+
+#[test]
+fn hardware_flow_control_is_released_when_cts_stays_low_or_the_bootloader_uploads() {
+    let start = Instant::now();
+    let mut guard = FlowGuard::new(true);
+    assert_eq!(guard.release(false, false, start), None);
+    assert_eq!(guard.release(true, false, start + CTS_LOST), None);
+    assert_eq!(guard.release(false, false, start + CTS_LOST * 2), None);
+    assert!(guard.release(false, false, start + CTS_LOST * 3).is_some());
+    assert_eq!(guard.release(false, true, start + CTS_LOST * 4), None);
+
+    let mut next_session = FlowGuard::new(true);
+    assert_eq!(next_session.release(false, false, start), None);
+    next_session.session_started();
+    assert_eq!(next_session.release(false, false, start + CTS_LOST * 10), None);
+    assert!(next_session.release(false, false, start + CTS_LOST * 11).is_some());
+
+    let mut uploading = FlowGuard::new(true);
+    assert!(uploading.release(true, true, start).is_some());
+    assert_eq!(uploading.release(false, false, start + CTS_LOST * 2), None);
+
+    let mut off = FlowGuard::new(false);
+    assert_eq!(off.release(false, true, start), None);
+    assert_eq!(off.release(false, false, start + CTS_LOST * 2), None);
+}
+
+#[test]
+fn automatic_flow_control_needs_cts_asserted_when_the_port_opens() {
+    assert_eq!(resolve_flow(FlowChoice::Automatic, || Ok(true)), (true, None));
+    assert!(matches!(resolve_flow(FlowChoice::Automatic, || Ok(false)), (false, Some(_))));
+    assert!(matches!(resolve_flow(FlowChoice::Automatic, || Err(std::io::Error::other("no modem lines"))), (false, Some(_))));
+    assert_eq!(resolve_flow(FlowChoice::Hardware, || panic!("CTS is not read for a forced setting")), (true, None));
+    assert_eq!(resolve_flow(FlowChoice::None, || panic!("CTS is not read without flow control")), (false, None));
 }

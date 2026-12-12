@@ -70,6 +70,9 @@ fn main() {
     if arguments.get(1).map(String::as_str) == Some("redact") {
         std::process::exit(redact::cli());
     }
+    if arguments.get(1).map(String::as_str) == Some("radio-check") {
+        std::process::exit(radio::check_command(&arguments[2..]));
+    }
     let device = Device::detect();
     device.voice.apply_volume();
     device.media.speaker().set_tuned(device.voice.speaker_tuning());
