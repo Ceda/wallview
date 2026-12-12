@@ -493,9 +493,9 @@ pub fn run(options: Options) -> Result<(), String> {
                 if let Some(stopped) = hiding.take() {
                     log(format!("screen {}, the hide stops in the {}", screen.name(), stopped.hide.phase(now)));
                     shown = None;
+                    resumed_at = Some(surface_alpha);
                     if let (Some(drawn), Some(pixmap)) = (hidden.take(), &frame) {
                         if drawn == wanted {
-                            resumed_at = Some(surface_alpha);
                             pending = Some(Pending::Frame(pixmap.clone()));
                             shown = Some(Shown { screen, drawn });
                         }
