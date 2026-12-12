@@ -1,0 +1,21 @@
+From: WallView
+Subject: [PATCH] Do not treat compiler warnings as errors
+
+The top-level -Werror also applies to the bundled OpenThread and mbedtls.
+With Buildroot's -O2 and _FORTIFY_SOURCE and GCC 14, mbedtls_xor()
+inlined into ctr_drbg_update_internal() gives a false -Warray-bounds
+warning, and the build stops. The warnings stay visible.
+
+Upstream: not for upstream: a distribution build setting
+---
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -29,7 +29,7 @@
+ cmake_minimum_required(VERSION 3.10.2)
+ project(openthread-br VERSION 0.3.0)
+ 
+-add_compile_options(-Wall -Wextra -Werror -Wfatal-errors -Wuninitialized -Wno-missing-braces)
++add_compile_options(-Wall -Wextra -Wfatal-errors -Wuninitialized -Wno-missing-braces)
+ 
+ add_library(otbr-config INTERFACE)
+ 

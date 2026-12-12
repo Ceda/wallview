@@ -131,6 +131,7 @@ PR #9 was closed because WebKit became the conservative fallback engine; its pat
 | Project | Source | What it is | Status | Missing |
 |---|---|---|---|---|
 | Nabu Casa `silabs-firmware-builder` (pinned in `.github/workflows/radio-firmware.yml`) | `radio-firmware/manifests/*.yaml` | Board manifests for the panel's EFR32MG21: Zigbee coordinator, router, OpenThread RCP. The SDK patches they list are the builder's, not files of ours. | not sent | whether the builder takes third-party boards is unknown; test evidence for the router image unknown |
+| OpenThread Border Router (`ot-br-posix`, pinned in `buildroot/package/ot-br-posix`) | `buildroot/package/ot-br-posix/0001-do-not-treat-warnings-as-errors.patch` | Drops `-Werror` from the top-level compile options, which also cover the bundled OpenThread and mbedtls: with Buildroot's `-O2`, `_FORTIFY_SOURCE` and GCC 14, `mbedtls_xor()` inlined into `ctr_drbg_update_internal()` gives a false `-Warray-bounds` warning. | not for upstream: a distribution build setting; the false warning itself belongs to mbedtls and GCC | |
 
 Debian packages in the Chromium tree (`tools/build-chromium-root.sh`) are assembled without patches.
 
