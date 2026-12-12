@@ -486,7 +486,7 @@ async def run(chip, image):
     await home_assistant.until("hardware in the flow control file sets CRTSCTS on the coordinator bridge", lambda: "flow control hardware" in log_since(log_start) and chip.hardware_flow())
     log_start = os.path.getsize(AGENT_LOG)
     api.select_command(home_assistant.keys["radio_mode"], "Off")
-    await home_assistant.until("Off closes the bridge and clears CRTSCTS", lambda: read(MODE_FILE) == "off" and "closed" in log_since(log_start) and not chip.hardware_flow())
+    await home_assistant.until("Off closes the bridge and clears CRTSCTS", lambda: read(MODE_FILE) == "off" and "bridge on port 6638 closed" in log_since(log_start) and not chip.hardware_flow())
     with open(FLOW_CONTROL_FILE, "w") as file:
         file.write("none\n")
     log_start = os.path.getsize(AGENT_LOG)
