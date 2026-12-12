@@ -52,7 +52,7 @@ It prints:
 - an ASH reset sent while RTS is deasserted: an NCP that honours its CTS sends nothing until RTS is asserted again, then acknowledges the reset at once, which proves that host RTS reaches radio CTS. CTS is sampled every millisecond meanwhile. A restarting NCP releases its RTS pin and the host's CTS pin has no pull, so CTS changes are only consistent with radio RTS reaching host CTS, and no changes do not disprove it;
 - 200 EZSP `echo` round trips of 100 bytes without and with CRTSCTS, with the UART's overrun and framing counters (`TIOCGICOUNT`), and the CTS change count with CRTSCTS (without it the kernel does not count them). One frame is in flight at a time, which the NCP's 128-byte receive buffer always takes, so the radio never needs to stop the host: a clean run with CRTSCTS shows that it breaks nothing, not that backpressure works.
 
-On the panel with the 9.1.1.2 NCP (2026-12-12) it showed the wiring working in both directions and clean echo runs, and the agent chose hardware flow control by itself ([test log](test-log.md)).
+On the panel with the 9.1.1.2 NCP (2026-12-12) it showed host RTS reaching radio CTS and clean echo runs with and without CRTSCTS, and the agent chose hardware flow control by itself ([test log](test-log.md)).
 
 ## Procedure
 
