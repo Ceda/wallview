@@ -37,6 +37,7 @@ pub const MAXIMUM_GAIN: i32 = 30;
 pub const DEFAULT_GAIN: i32 = 12;
 const SETTINGS_VERSION: u32 = 2;
 const DEFAULT_WAKE_WORD: &str = "okay_nabu";
+const DEFAULT_SENSITIVITY: Sensitivity = Sensitivity::Moderately;
 const LONGEST_WAKE_WORD_ID: usize = 64;
 const DEFAULT_GAIN_BEFORE_VERSION_2: i32 = 0;
 pub const MAXIMUM_VOLUME: u32 = 100;
@@ -167,7 +168,7 @@ impl Default for Settings {
             follow_up: false,
             wake_words: vec![DEFAULT_WAKE_WORD.to_string()],
             wake_word_mode: None,
-            wake_sensitivity: Sensitivity::Slightly,
+            wake_sensitivity: DEFAULT_SENSITIVITY,
         }
     }
 }
@@ -220,7 +221,7 @@ fn parse_settings(text: &str) -> Settings {
             "follow-up" => settings.follow_up = value.trim() == "on",
             "wake-words" => settings.wake_words = clean_wake_words(value.split(',')),
             "wake-word-mode" => settings.wake_word_mode = Mode::from_key(value.trim()).filter(|mode| mode.listens_continuously()),
-            "wake-sensitivity" => settings.wake_sensitivity = Sensitivity::from_key(value.trim()).unwrap_or(Sensitivity::Slightly),
+            "wake-sensitivity" => settings.wake_sensitivity = Sensitivity::from_key(value.trim()).unwrap_or(DEFAULT_SENSITIVITY),
             _ => {}
         }
     }
@@ -757,7 +758,7 @@ mod tests {
                 follow_up: false,
                 wake_words: vec!["okay_nabu".to_string()],
                 wake_word_mode: None,
-                wake_sensitivity: Sensitivity::Slightly,
+                wake_sensitivity: Sensitivity::Moderately,
             }
         );
         assert_eq!(parse_settings("mode=wake-word\ngain=12\n"), Settings { mode: Mode::WakeWord, gain: 12, wake_word_mode: Some(Mode::WakeWord), ..defaults.clone() });
@@ -799,16 +800,11 @@ mod tests {
     }
 
     #[test]
-    fn the_wake_word_sensitivity_defaults_to_slightly_sensitive() {
-        assert_eq!(parse_settings("version=2
-mode=panel-wake-word
-").wake_sensitivity, Sensitivity::Slightly);
-        assert_eq!(parse_settings("wake-sensitivity=moderately
-").wake_sensitivity, Sensitivity::Moderately);
-        assert_eq!(parse_settings("wake-sensitivity=very
-").wake_sensitivity, Sensitivity::Very);
-        assert_eq!(parse_settings("wake-sensitivity=loud
-").wake_sensitivity, Sensitivity::Slightly);
+    fn the_wake_word_sensitivity_defaults_to_moderately_sensitive() {
+        assert_eq!(parse_settings("version=2\nmode=panel-wake-word\n").wake_sensitivity, Sensitivity::Moderately);
+        assert_eq!(parse_settings("wake-sensitivity=slightly\n").wake_sensitivity, Sensitivity::Slightly);
+        assert_eq!(parse_settings("wake-sensitivity=very\n").wake_sensitivity, Sensitivity::Very);
+        assert_eq!(parse_settings("wake-sensitivity=loud\n").wake_sensitivity, DEFAULT_SENSITIVITY);
         assert_eq!(Sensitivity::from_label("Moderately sensitive"), Some(Sensitivity::Moderately));
         assert_eq!(Sensitivity::from_label("moderately"), None);
     }

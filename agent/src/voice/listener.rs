@@ -14,7 +14,17 @@ const HISTOGRAM_BINS: usize = 20;
 const MINUTE_SAMPLES: u64 = 16_000 * 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const MAX_INJECTED_DETECTIONS: usize = 10_000;
-const SENSITIVITY_CUTOFFS: [(&str, [u8; 3]); 3] = [("okay_nabu", [217, 176, 143]), ("hey_jarvis", [247, 235, 212]), ("hey_mycroft", [253, 242, 237])];
+const SENSITIVITY_CUTOFFS: [(&str, Cutoffs); 3] = [
+    ("okay_nabu", Cutoffs { slightly: 217, moderately: 176, very: 143 }),
+    ("hey_jarvis", Cutoffs { slightly: 247, moderately: 235, very: 212 }),
+    ("hey_mycroft", Cutoffs { slightly: 253, moderately: 242, very: 237 }),
+];
+
+struct Cutoffs {
+    slightly: u8,
+    moderately: u8,
+    very: u8,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstalledWakeWord {
@@ -44,8 +54,12 @@ pub fn installed_wake_words(directory: &Path) -> Vec<InstalledWakeWord> {
 }
 
 fn sensitivity_cutoff(id: &str, sensitivity: Sensitivity) -> Option<u8> {
-    let level = Sensitivity::ALL.iter().position(|known| *known == sensitivity)?;
-    SENSITIVITY_CUTOFFS.iter().find(|(model, _)| *model == id).map(|(_, cutoffs)| cutoffs[level])
+    let (_, cutoffs) = SENSITIVITY_CUTOFFS.iter().find(|(model, _)| *model == id)?;
+    Some(match sensitivity {
+        Sensitivity::Slightly => cutoffs.slightly,
+        Sensitivity::Moderately => cutoffs.moderately,
+        Sensitivity::Very => cutoffs.very,
+    })
 }
 
 pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<WakeWord>, Vec<String>) {
