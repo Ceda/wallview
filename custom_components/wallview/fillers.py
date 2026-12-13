@@ -1,12 +1,6 @@
-"""Filler word texts, one universal list per language, and the expressive tag."""
+"""Filler word texts, one universal list per language."""
 
-from collections.abc import Mapping
-from typing import Any, Final
-
-EXPRESSIVE_TAG: Final = "[thoughtful]"
-TAG_MODELS: Final[dict[str, frozenset[str]]] = {
-    "elevenlabs": frozenset({"eleven_v3", "eleven_v4", "eleven_v4_turbo"}),
-}
+from typing import Final
 
 LANGUAGES: Final[dict[str, tuple[str, ...]]] = {
     "cs": (
@@ -41,19 +35,3 @@ LANGUAGES: Final[dict[str, tuple[str, ...]]] = {
 def primary_subtag(language: str | None) -> str:
     """Return the primary subtag of a language code, in lowercase."""
     return (language or "").replace("_", "-").split("-")[0].lower()
-
-
-def audio_tag(platform: str | None, options: Mapping[str, Any]) -> str:
-    """Return the tag that makes a phrase sound thoughtful.
-
-    "" where the tag would be read aloud.
-    """
-    model = options.get("model")
-    if isinstance(model, str) and model in TAG_MODELS.get(platform or "", frozenset()):
-        return EXPRESSIVE_TAG
-    return ""
-
-
-def spoken(text: str, tag: str) -> str:
-    """Return the message sent to the engine."""
-    return f"{tag} {text}" if tag else text

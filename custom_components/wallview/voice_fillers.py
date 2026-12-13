@@ -55,7 +55,7 @@ from .const import (
     EVENT_VOICE_FILLERS_WANTED,
 )
 from .filler_audio import TRIM_VERSION, RejectedAudioError, prepare
-from .fillers import LANGUAGES, audio_tag, primary_subtag, spoken
+from .fillers import LANGUAGES, primary_subtag
 from .pairing import action_name, entry_for_device, esphome_entry
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,7 +103,6 @@ class Voice:
     language: str
     options: dict[str, Any]
     filler_language: str
-    tag: str
 
 
 @dataclass(frozen=True)
@@ -202,13 +201,9 @@ def _parse_answer(answer: object) -> tuple[list[str], Limits] | None:
     return [key for key in held if isinstance(key, str)], limits
 
 
-def _summary(clips: list[Clip], rejected: dict[str, str], tag: str) -> dict[str, Any]:
+def _summary(clips: list[Clip], rejected: dict[str, str]) -> dict[str, Any]:
     """Return a synthesis result for the diagnostics."""
-    return {
-        "accepted": [clip.text for clip in clips],
-        "rejected": dict(rejected),
-        "tag": tag,
-    }
+    return {"accepted": [clip.text for clip in clips], "rejected": dict(rejected)}
 
 
 def _fitting(clips: tuple[Clip, ...], limits: Limits) -> list[Clip]:
@@ -228,11 +223,7 @@ def _fitting(clips: tuple[Clip, ...], limits: Limits) -> list[Clip]:
 
 
 def _key(
-    engine: str,
-    language: str,
-    options: dict[str, Any],
-    filler_language: str,
-    tag: str,
+    engine: str, language: str, options: dict[str, Any], filler_language: str
 ) -> str:
     """Return the key of a voice and its texts."""
     content = json.dumps(
@@ -243,7 +234,6 @@ def _key(
             "language": language,
             "options": options,
             "texts": list(LANGUAGES[filler_language]),
-            "tag": tag,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -498,26 +488,14 @@ class VoiceFillers:
         }
         if pipeline.tts_voice is not None:
             options[tts.ATTR_VOICE] = pipeline.tts_voice
-        named = self._async_key(
+        key = self._async_key(
             pipeline.tts_engine, pipeline.tts_language, options, filler_language
         )
-        if named is None:
+        if key is None:
             return None
-        key, tag = named
         return Voice(
-            key,
-            pipeline.tts_engine,
-            pipeline.tts_language,
-            options,
-            filler_language,
-            tag,
+            key, pipeline.tts_engine, pipeline.tts_language, options, filler_language
         )
-
-    @callback
-    def _engine_platform(self, engine_id: str) -> str | None:
-        """Return the integration of an engine, None without a registry entry."""
-        entry = er.async_get(self.hass).async_get(engine_id)
-        return entry.platform if entry is not None else None
 
     @callback
     def _async_key(
@@ -526,8 +504,8 @@ class VoiceFillers:
         language: str,
         options: dict[str, Any],
         filler_language: str,
-    ) -> tuple[str, str] | None:
-        """Return the key and tag of a voice with the engine's present options.
+    ) -> str | None:
+        """Return the key of a voice with the engine's present default options.
 
         None for an engine whose options give another key on every read, which
         would be synthesized without end.
@@ -540,11 +518,8 @@ class VoiceFillers:
         if engine is None:
             return None
         reads = [{**(engine.default_options or {}), **options} for _ in range(2)]
-        platform = self._engine_platform(engine_id)
-        tags = [audio_tag(platform, read) for read in reads]
         key, again = (
-            _key(engine_id, language, read, filler_language, tag)
-            for read, tag in zip(reads, tags, strict=True)
+            _key(engine_id, language, read, filler_language) for read in reads
         )
         if key != again:
             if engine_id not in self._unstable:
@@ -554,7 +529,7 @@ class VoiceFillers:
                     engine_id,
                 )
             return None
-        return key, tags[0]
+        return key
 
     @callback
     def _async_current(self, panel: Panel) -> tuple[Use, Voice | None]:
@@ -696,9 +671,7 @@ class VoiceFillers:
         """Push the set of a voice, synthesizing it first if needed."""
         if (filler_set := await self._async_set(panel, voice)) is None:
             return
-        panel.generation = _summary(
-            list(filler_set.clips), filler_set.rejected, voice.tag
-        )
+        panel.generation = _summary(list(filler_set.clips), filler_set.rejected)
         failures = 0
         while not filler_set.expired:
             clips = _fitting(filler_set.clips, panel.limits)
@@ -849,7 +822,7 @@ class VoiceFillers:
                         attempts.count += 1
                         if filler_set is None:
                             return None
-                        if (voice.key, voice.tag) != self._async_key(
+                        if voice.key != self._async_key(
                             voice.engine,
                             voice.language,
                             voice.options,
@@ -891,7 +864,7 @@ class VoiceFillers:
             _LOGGER.info("Left out filler words: %s", rejected)
         if len(clips) < MIN_FILES:
             self._unusable.add(voice.key)
-            panel.generation = _summary(clips, rejected, voice.tag)
+            panel.generation = _summary(clips, rejected)
             _LOGGER.warning(
                 "The voice of %s gives too few usable filler words: %s",
                 panel.entry.title,
@@ -902,11 +875,10 @@ class VoiceFillers:
 
     async def _async_synthesize(self, voice: Voice, text: str) -> bytes:
         """Return a phrase as the pipeline's text-to-speech renders it."""
-        message = spoken(text, voice.tag)
         if voice.key in self._uncached:
             media_source_id = tts.generate_media_source_id(
                 self.hass,
-                message,
+                text,
                 engine=voice.engine,
                 language=voice.language,
                 options=dict(voice.options),
@@ -920,7 +892,7 @@ class VoiceFillers:
             language=voice.language,
             options=dict(voice.options),
         )
-        stream.async_set_message(message)
+        stream.async_set_message(text)
         return b"".join([chunk async for chunk in stream.async_stream_result()])
 
 

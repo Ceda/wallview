@@ -29,13 +29,7 @@ from custom_components.wallview.filler_audio import (
     RejectedAudioError,
     prepare,
 )
-from custom_components.wallview.fillers import (
-    LANGUAGES,
-    TAG_MODELS,
-    audio_tag,
-    primary_subtag,
-    spoken,
-)
+from custom_components.wallview.fillers import LANGUAGES, primary_subtag
 from custom_components.wallview.voice_fillers import DATA_FILLERS
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -101,7 +95,7 @@ class FakeTTS(TextToSpeechEntity):
     _attr_name = "Fake"
     _attr_default_language = "cs-CZ"
     _attr_supported_languages = ["cs-CZ", "en-US", "de-DE"]
-    _attr_supported_options = ["voice", "speed", "model"]
+    _attr_supported_options = ["voice", "speed"]
 
     def __init__(self) -> None:
         """Initialize the engine."""
@@ -111,15 +105,13 @@ class FakeTTS(TextToSpeechEntity):
         self.failures = 0
         self.hang: asyncio.Event | None = None
         self.speed = 1
-        self.model: str | None = None
         self.unstable = False
 
     @property
     def default_options(self) -> dict[str, Any]:
         """Return the options the engine adds itself."""
         unstable = self.unstable and len(self.spoken) < 40
-        model = {} if self.model is None else {"model": self.model}
-        return {"speed": object() if unstable else self.speed, **model}
+        return {"speed": object() if unstable else self.speed}
 
     async def async_get_tts_audio(
         self, message: str, language: str, options: dict[str, Any]
@@ -295,25 +287,6 @@ async def speech(hass: HomeAssistant, tmp_path: Path) -> AsyncGenerator[FakeTTS]
 
 
 @pytest.fixture
-def elevenlabs(
-    hass: HomeAssistant, speech: FakeTTS, entity_registry: er.EntityRegistry
-) -> None:
-    """Register the fake engine's entity as one of ElevenLabs.
-
-    Home Assistant gives an entity without a unique ID no registered entity ID,
-    and a new registry entry no ID that has a state.
-    """
-    state = hass.states.get(speech.entity_id)
-    assert state is not None
-    hass.states.async_remove(speech.entity_id)
-    entity = entity_registry.async_get_or_create(
-        "tts", "elevenlabs", "fake", suggested_object_id="fake"
-    )
-    assert entity.entity_id == speech.entity_id
-    hass.states.async_set(speech.entity_id, state.state, state.attributes)
-
-
-@pytest.fixture
 def panel_entities(
     hass: HomeAssistant,
     entity_registry: er.EntityRegistry,
@@ -447,7 +420,7 @@ async def test_set_is_synthesized_and_pushed(
         "key": key,
         "key_2": key,
         "held": [key],
-        "generation": {"accepted": list(CZECH), "rejected": {}, "tag": ""},
+        "generation": {"accepted": list(CZECH), "rejected": {}},
         "attempts": 0,
         "push_error": None,
     }
@@ -1232,122 +1205,6 @@ def test_texts(language: str) -> None:
     assert all(1 <= len(text) <= 40 and not set("[]") & set(text) for text in texts)
     assert "Podívám se na to." in LANGUAGES["cs"]
     assert not {"Podívám se.", "Mrknu na to.", "Zjistím to."} & set(LANGUAGES["cs"])
-
-
-@pytest.mark.parametrize(
-    ("platform", "options", "tag"),
-    [
-        ("elevenlabs", {"model": "eleven_v3"}, "[thoughtful]"),
-        ("elevenlabs", {"model": "eleven_v4"}, "[thoughtful]"),
-        ("elevenlabs", {"model": "eleven_v4_turbo"}, "[thoughtful]"),
-        ("elevenlabs", {"model": "eleven_multilingual_v2"}, ""),
-        ("elevenlabs", {"model": "eleven_flash_v2_5"}, ""),
-        ("elevenlabs", {"model": "eleven_v3_conversational"}, ""),
-        ("elevenlabs", {}, ""),
-        ("elevenlabs", {"model": None}, ""),
-        ("google_translate", {"model": "eleven_v4_turbo"}, ""),
-        (None, {"model": "eleven_v4_turbo"}, ""),
-    ],
-)
-def test_audio_tag(platform: str | None, options: dict[str, Any], tag: str) -> None:
-    """Test only a model known to perform audio tags gets one."""
-    assert audio_tag(platform, options) == tag
-    assert spoken("Moment.", tag) == ("[thoughtful] Moment." if tag else "Moment.")
-
-
-@pytest.mark.usefixtures("elevenlabs")
-async def test_expressive_tag_with_a_tag_model(
-    hass: HomeAssistant,
-    speech: FakeTTS,
-    panel: FakePanel,
-    wallview_entry: MockConfigEntry,
-) -> None:
-    """Test a model that performs audio tags gives a new, tagged set."""
-    speech.model = "eleven_multilingual_v2"
-    await _setup(hass, wallview_entry)
-    assert speech.spoken == list(CZECH)
-    plain = panel.commits[-1]["key"]
-
-    speech.model = "eleven_v4_turbo"
-    hass.states.async_set("assist_satellite.panel", "listening")
-    hass.states.async_set("assist_satellite.panel", "idle")
-    await _settle(hass)
-
-    assert panel.commits[-1]["key"] != plain
-    assert speech.spoken[len(CZECH) :] == [f"[thoughtful] {text}" for text in CZECH]
-    assert [put["text"] for put in panel.puts[len(CZECH) :]] == list(CZECH)
-    assert _state(hass, wallview_entry)["generation"]["tag"] == "[thoughtful]"
-
-
-@pytest.mark.usefixtures("elevenlabs")
-async def test_tag_is_part_of_the_key(
-    hass: HomeAssistant,
-    speech: FakeTTS,
-    panel: FakePanel,
-    wallview_entry: MockConfigEntry,
-) -> None:
-    """Test the same voice and model without the tag gives a new set."""
-    speech.model = "eleven_v4_turbo"
-    await _setup(hass, wallview_entry)
-    tagged = panel.commits[-1]["key"]
-
-    with patch.dict(TAG_MODELS, {"elevenlabs": frozenset()}):
-        hass.states.async_set("assist_satellite.panel", "listening")
-        hass.states.async_set("assist_satellite.panel", "idle")
-        await _settle(hass)
-
-    assert panel.commits[-1]["key"] != tagged
-    assert speech.spoken[len(CZECH) :] == list(CZECH)
-
-
-@pytest.mark.usefixtures("elevenlabs")
-async def test_regenerated_set_is_tagged(
-    hass: HomeAssistant,
-    speech: FakeTTS,
-    panel: FakePanel,
-    wallview_entry: MockConfigEntry,
-) -> None:
-    """Test regenerating asks for the tagged phrases too."""
-    speech.model = "eleven_v4_turbo"
-    await _setup(hass, wallview_entry)
-    hass.data[DATA_TTS_MANAGER].mem_cache.clear()
-
-    await hass.services.async_call(
-        DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
-    )
-    await _settle(hass)
-
-    assert len(panel.commits) == 2
-    assert len(speech.spoken) == 2 * len(CZECH)
-    assert speech.spoken[-len(CZECH) :] == [f"[thoughtful] {text}" for text in CZECH]
-
-
-@pytest.mark.usefixtures("elevenlabs")
-async def test_no_tag_without_the_model_option(
-    hass: HomeAssistant,
-    speech: FakeTTS,
-    panel: FakePanel,
-    wallview_entry: MockConfigEntry,
-) -> None:
-    """Test ElevenLabs that names no model, as before HA 2026.12, gets no tag."""
-    await _setup(hass, wallview_entry)
-
-    assert speech.spoken == list(CZECH)
-    assert _state(hass, wallview_entry)["generation"]["tag"] == ""
-
-
-async def test_no_tag_for_another_engine(
-    hass: HomeAssistant,
-    speech: FakeTTS,
-    panel: FakePanel,
-    wallview_entry: MockConfigEntry,
-) -> None:
-    """Test another engine gets no tag, whatever its model is called."""
-    speech.model = "eleven_v4_turbo"
-    await _setup(hass, wallview_entry)
-
-    assert speech.spoken == list(CZECH)
-    assert _state(hass, wallview_entry)["generation"]["tag"] == ""
 
 
 def test_primary_subtag() -> None:
