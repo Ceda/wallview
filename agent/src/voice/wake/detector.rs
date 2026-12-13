@@ -77,6 +77,11 @@ impl Smoother {
         Smoother { cutoff: (cutoff * 255.0) as u8, values: vec![0; window], last: 0, ignore: -COOL_OFF_SLICES, fresh: false, highest: 0 }
     }
 
+    fn set_window(&mut self, window: usize) {
+        self.values = vec![0; window];
+        self.last = 0;
+    }
+
     fn clear(&mut self) {
         self.values.fill(0);
         self.ignore = -COOL_OFF_SLICES;
@@ -152,6 +157,14 @@ impl WakeWord {
 
     pub fn set_cutoff(&mut self, cutoff: u8) {
         self.smoother.cutoff = cutoff;
+    }
+
+    pub fn window(&self) -> usize {
+        self.smoother.values.len()
+    }
+
+    pub fn set_window(&mut self, window: usize) {
+        self.smoother.set_window(window);
     }
 
     fn reset(&mut self) {
@@ -304,6 +317,18 @@ mod tests {
         let mut smoother = Smoother::new(0.5, 3);
         smoother.ignore = 0;
         assert!(run(&mut smoother, &[Some(127), Some(127), Some(127)]).is_empty());
+    }
+
+    #[test]
+    fn a_shorter_window_detects_two_outputs_sooner() {
+        let mut slices: Vec<Option<u8>> = vec![Some(0); 100];
+        slices.extend([Some(200); 4]);
+        let mut manifest_window = Smoother::new(0.5, 5);
+        assert_eq!(run(&mut manifest_window, &slices), vec![(103, (160, 200))]);
+        let mut shorter = Smoother::new(0.5, 5);
+        shorter.set_window(3);
+        assert_eq!(shorter.values.len(), 3);
+        assert_eq!(run(&mut shorter, &slices), vec![(101, (133, 200))]);
     }
 
     #[test]

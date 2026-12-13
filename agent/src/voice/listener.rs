@@ -19,6 +19,7 @@ const SENSITIVITY_CUTOFFS: [(&str, Cutoffs); 3] = [
     ("hey_jarvis", Cutoffs { slightly: 247, moderately: 235, very: 212 }),
     ("hey_mycroft", Cutoffs { slightly: 253, moderately: 242, very: 237 }),
 ];
+const SLIDING_WINDOWS: [(&str, usize); 1] = [("okay_nabu", 3)];
 
 struct Cutoffs {
     slightly: u8,
@@ -62,6 +63,10 @@ fn sensitivity_cutoff(id: &str, sensitivity: Sensitivity) -> Option<u8> {
     })
 }
 
+fn sliding_window(id: &str) -> Option<usize> {
+    SLIDING_WINDOWS.iter().find(|(model, _)| *model == id).map(|&(_, window)| window)
+}
+
 pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<WakeWord>, Vec<String>) {
     let mut words = Vec::new();
     let mut problems = Vec::new();
@@ -70,6 +75,9 @@ pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<
             Ok(mut word) => {
                 if let Some(cutoff) = sensitivity_cutoff(id, sensitivity) {
                     word.set_cutoff(cutoff);
+                }
+                if let Some(window) = sliding_window(id) {
+                    word.set_window(window);
                 }
                 words.push(word);
             }
@@ -82,6 +90,7 @@ pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<
 struct Counts {
     id: String,
     cutoff: f32,
+    sliding_window: usize,
     detections: u64,
     per_hour: Vec<u64>,
     highest_per_minute: [u64; HISTOGRAM_BINS],
@@ -109,7 +118,7 @@ impl Counter {
             self.words = detector
                 .words()
                 .iter()
-                .map(|word| Counts { id: word.id.clone(), cutoff: word.cutoff(), detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS] })
+                .map(|word| Counts { id: word.id.clone(), cutoff: word.cutoff(), sliding_window: word.window(), detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS] })
                 .collect();
         }
         self.write();
@@ -161,6 +170,7 @@ impl Counter {
                     counts.id.clone(),
                     json!({
                         "cutoff": rounded(counts.cutoff),
+                        "sliding_window": counts.sliding_window,
                         "detections": counts.detections,
                         "detections_per_hour": counts.per_hour,
                         "highest_per_minute": counts.highest_per_minute,
@@ -286,6 +296,40 @@ mod tests {
     }
 
     #[test]
+    fn okay_nabu_averages_over_three_outputs_and_other_models_keep_their_manifest() {
+        assert_eq!(sliding_window("okay_nabu"), Some(3));
+        for id in ["hey_jarvis", "hey_mycroft", "alexa", "custom"] {
+            assert_eq!(sliding_window(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_count_report_names_the_window_of_each_model() {
+        let mut counter = Counter::new(PathBuf::new(), PathBuf::new());
+        counter.words.push(Counts { id: "okay_nabu".into(), cutoff: 0.69, sliding_window: 3, detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS] });
+        counter.words.push(Counts { id: "alexa".into(), cutoff: 0.9, sliding_window: 5, detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS] });
+        let report = counter.report();
+        assert_eq!(report["models"]["okay_nabu"]["sliding_window"], 3);
+        assert_eq!(report["models"]["alexa"]["sliding_window"], 5);
+    }
+
+    #[test]
+    #[ignore = "needs WALLVIEW_WAKE_MODELS"]
+    fn loading_applies_the_window_to_okay_nabu_only() {
+        let Some(directory) = models() else {
+            return;
+        };
+        let scratch = scratch("window");
+        fs::copy(directory.join("okay_nabu.tflite"), scratch.join("okay_nabu.tflite")).unwrap();
+        fs::write(scratch.join("okay_nabu.json"), MANIFEST).unwrap();
+        fs::write(scratch.join("custom.json"), MANIFEST.replace("\"sliding_window_size\":5", "\"sliding_window_size\":7")).unwrap();
+        let (words, problems) = load(&scratch, &["okay_nabu".to_string(), "custom".to_string()], Sensitivity::Moderately);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(words.iter().map(|word| (word.id.as_str(), word.window())).collect::<Vec<_>>(), [("okay_nabu", 3), ("custom", 7)]);
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
     fn lists_only_complete_microwakeword_models() {
         let directory = scratch("installed");
         fs::write(directory.join("okay_nabu.json"), MANIFEST).unwrap();
@@ -345,6 +389,7 @@ mod tests {
         assert_eq!(report["input"], "file");
         assert_eq!(report["minutes"], 1);
         assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.851);
+        assert_eq!(report["models"]["okay_nabu"]["sliding_window"], 3);
         assert_eq!(report["models"]["okay_nabu"]["detections"], 0);
         assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([0]));
         let histogram: Vec<u64> = serde_json::from_value(report["models"]["okay_nabu"]["highest_per_minute"].clone()).unwrap();
