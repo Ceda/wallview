@@ -144,10 +144,11 @@ NO_LIMITS: Final = Limits(0, 0, 0, 0)
 
 @dataclass
 class Attempts:
-    """How often the set of one key was synthesized, or failed to."""
+    """Syntheses of one key that failed or whose set no panel has confirmed."""
 
     count: int = 0
     retry_at: float = 0.0
+    reported: bool = False
 
 
 @dataclass
@@ -674,7 +675,7 @@ class VoiceFillers:
                 _LOGGER.warning(
                     "%s accepts too few of the filler words", panel.entry.title
                 )
-                return
+                break
             panel.reconnected.clear()
             try:
                 await self._async_push(panel, voice, clips)
@@ -694,6 +695,7 @@ class VoiceFillers:
                     pass
                 continue
             panel.push_error = None
+            self._attempts.pop(voice.key, None)
             if voice.key not in panel.held:
                 panel.held.append(voice.key)
             panel.forced_key = ""
@@ -786,6 +788,15 @@ class VoiceFillers:
                     return cached
                 attempts = self._attempts.setdefault(voice.key, Attempts())
                 if attempts.count >= MAX_GENERATION_ATTEMPTS:
+                    if not attempts.reported:
+                        attempts.reported = True
+                        _LOGGER.warning(
+                            "No more filler words are synthesized for the voice of %s:"
+                            " %s attempts ended without a set on a panel."
+                            " wallview.regenerate_voice_fillers starts over",
+                            panel.entry.title,
+                            attempts.count,
+                        )
                     return None
                 delay = attempts.retry_at - time.monotonic()
                 if delay <= 0:
@@ -804,7 +815,7 @@ class VoiceFillers:
                             error,
                         )
                         if attempts.count >= MAX_GENERATION_ATTEMPTS:
-                            return None
+                            continue
                         delay = GENERATION_RETRY_SECONDS[attempts.count - 1]
                         attempts.retry_at = time.monotonic() + delay
                     else:
@@ -817,6 +828,9 @@ class VoiceFillers:
                             voice.options,
                             voice.filler_language,
                         ):
+                            panel.generation = {
+                                "dropped": "the voice changed during synthesis"
+                            }
                             self.hass.loop.call_soon(self._async_request_all)
                             return None
                         self._sets[voice.key] = filler_set

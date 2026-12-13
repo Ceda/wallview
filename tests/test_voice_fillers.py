@@ -430,7 +430,7 @@ async def test_set_is_synthesized_and_pushed(
             "accepted": [text for text, _ in CZECH.texts],
             "rejected": {},
         },
-        "attempts": 1,
+        "attempts": 0,
         "push_error": None,
     }
 
@@ -701,6 +701,7 @@ async def test_engine_attempts_are_limited(
     panel_device: dr.DeviceEntry,
     wallview_entry: MockConfigEntry,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     error: str,
 ) -> None:
     """Test a set is given up after the last attempt."""
@@ -722,6 +723,7 @@ async def test_engine_attempts_are_limited(
     assert _state(hass, wallview_entry)["attempts"] == 2
     assert not panel.puts
     assert "error" in _state(hass, wallview_entry)["generation"]
+    assert caplog.text.count("No more filler words are synthesized") == 1
 
 
 async def test_synthesis_waits_for_quiet(
@@ -819,12 +821,13 @@ async def test_refused_set_is_not_synthesized_without_end(
     panel_device: dr.DeviceEntry,
     wallview_entry: MockConfigEntry,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test a refused set is dropped when it expires, and made a few times only."""
     monkeypatch.setattr(voice_fillers, "SET_LIFETIME_SECONDS", 0.3)
     monkeypatch.setattr(voice_fillers, "CALL_RETRY_SECONDS", (0.5,))
     monkeypatch.setattr(voice_fillers, "MAX_GENERATION_ATTEMPTS", 2)
-    panel.put_failures = 1000
+    panel.put_failures = 5
     await _setup(hass, wallview_entry)
 
     assert panel.put_attempts == 1
@@ -836,6 +839,26 @@ async def test_refused_set_is_not_synthesized_without_end(
     assert panel.put_attempts == 2
     assert _state(hass, wallview_entry)["attempts"] == 2
     assert not panel.commits
+    assert caplog.text.count("No more filler words are synthesized") == 1
+
+
+async def test_committed_sets_are_not_limited(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    panel_device: dr.DeviceEntry,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test a voice the panel keeps evicting is synthesized as often as needed."""
+    await _setup(hass, wallview_entry)
+
+    for _ in range(voice_fillers.MAX_GENERATION_ATTEMPTS + 2):
+        panel.held.clear()
+        hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
+        await _settle(hass)
+
+    assert len(panel.commits) == voice_fillers.MAX_GENERATION_ATTEMPTS + 3
+    assert _state(hass, wallview_entry)["attempts"] == 0
 
 
 @pytest.mark.parametrize("change", ["pipeline", "default_options"])
@@ -862,6 +885,30 @@ async def test_voice_changed_during_synthesis(
     assert old != new
     assert {put["key"] for put in panel.puts} == {new}
     assert [commit["key"] for commit in panel.commits] == [new]
+
+
+async def test_dropped_set_is_shown(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test the diagnostics say that a set of a changed voice was dropped."""
+    monkeypatch.setattr(voice_fillers, "CALL_RETRY_SECONDS", (600,))
+    speech.hang = asyncio.Event()
+    assert await hass.config_entries.async_setup(wallview_entry.entry_id)
+    await _until(lambda: speech.spoken)
+
+    speech.speed = 2
+    panel.use_failures = 1
+    speech.hang.set()
+    await _settle(hass)
+
+    assert _state(hass, wallview_entry)["generation"] == {
+        "dropped": "the voice changed during synthesis"
+    }
+    assert not panel.puts
 
 
 async def test_regenerate_while_another_panel_synthesizes(
