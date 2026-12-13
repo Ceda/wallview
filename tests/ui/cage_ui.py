@@ -157,10 +157,13 @@ def log_count(ui_log, text):
 
 def sleep_and_wake(agent, alive, browser_log, ui_log, sleep, clock, screen, surface, label):
     drawn_before = log_count(ui_log, f"screen {screen}: {surface}")
+    faded_in_before = log_count(ui_log, "the clock faded in")
     agent.send("dashboard", display={"sleep": sleep}, clock=clock)
     check(wait(screen_is(alive, screen), 5), f"sleep {label} shows {screen}")
     check(agent.screen_reported(screen), f"sleep {label} reports the screen {screen} to the agent")
     check(wait(lambda: log_count(ui_log, f"screen {screen}: {surface}") > drawn_before, 5), f"sleep {label} draws the {surface} surface")
+    if surface == "clock":
+        check(wait(lambda: log_count(ui_log, "the clock faded in") > faded_in_before, 2), f"sleep {label} fades the clock in")
     time.sleep(0.3)
     covered = time.monotonic_ns()
     time.sleep(2)

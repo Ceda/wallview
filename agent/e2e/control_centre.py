@@ -57,7 +57,12 @@ def prepare():
 
 
 def duty():
-    return int(read(f"{BACKLIGHT}/brightness"))
+    for _ in range(100):
+        text = read(f"{BACKLIGHT}/brightness")
+        if text:
+            return int(text)
+        time.sleep(0.001)
+    raise RuntimeError("the backlight's brightness stays empty")
 
 
 def stored_volume():

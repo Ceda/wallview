@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 pub const HOLD: Duration = Duration::from_millis(50);
-pub const FADE: Duration = Duration::from_millis(150);
+pub const SHOW: Duration = Duration::from_millis(400);
+pub const FADE: Duration = Duration::from_millis(350);
 pub const FRAME: Duration = Duration::from_micros(16_667);
 pub const GUARD: Duration = Duration::from_secs(1);
 pub const LEVELS: usize = 32;
@@ -25,28 +26,68 @@ pub fn premultiply(rgba: &[u8], alpha: u8, bgra: &mut [u8]) {
     }
 }
 
+fn eased(progress: f32) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
+fn progress_at_frame_end(elapsed: Duration, length: Duration) -> f32 {
+    let frame_end = (FRAME * (elapsed.as_nanos() / FRAME.as_nanos() + 1) as u32).min(length);
+    frame_end.as_secs_f32() / length.as_secs_f32()
+}
+
+fn until_next_frame(elapsed: Duration, length: Duration) -> Duration {
+    let into_frame = Duration::from_nanos((elapsed.as_nanos() % FRAME.as_nanos()) as u64);
+    (FRAME - into_frame).min(length - elapsed)
+}
+
+fn between(from: u8, to: u8, progress: f32) -> u8 {
+    (from as f32 + (to as f32 - from as f32) * eased(progress)).round() as u8
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Show {
+    started: Instant,
+    from: u8,
+}
+
+impl Show {
+    pub fn start(now: Instant, from: u8) -> Show {
+        Show { started: now, from }
+    }
+
+    pub fn alpha(&self, now: Instant) -> Option<u8> {
+        let elapsed = now.saturating_duration_since(self.started);
+        (elapsed < SHOW).then(|| between(self.from, 255, progress_at_frame_end(elapsed, SHOW)))
+    }
+
+    pub fn next_change(&self, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.started);
+        (elapsed < SHOW).then(|| until_next_frame(elapsed, SHOW))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Hide {
     started: Instant,
     black: bool,
+    from: u8,
 }
 
 impl Hide {
-    pub fn start(now: Instant, black: bool) -> Hide {
-        Hide { started: now, black }
+    pub fn start(now: Instant, black: bool, from: u8) -> Hide {
+        Hide { started: now, black, from }
     }
 
     pub fn alpha(&self, now: Instant) -> Option<u8> {
         let elapsed = now.saturating_duration_since(self.started);
         let Some(fading) = elapsed.checked_sub(HOLD) else {
-            return Some(255);
+            return Some(self.from);
         };
         if fading >= FADE {
             return None;
         }
-        let frame_end = (FRAME * (fading.as_nanos() / FRAME.as_nanos() + 1) as u32).min(FADE);
-        let left = 1.0 - frame_end.as_secs_f32() / FADE.as_secs_f32();
-        let alpha = (255.0 * left.powi(3)).round() as u8;
+        let alpha = between(self.from, 0, progress_at_frame_end(fading, FADE));
         Some(if self.black { black_alpha(alpha) } else { alpha })
     }
 
@@ -70,10 +111,7 @@ impl Hide {
         match elapsed.checked_sub(HOLD) {
             None => Some(HOLD - elapsed),
             Some(fading) if fading >= FADE => GUARD.checked_sub(elapsed).filter(|left| !left.is_zero()),
-            Some(fading) => {
-                let into_frame = Duration::from_nanos((fading.as_nanos() % FRAME.as_nanos()) as u64);
-                Some((FRAME - into_frame).min(FADE - fading))
-            }
+            Some(fading) => Some(until_next_frame(fading, FADE)),
         }
     }
 }
@@ -83,28 +121,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn holds_the_frame_then_eases_out_and_ends_after_the_fade() {
+    fn holds_the_frame_then_eases_in_and_out_and_ends_after_the_fade() {
         let start = Instant::now();
-        let hide = Hide::start(start, false);
+        let hide = Hide::start(start, false, 255);
         let at = |milliseconds: u64| hide.alpha(start + Duration::from_millis(milliseconds));
         assert_eq!(at(0), Some(255));
         assert_eq!(at(49), Some(255));
-        assert_eq!(at(50), Some(179));
-        assert_eq!(at(125), Some(22));
+        assert!(at(50).unwrap() > 250, "{:?}", at(50));
+        assert!(at(225).unwrap().abs_diff(128) < 12, "{:?}", at(225));
         assert_eq!(at(117), at(120));
-        assert_eq!(at(199), Some(0));
-        assert_eq!(at(200), None);
-        let alphas: Vec<u8> = (50..200).map(|milliseconds| at(milliseconds).unwrap()).collect();
+        assert_eq!(at(399), Some(0));
+        assert_eq!(at(400), None);
+        let alphas: Vec<u8> = (50..400).map(|milliseconds| at(milliseconds).unwrap()).collect();
         assert!(alphas.windows(2).all(|pair| pair[0] >= pair[1]), "{alphas:?}");
-        let first_frame = 255 - at(50).unwrap();
-        let last_frame = at(166).unwrap() - at(183).unwrap();
-        assert!(first_frame > 10 * last_frame, "{first_frame} then {last_frame}");
+        let steps: Vec<u8> = alphas.windows(2).map(|pair| pair[0] - pair[1]).collect();
+        assert!(steps.iter().all(|step| *step <= 20), "{steps:?}");
+    }
+
+    #[test]
+    fn a_hide_starts_from_the_alpha_a_show_had_reached() {
+        let start = Instant::now();
+        let hide = Hide::start(start, false, 100);
+        assert_eq!(hide.alpha(start), Some(100));
+        assert!(hide.alpha(start + HOLD + FADE / 2).unwrap().abs_diff(50) <= 6);
+        assert_eq!(hide.alpha(start + HOLD + FADE - Duration::from_millis(1)), Some(0));
+    }
+
+    #[test]
+    fn a_show_eases_from_its_start_to_opaque_once_a_frame() {
+        let start = Instant::now();
+        let show = Show::start(start, 0);
+        assert_eq!(show.next_change(start), Some(FRAME));
+        let mut now = start;
+        let mut alphas = Vec::new();
+        while let Some(alpha) = show.alpha(now) {
+            alphas.push(alpha);
+            now += show.next_change(now).unwrap();
+        }
+        assert_eq!(now.duration_since(start), SHOW);
+        assert_eq!(alphas.len(), SHOW.as_nanos().div_ceil(FRAME.as_nanos()) as usize);
+        assert_eq!(*alphas.last().unwrap(), 255);
+        assert!(alphas[0] < 5, "{alphas:?}");
+        assert!(alphas.windows(2).all(|pair| pair[0] <= pair[1]), "{alphas:?}");
+        assert!(alphas.windows(2).all(|pair| pair[1] - pair[0] <= 17), "{alphas:?}");
+        assert_eq!(show.next_change(now), None);
+        let resumed = Show::start(start, 200);
+        assert!(resumed.alpha(start).unwrap() >= 200);
     }
 
     #[test]
     fn steps_once_a_frame_from_the_end_of_the_hold() {
         let start = Instant::now();
-        let hide = Hide::start(start, false);
+        let hide = Hide::start(start, false, 255);
         assert_eq!(hide.next_change(start), Some(HOLD));
         assert_eq!(hide.next_change(start + Duration::from_millis(30)), Some(Duration::from_millis(20)));
         assert_eq!(hide.next_change(start + HOLD), Some(FRAME));
@@ -123,7 +191,7 @@ mod tests {
     #[test]
     fn guards_for_a_second_from_the_start() {
         let start = Instant::now();
-        let hide = Hide::start(start, false);
+        let hide = Hide::start(start, false, 255);
         assert!(hide.guarding(start));
         assert!(hide.guarding(start + HOLD + FADE));
         assert!(hide.guarding(start + GUARD - Duration::from_millis(1)));
@@ -149,7 +217,7 @@ mod tests {
     #[test]
     fn black_fades_through_its_levels_and_reaches_zero_once() {
         let start = Instant::now();
-        let hide = Hide::start(start, true);
+        let hide = Hide::start(start, true, 255);
         let mut now = start;
         let mut alphas = Vec::new();
         while let Some(alpha) = hide.alpha(now) {
@@ -158,7 +226,10 @@ mod tests {
             }
             now += hide.next_change(now).unwrap();
         }
-        assert_eq!(alphas, vec![255, 181, 124, 75, 42, 25, 9, 0]);
+        assert_eq!(alphas.first(), Some(&255));
+        assert_eq!(alphas.last(), Some(&0));
+        assert!(alphas.windows(2).all(|pair| pair[0] > pair[1]), "{alphas:?}");
+        assert!(alphas.len() > 15, "{alphas:?}");
         assert!(alphas.iter().all(|alpha| level_alpha(nearest_level(*alpha)) == *alpha));
     }
 

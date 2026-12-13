@@ -21,6 +21,16 @@ def write(path, value):
         file.write(f"{value}\n")
 
 
+def duty():
+    for _ in range(100):
+        with open(f"{BACKLIGHT}/brightness") as file:
+            text = file.read().strip()
+        if text:
+            return int(text)
+        time.sleep(0.001)
+    raise RuntimeError("the backlight's brightness stays empty")
+
+
 def prepare():
     os.makedirs(BACKLIGHT)
     for name, value in {"brightness": 833, "max_brightness": MAX_BRIGHTNESS, "bl_power": 0, "scale": "linear"}.items():
@@ -211,8 +221,7 @@ async def over_mqtt(panel):
     await panel.until("the agent reaches the broker", lambda: panel.broker.topic("/backlight/state") and len(panel.broker.subscribed) == 3, 20)
     discovery = json.loads(panel.broker.published[panel.broker.topic("/backlight/config")])
     await panel.until("MQTT discovery lists the effects", lambda: discovery.get("effect") is True and discovery.get("effect_list") == EFFECTS)
-    with open(f"{BACKLIGHT}/brightness") as file:
-        plain = int(file.read())
+    plain = duty()
     await panel.mqtt_shows("the MQTT light reads plain Auto", plain, "Auto")
     panel.mqtt(state="ON", brightness=1000)
     await panel.mqtt_shows("an MQTT brightness adjusts Auto", 1000, "Auto (adjusted)")
