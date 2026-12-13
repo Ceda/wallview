@@ -277,6 +277,7 @@ struct Subscriptions {
     replay_pending: bool,
     resend_result: bool,
     diagnostics: Arc<DiagnosticsCalls>,
+    rest_session: Option<crate::radio::RestClientSession>,
 }
 
 #[derive(Default)]
@@ -811,17 +812,22 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
     let ClientContext { sender, device, keys, key_session, advertisement, services, .. } = *context;
     let incidents = &services.incidents;
     match message_type {
-        HELLO_REQUEST => send_message(
-            sender,
-            HELLO_RESPONSE,
-            HelloResponse {
-                api_version_major: 1,
-                api_version_minor: 10,
-                server_info: format!("WallView {}", env!("CARGO_PKG_VERSION")),
-                name: device.node_name(),
-                ..Default::default()
-            },
-        )?,
+        HELLO_REQUEST => {
+            send_message(
+                sender,
+                HELLO_RESPONSE,
+                HelloResponse {
+                    api_version_major: 1,
+                    api_version_minor: 10,
+                    server_info: format!("WallView {}", env!("CARGO_PKG_VERSION")),
+                    name: device.node_name(),
+                    ..Default::default()
+                },
+            )?;
+            if key_session.key.is_some() && subscriptions.rest_session.is_none() {
+                subscriptions.rest_session = crate::radio::open_rest_client(session.peer());
+            }
+        }
         GET_TIME_RESPONSE if key_session.key.is_some() => {
             if let Some(requested) = subscriptions.pending_time_request.take() {
                 if let Ok(response) = GetTimeResponse::decode(data) {
@@ -952,6 +958,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 KeyChange::Clear => {
                     let cleared = device.invalidate_sign_in().and_then(|()| keys.clear(key_session)).is_ok();
                     if cleared {
+                        crate::radio::forget_rest_client();
                         device.tokens.sign_out();
                     }
                     cleared

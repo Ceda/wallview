@@ -6,6 +6,7 @@ mod flasher;
 mod gbl;
 mod images;
 mod link;
+mod rest_proxy;
 mod router;
 mod spinel;
 #[cfg(test)]
@@ -32,8 +33,10 @@ use border_router::BorderRouter;
 use flasher::{Outcome, Payload, Running, Step};
 use images::{Firmware, Image};
 use link::Serial;
+use rest_proxy::RestProxy;
 
 pub use check::command as check_command;
+pub use rest_proxy::{forget_client as forget_rest_client, open_client as open_rest_client, ClientSession as RestClientSession};
 
 const MODE_FILE: &str = "/data/wallview/radio-mode";
 const FLOW_CONTROL_FILE: &str = "/data/wallview/radio-flow-control";
@@ -1478,6 +1481,13 @@ fn router_service(radio: &Radio) -> io::Result<()> {
 fn border_router(radio: &Radio) -> io::Result<()> {
     let serial = link::serial_path();
     let hardware_flow = border_router_flow(fs::read_to_string(FLOW_CONTROL_FILE).ok().as_deref());
+    let proxy = match RestProxy::start() {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            radio.set_border_router(BorderRouterState::Failed(error.to_string()));
+            return Err(error);
+        }
+    };
     let result = loop {
         if !wait_for_backbone(radio) {
             break Ok(BorderRouterExit::Stopped);
@@ -1497,9 +1507,9 @@ fn border_router(radio: &Radio) -> io::Result<()> {
             }
         };
         crate::log_notice!(
-            "radio: otbr-agent started on {serial}, flow control {}, REST API on port {}",
+            "radio: otbr-agent started on {serial}, flow control {}, REST API behind the proxy on port {}",
             if hardware_flow { "hardware" } else { "none" },
-            border_router::REST_PORT
+            rest_proxy::LISTEN_PORT
         );
         radio.set_border_router(BorderRouterState::Running);
         let exit = loop {
@@ -1525,6 +1535,7 @@ fn border_router(radio: &Radio) -> io::Result<()> {
             other => break other,
         }
     };
+    drop(proxy);
     radio.set_border_router(match &result {
         Ok(_) => BorderRouterState::Stopped,
         Err(error) => BorderRouterState::Failed(error.to_string()),

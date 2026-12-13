@@ -15,7 +15,6 @@ const PIDFILE: &str = "/run/wallview/otbr-agent.pid";
 const NAME: &str = "otbr-agent";
 const THREAD_INTERFACE: &str = "wpan0";
 const BACKBONE_INTERFACE: &str = "wlan0";
-pub const REST_PORT: u16 = 8081;
 const LOG_LEVEL: &str = "5";
 const IPV6_CONF: &str = "/proc/sys/net/ipv6/conf";
 const BACKBONE_INDEX: &str = "/sys/class/net/wlan0/ifindex";
@@ -32,7 +31,6 @@ pub fn arguments(serial: &str, hardware_flow: bool) -> Vec<String> {
     if hardware_flow {
         radio.push_str("&uart-flow-control");
     }
-    let port = REST_PORT.to_string();
     [
         "-I",
         THREAD_INTERFACE,
@@ -41,9 +39,7 @@ pub fn arguments(serial: &str, hardware_flow: bool) -> Vec<String> {
         "--data-path",
         DATA_DIRECTORY,
         "--rest-listen-address",
-        "0.0.0.0",
-        "--rest-listen-port",
-        &port,
+        super::rest_proxy::SOCKET,
         "-d",
         LOG_LEVEL,
         &radio,
@@ -224,6 +220,7 @@ impl BorderRouter {
         command.args(arguments(serial, hardware_flow)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
         unsafe {
             command.pre_exec(move || {
+                libc::umask(0o077);
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -309,8 +306,8 @@ mod tests {
         assert_eq!(pair("-I"), Some("wpan0"));
         assert_eq!(pair("-B"), Some("wlan0"));
         assert_eq!(pair("--data-path"), Some("/data/wallview/thread"));
-        assert_eq!(pair("--rest-listen-address"), Some("0.0.0.0"));
-        assert_eq!(pair("--rest-listen-port"), Some("8081"));
+        assert_eq!(pair("--rest-listen-address"), Some("/run/wallview/otbr-rest/rest.sock"));
+        assert_eq!(pair("--rest-listen-port"), None);
     }
 
     #[test]
