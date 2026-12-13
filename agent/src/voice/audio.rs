@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use std::thread::{self, JoinHandle};
 
 use super::aec::Preset;
-use super::echo::{self, EchoPath, Reference, ReferenceConditioner, SharedLoopback};
+use super::echo::{self, Reference, ReferenceConditioner, SharedLoopback};
 use super::measure::{self, InjectedInput};
-use super::microphone::{high_pass, Chunk, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
+use super::microphone::{high_pass, reference_wanted, wiring, Chunk, Conditioner, Meter, Wiring, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
 use crate::media::{Claim, Format, Speaker, Tuning, CEILING_DBFS};
 
 pub use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
@@ -22,6 +22,9 @@ const CAPTURE_DEVICE: &str = "hw:CARD=PDM,DEV=0";
 const PLAYBACK_DEVICE: &str = "plughw:CARD=Pro,DEV=0";
 const PLAYBACK_START_MICROSECONDS: &str = "100000";
 const REAP_POLL: Duration = Duration::from_millis(20);
+const REFERENCE_RETRY: Duration = Duration::from_secs(5);
+const REFERENCE_RETRY_LIMIT: Duration = Duration::from_secs(60);
+const REFERENCE_STABLE: Duration = Duration::from_secs(60);
 const FULL_SCALE: f64 = 32_768.0;
 const LEVEL_BINS: usize = 120;
 const LEVEL_BOTTOM_DB: f64 = -(LEVEL_BINS as f64);
@@ -212,15 +215,88 @@ pub struct Capture {
     child: Option<Child>,
     reader: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
-    reference: Option<Reference>,
+    reference: ReferenceSlot,
     watcher: Option<JoinHandle<()>>,
     test_input: Option<Arc<AtomicBool>>,
     listening: bool,
 }
 
+type ReferenceSlot = Arc<Mutex<Option<Reference>>>;
+
+struct Reattach {
+    microphone_overrun: Arc<AtomicBool>,
+    slot: ReferenceSlot,
+    stopping: Arc<AtomicBool>,
+    next: Instant,
+    attempts: u32,
+    attached: Option<Instant>,
+    warned: bool,
+}
+
+impl Reattach {
+    fn new(microphone_overrun: Arc<AtomicBool>, slot: ReferenceSlot, stopping: Arc<AtomicBool>, warned: bool) -> Self {
+        Reattach { microphone_overrun, slot, stopping, next: Instant::now() + REFERENCE_RETRY, attempts: 0, attached: None, warned }
+    }
+
+    fn poll(&mut self, conditioner: &mut Conditioner) {
+        let now = Instant::now();
+        if !conditioner.wants_reference() || now < self.next {
+            return;
+        }
+        if self.attached.take().is_some_and(|at| now.duration_since(at) >= REFERENCE_STABLE) {
+            self.attempts = 0;
+        }
+        self.next = now + reference_wait(self.attempts);
+        self.attempts += 1;
+        match open_reference() {
+            Ok((reference, loopback, overrun)) => {
+                if !self.install(reference) {
+                    return;
+                }
+                conditioner.attach(loopback, vec![self.microphone_overrun.clone(), overrun]);
+                self.attached = Some(now);
+                self.warned = false;
+                crate::log_info!("voice: the speaker loopback is open again, the wake word hears the echo canceller while the panel plays");
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut self.warned, true) {
+                    crate::log_warning!("voice: cannot open the speaker loopback, the wake word hears the plain microphone, trying again every {} s at most: {error}", REFERENCE_RETRY_LIMIT.as_secs());
+                }
+            }
+        }
+    }
+
+    fn install(&self, reference: Reference) -> bool {
+        let mut slot = self.slot.lock().unwrap();
+        if self.stopping.load(Ordering::SeqCst) {
+            drop(slot);
+            retire(reference);
+            return false;
+        }
+        let previous = slot.replace(reference);
+        drop(slot);
+        if let Some(previous) = previous {
+            retire(previous);
+        }
+        true
+    }
+}
+
+fn reference_wait(attempts: u32) -> Duration {
+    (REFERENCE_RETRY * 2u32.pow(attempts.min(4) + 1)).min(REFERENCE_RETRY_LIMIT)
+}
+
+fn retire(mut reference: Reference) {
+    stop(&mut reference.child);
+    for thread in reference.threads {
+        let _ = thread.join();
+    }
+}
+
 fn spawn_reader(
     mut source: impl Read + Send + 'static,
     mut conditioner: Conditioner,
+    mut reattach: Option<Reattach>,
     gain: impl Fn() -> i32 + Send + 'static,
     deliver: impl Fn(Chunk) -> bool + Send + 'static,
     ended: impl FnOnce(&AtomicBool) + Send + 'static,
@@ -232,10 +308,18 @@ fn spawn_reader(
             match source.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(length) => {
-                    for chunk in conditioner.push(&buffer[..length], gain()) {
+                    for chunk in conditioner.begin(&buffer[..length], gain()) {
                         if !deliver(chunk) {
                             return;
                         }
+                    }
+                    for chunk in conditioner.complete() {
+                        if !deliver(chunk) {
+                            return;
+                        }
+                    }
+                    if let Some(reattach) = &mut reattach {
+                        reattach.poll(&mut conditioner);
                     }
                 }
             }
@@ -281,12 +365,13 @@ impl Capture {
             let stopping = Arc::new(AtomicBool::new(false));
             let feeding = Arc::new(AtomicBool::new(injection == measure::Injection::WakeWord));
             let input = InjectedInput::new(file, feeding.clone(), stopping.clone());
-            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, deliver, ended, stopping.clone())?;
-            return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding), listening });
+            let conditioner = Conditioner::wired(wiring(true, echo_cancellation, listening, false), None);
+            let reader = spawn_reader(input, conditioner.metered(meter), None, gain, deliver, ended, stopping.clone())?;
+            return Ok(Capture { child: None, reader: Some(reader), stopping, reference: ReferenceSlot::default(), watcher: None, test_input: Some(feeding), listening });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
         let arguments = ["-q", "-D", CAPTURE_DEVICE, "-t", "raw", "-f", "S32_LE", "-r", &rate, "-c", &channels, "-F", echo::PERIOD_MICROSECONDS, "-B", echo::BUFFER_MICROSECONDS];
-        let echo_wanted = echo_cancellation.is_some() || listening;
+        let echo_wanted = reference_wanted(false, echo_cancellation, listening);
         let mut child = Command::new("arecord")
             .args(&arguments)
             .stdin(Stdio::null())
@@ -297,13 +382,16 @@ impl Capture {
             stop(&mut child);
             return Err(io::Error::other("arecord has no output"));
         };
-        let mut conditioner = Conditioner::new();
-        let mut reference = None;
+        let slot = ReferenceSlot::default();
+        let stopping = Arc::new(AtomicBool::new(false));
         let mut watcher = None;
+        let mut parts = None;
+        let mut microphone_overrun = None;
+        let mut warned = false;
         if echo_wanted {
-            let microphone_overrun = Arc::new(AtomicBool::new(false));
+            let overrun = Arc::new(AtomicBool::new(false));
             if let Some(stderr) = child.stderr.take() {
-                match echo::watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone()) {
+                match echo::watch_overruns(stderr, "voice-capture-log", overrun.clone()) {
                     Ok(thread) => watcher = Some(thread),
                     Err(error) => {
                         stop(&mut child);
@@ -313,30 +401,28 @@ impl Capture {
             }
             match open_reference() {
                 Ok((opened, loopback, reference_overrun)) => {
-                    let overruns = vec![microphone_overrun, reference_overrun];
-                    let path = match echo_cancellation {
-                        Some(preset) => EchoPath::new(preset, loopback, overruns),
-                        None => EchoPath::linear_only(loopback, overruns),
-                    };
-                    conditioner = if listening { Conditioner::with_linear_wake(path) } else { Conditioner::with_echo(path) };
-                    reference = Some(opened);
+                    parts = Some((loopback, vec![overrun.clone(), reference_overrun]));
+                    *slot.lock().unwrap() = Some(opened);
                 }
-                Err(error) => crate::log_warning!("voice: cannot open the speaker loopback, echo cancellation off and the wake word hears the plain microphone: {error}"),
+                Err(error) => {
+                    warned = true;
+                    crate::log_warning!("voice: cannot open the speaker loopback, echo cancellation off and the wake word hears the plain microphone: {error}");
+                }
             }
+            microphone_overrun = Some(overrun);
         }
-        let stopping = Arc::new(AtomicBool::new(false));
-        match spawn_reader(stdout, conditioner.metered(meter), gain, deliver, ended, stopping.clone()) {
-            Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None, listening }),
+        let wiring = wiring(false, echo_cancellation, listening, parts.is_some());
+        let reattach = microphone_overrun.filter(|_| matches!(wiring, Wiring::Wake { stream: None })).map(|overrun| Reattach::new(overrun, slot.clone(), stopping.clone(), warned));
+        let conditioner = Conditioner::wired(wiring, parts);
+        match spawn_reader(stdout, conditioner.metered(meter), reattach, gain, deliver, ended, stopping.clone()) {
+            Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference: slot, watcher, test_input: None, listening }),
             Err(error) => {
                 stop(&mut child);
                 if let Some(watcher) = watcher {
                     let _ = watcher.join();
                 }
-                if let Some(mut reference) = reference {
-                    stop(&mut reference.child);
-                    for thread in reference.threads {
-                        let _ = thread.join();
-                    }
+                if let Some(reference) = slot.lock().unwrap().take() {
+                    retire(reference);
                 }
                 Err(error)
             }
@@ -388,7 +474,8 @@ impl Drop for Capture {
         if let Some(child) = &mut self.child {
             stop(child);
         }
-        if let Some(reference) = &mut self.reference {
+        let mut reference = self.reference.lock().unwrap().take();
+        if let Some(reference) = &mut reference {
             stop(&mut reference.child);
         }
         if let Some(reader) = self.reader.take() {
@@ -397,10 +484,13 @@ impl Drop for Capture {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
-        if let Some(reference) = self.reference.take() {
+        if let Some(reference) = reference {
             for thread in reference.threads {
                 let _ = thread.join();
             }
+        }
+        if let Some(late) = self.reference.lock().unwrap().take() {
+            retire(late);
         }
     }
 }
@@ -575,6 +665,13 @@ pub fn duration_in(format: Format, bytes: usize) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loopback_is_retried_after_5_s_then_10_20_40_and_every_60_s() {
+        let waits: Vec<u64> = (0..8).map(|attempts| reference_wait(attempts).as_secs()).collect();
+        assert_eq!(waits, [10, 20, 40, 60, 60, 60, 60, 60]);
+        assert_eq!(REFERENCE_RETRY.as_secs(), 5);
+    }
 
     fn mono(chunk: &[u8]) -> Vec<i16> {
         chunk.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()

@@ -652,11 +652,11 @@ impl Worker {
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = if wake.0.is_empty() { Vec::new() } else { self.hear(now, &wake) };
+                let actions = if chunk_parts(&wake, &stream, false).0 { self.hear(now, &wake) } else { Vec::new() };
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
-                if self.pipeline.streaming() && !stream.is_empty() {
+                if chunk_parts(&wake, &stream, self.pipeline.streaming()).1 {
                     let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound());
                     if self.playback.is_some() || cue_due {
                         stream.fill(0);
@@ -1142,7 +1142,7 @@ impl Worker {
             return Vec::new();
         }
         let listening = self.capture.as_ref().is_some_and(|capture| capture.listening());
-        if listener_arrived(listening, injected, self.listener.is_some(), self.pipeline.wants_microphone()) {
+        if listener_changed(listening, injected, self.listener.is_some(), self.pipeline.wants_microphone()) {
             self.capture = None;
         }
         if self.capture.is_some() {
@@ -1215,8 +1215,12 @@ fn capture_injection(mode: Mode, run_wants_it: bool, listener: bool) -> Option<I
     }
 }
 
-fn listener_arrived(capture_listening: bool, injected: bool, listener: bool, run_wants_it: bool) -> bool {
-    listener && !capture_listening && !injected && !run_wants_it
+fn chunk_parts(wake: &WakeChunk, stream: &[u8], streaming: bool) -> (bool, bool) {
+    (!wake.0.is_empty(), streaming && !stream.is_empty())
+}
+
+fn listener_changed(capture_listening: bool, injected: bool, listener: bool, run_wants_it: bool) -> bool {
+    listener != capture_listening && !injected && !run_wants_it
 }
 
 fn injected_capture_outlived(injected: bool, capture_mode: Mode, mode: Mode, run_wants_it: bool) -> bool {
@@ -1485,12 +1489,27 @@ mod tests {
     }
 
     #[test]
-    fn a_listener_that_appears_after_the_microphone_opened_gets_a_new_capture() {
-        assert!(listener_arrived(false, false, true, false));
-        assert!(!listener_arrived(true, false, true, false));
-        assert!(!listener_arrived(false, true, true, false));
-        assert!(!listener_arrived(false, false, true, true));
-        assert!(!listener_arrived(false, false, false, false));
+    fn a_chunk_with_only_a_wake_part_or_only_a_stream_part_does_only_that_work() {
+        let (wake, none) = (WakeChunk(vec![0; 1024]), WakeChunk(Vec::new()));
+        let stream = vec![0u8; 1024];
+        assert_eq!(chunk_parts(&wake, &[], true), (true, false));
+        assert_eq!(chunk_parts(&none, &stream, true), (false, true));
+        assert_eq!(chunk_parts(&wake, &stream, true), (true, true));
+        assert_eq!(chunk_parts(&none, &[], true), (false, false));
+        assert_eq!(chunk_parts(&none, &stream, false), (false, false));
+        assert_eq!(chunk_parts(&wake, &stream, false), (true, false));
+    }
+
+    #[test]
+    fn a_listener_that_comes_or_goes_after_the_microphone_opened_gets_a_new_capture() {
+        assert!(listener_changed(false, false, true, false));
+        assert!(listener_changed(true, false, false, false));
+        assert!(!listener_changed(true, false, true, false));
+        assert!(!listener_changed(false, true, true, false));
+        assert!(!listener_changed(true, true, false, false));
+        assert!(!listener_changed(false, false, true, true));
+        assert!(!listener_changed(true, false, false, true));
+        assert!(!listener_changed(false, false, false, false));
     }
 
     #[test]

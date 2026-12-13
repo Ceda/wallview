@@ -207,6 +207,10 @@ impl EchoPath {
         self.pushed - self.microphone.len() as u64
     }
 
+    pub fn resume_at(&mut self, pushed: u64) {
+        self.pushed = pushed;
+    }
+
     pub fn record_linear(&mut self) {
         self.linear = Some(Vec::new());
     }
