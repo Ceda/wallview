@@ -40,11 +40,8 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["render", fonts, output] => render_all(Path::new(fonts), Path::new(output)),
-        ["follow", fonts, socket, png] => follow(Path::new(fonts), Path::new(socket), Path::new(png), Language::English),
-        ["follow", fonts, socket, png, code] => match Language::from_code(code) {
-            Some(language) => follow(Path::new(fonts), Path::new(socket), Path::new(png), language),
-            None => Err(format!("unknown language {code}")),
-        },
+        ["follow", fonts, socket, png] => follow(Path::new(fonts), Path::new(socket), Path::new(png), Language::ENGLISH),
+        ["follow", fonts, socket, png, code] => follow(Path::new(fonts), Path::new(socket), Path::new(png), chosen_language(code)),
         #[cfg(target_os = "linux")]
         ["run", fonts, socket, heartbeat] => run(fonts, socket, heartbeat, "en"),
         #[cfg(target_os = "linux")]
@@ -66,6 +63,13 @@ fn main() -> ExitCode {
     }
 }
 
+fn chosen_language(code: &str) -> Language {
+    Language::from_code(code).unwrap_or_else(|| {
+        eprintln!("wallview-ui: no strings for language {code}, English instead");
+        Language::ENGLISH
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("not a number: {text}"))
@@ -81,7 +85,7 @@ fn optional_uid(uid: &str) -> Result<Option<u32>, String> {
 
 #[cfg(target_os = "linux")]
 fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), String> {
-    let language = Language::from_code(code).ok_or_else(|| format!("unknown language {code}"))?;
+    let language = chosen_language(code);
     service::run(service::Options { fonts: fonts.into(), socket: socket.into(), heartbeat: heartbeat.into(), language })
 }
 
@@ -89,7 +93,7 @@ fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), Str
 fn spike_ui(fonts: &Path, uid: &str, cycles: &str, shown: &str, hidden: &str) -> Result<(), String> {
     let fonts = Fonts::load(fonts).map_err(|error| format!("fonts: {error}"))?;
     let (name, kind, facts, time) = fixtures().swap_remove(7);
-    let view = View { kind, facts: &facts, strings: Language::English.strings(), time };
+    let view = View { kind, facts: &facts, strings: Language::ENGLISH.strings(), time };
     eprintln!("wallview-ui: spike shows {name}");
     let (pixmap, ..) = draw(&fonts, &view);
     spike::ui(&pixmap, optional_uid(uid)?, number(cycles)?, Duration::from_millis(number(shown)?), Duration::from_millis(number(hidden)?))
@@ -329,7 +333,7 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     let fonts = Fonts::load(fonts).map_err(|error| format!("fonts: {error}"))?;
     let mut problems = Vec::new();
     let mut unused: Vec<&str> = LONG_VALUE_FIXTURES.to_vec();
-    for language in Language::ALL {
+    for language in Language::all() {
         let directory = output.join(language.code());
         std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
         for (name, kind, facts, time) in fixtures() {
