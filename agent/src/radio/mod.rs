@@ -418,7 +418,7 @@ impl Radio {
 
     pub fn apply(&self) {
         let mut state = self.state();
-        if state.busy || state.job.is_some() {
+        if state.busy || state.job.is_some() || state.reprobe {
             return;
         }
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
@@ -461,7 +461,7 @@ impl Radio {
 
     pub fn install_update(&self) {
         let mut state = self.state();
-        if state.busy || state.job.is_some() || self.update_image(&state).is_none() {
+        if state.busy || state.job.is_some() || state.reprobe || self.update_image(&state).is_none() {
             return;
         }
         if self.client_connected() {

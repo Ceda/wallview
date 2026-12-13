@@ -366,6 +366,7 @@ def recreate_wifi(gap):
     subprocess.run(["ip", "link", "del", "wlan0"], check=True)
     time.sleep(gap)
     subprocess.run(["ip", "link", "add", "wlan0", "type", "dummy"], check=True)
+    time.sleep(1.5)
     subprocess.run(["ip", "link", "set", "wlan0", "up"], check=True)
 
 
@@ -394,6 +395,7 @@ async def fourth_run(agent):
     time.sleep(3)
     check("the agent does not restart otbr-agent in a loop while Wi-Fi is absent", not children(agent.pid, "otbr-agent"), otbr_processes())
     subprocess.run(["ip", "link", "add", "wlan0", "type", "dummy"], check=True)
+    time.sleep(1.5)
     subprocess.run(["ip", "link", "set", "wlan0", "up"], check=True)
     await until("otbr-agent starts when Wi-Fi comes back", lambda: len(children(agent.pid, "otbr-agent")) == 1 and children(agent.pid, "otbr-agent")[0] != waiting_pid, 40, otbr_processes)
     await until("the network comes back after Wi-Fi was gone", lambda: node_state() == "leader", 60, node_state)
