@@ -9,6 +9,7 @@ const SOURCES: usize = 2;
 const PLAIN: usize = 0;
 const WARM_UP: usize = 16;
 const SNAPSHOT_EVERY: usize = 8;
+const SNAPSHOTS: usize = 3;
 const NOISE_RISE: f32 = 0.0005;
 const NOISE_FALL: f32 = 0.02;
 const NOISE_MARGIN: f32 = 3.0;
@@ -18,7 +19,6 @@ const POWER_FLOOR: f32 = 1e-9;
 const SILENCE_POWER: f32 = POWER_FLOOR * BINS as f32;
 const INVERSE_SCALE: f32 = 1.0 / FRAME as f32;
 
-#[derive(Clone)]
 struct Estimate {
     noise: Vec<f32>,
     learned: usize,
@@ -32,6 +32,11 @@ impl Estimate {
     fn keep(&mut self, noise: &[f32], learned: usize) {
         self.noise.copy_from_slice(noise);
         self.learned = learned;
+    }
+
+    fn copy_from(&mut self, other: &Estimate) {
+        self.noise.copy_from_slice(&other.noise);
+        self.learned = other.learned;
     }
 
     fn clear(&mut self) {
@@ -51,8 +56,7 @@ pub struct Suppressor {
     since_switch: usize,
     playing: bool,
     was_playing: bool,
-    newer: Estimate,
-    older: Estimate,
+    snapshots: [Estimate; SNAPSHOTS],
     since_snapshot: usize,
     gain: Vec<f32>,
     fresh: bool,
@@ -76,8 +80,7 @@ impl Suppressor {
             since_switch: 0,
             playing: false,
             was_playing: false,
-            newer: Estimate::new(),
-            older: Estimate::new(),
+            snapshots: std::array::from_fn(|_| Estimate::new()),
             since_snapshot: 0,
             gain: vec![1.0; BINS],
             fresh: true,
@@ -95,8 +98,9 @@ impl Suppressor {
         self.since_switch = 0;
         self.was_playing = false;
         self.since_snapshot = 0;
-        self.newer.clear();
-        self.older.clear();
+        for snapshot in &mut self.snapshots {
+            snapshot.clear();
+        }
         for noise in &mut self.noise {
             noise.fill(0.0);
         }
@@ -156,9 +160,13 @@ impl Suppressor {
         self.fft.forward(&self.scratch, &mut self.spectrum);
         let source = self.source;
         if self.playing && !self.was_playing {
-            self.noise[PLAIN].copy_from_slice(&self.older.noise);
-            self.learned[PLAIN] = self.older.learned;
-            self.newer.keep(&self.older.noise, self.older.learned);
+            let oldest = SNAPSHOTS - 1;
+            self.noise[PLAIN].copy_from_slice(&self.snapshots[oldest].noise);
+            self.learned[PLAIN] = self.snapshots[oldest].learned;
+            for index in 0..oldest {
+                let (kept, rest) = self.snapshots.split_at_mut(oldest);
+                kept[index].copy_from(&rest[0]);
+            }
             self.since_snapshot = 0;
         }
         self.was_playing = self.playing;
@@ -189,8 +197,11 @@ impl Suppressor {
         if learning && source == PLAIN {
             self.since_snapshot += 1;
             if self.since_snapshot == SNAPSHOT_EVERY {
-                self.older.keep(&self.newer.noise, self.newer.learned);
-                self.newer.keep(&self.noise[PLAIN], self.learned[PLAIN]);
+                for index in (1..SNAPSHOTS).rev() {
+                    let (newer, older) = self.snapshots.split_at_mut(index);
+                    older[0].copy_from(&newer[index - 1]);
+                }
+                self.snapshots[0].keep(&self.noise[PLAIN], self.learned[PLAIN]);
                 self.since_snapshot = 0;
             }
         }
@@ -214,20 +225,20 @@ mod tests {
 
     const GOLDEN: &str = include_str!("../../tests/data/suppressor/golden.txt");
     const GOLDEN_TOLERANCE: f32 = 1e-6;
-    const GOLDEN_LENGTH: usize = 10_240;
+    const GOLDEN_LENGTH: usize = 12_288;
     const GOLDEN_LEADING_SILENCE: usize = 300;
-    const GOLDEN_TRAILING_SILENCE: usize = 9800;
+    const GOLDEN_TRAILING_SILENCE: usize = 11_800;
     const GOLDEN_BURSTS: [(usize, usize, usize); 2] = [(2900, 3300, 37), (5800, 6300, 37)];
-    const GOLDEN_MUSIC: (usize, usize, usize) = (8500, 9400, 53);
-    const GOLDEN_SECOND_SOURCE: std::ops::Range<usize> = 3600..6400;
-    const GOLDEN_PLAYBACK: std::ops::Range<usize> = 8600..9600;
+    const GOLDEN_MUSICS: [(usize, usize, usize); 2] = [(8500, 9400, 53), (10_600, 11_200, 53)];
+    const GOLDEN_SECOND_SOURCES: [std::ops::Range<usize>; 2] = [3600..6400, 8800..9400];
+    const GOLDEN_PLAYBACKS: [std::ops::Range<usize>; 2] = [8600..9600, 10_700..11_300];
 
     fn golden_source(index: usize) -> usize {
-        usize::from(GOLDEN_SECOND_SOURCE.contains(&index))
+        usize::from(GOLDEN_SECOND_SOURCES.iter().any(|range| range.contains(&index)))
     }
 
     fn golden_playing(index: usize) -> bool {
-        GOLDEN_PLAYBACK.contains(&index)
+        GOLDEN_PLAYBACKS.iter().any(|range| range.contains(&index))
     }
 
     fn sawtooth(index: usize, period: usize) -> f64 {
@@ -245,8 +256,10 @@ mod tests {
                         value += 0.2 * sawtooth(index, period);
                     }
                 }
-                if (GOLDEN_MUSIC.0..GOLDEN_MUSIC.1).contains(&index) {
-                    value += 0.3 * sawtooth(index, GOLDEN_MUSIC.2);
+                for (begin, end, period) in GOLDEN_MUSICS {
+                    if (begin..end).contains(&index) {
+                        value += 0.3 * sawtooth(index, period);
+                    }
                 }
                 if !(GOLDEN_LEADING_SILENCE..GOLDEN_TRAILING_SILENCE).contains(&index) {
                     value = 0.0;

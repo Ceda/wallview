@@ -1661,8 +1661,20 @@ mod tests {
         assert_eq!(sources, [0, 1, 0]);
     }
 
-    fn suppressor_view(reference_late_by: Option<usize>) -> Vec<(bool, f32)> {
-        let scene = scene(PERIODS, PLAYING);
+    fn shifted(scene: &Scene, hops: usize) -> Scene {
+        let rechunk = |parts: &[Vec<u8>], skip: usize, size: usize| -> Vec<Vec<u8>> {
+            let bytes: Vec<u8> = parts.concat();
+            bytes[skip..].chunks_exact(size).map(<[u8]>::to_vec).collect()
+        };
+        let microphone_frame = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        let reference_frame = 4;
+        Scene {
+            reference: rechunk(&scene.reference, hops * HOP * echo::DECIMATION * reference_frame, REFERENCE_PERIOD_FRAMES * reference_frame),
+            microphone: rechunk(&scene.microphone, hops * HOP * microphone_frame, PERIOD_FRAMES * microphone_frame),
+        }
+    }
+
+    fn suppressor_view(scene: &Scene, reference_late_by: Option<usize>) -> Vec<(bool, f32)> {
         let loopback = SharedLoopback::default();
         let mut conditioner = linear_wake(&loopback).suppressing(Some(Suppression::new(AtomicBool::new(true))));
         let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
@@ -1687,11 +1699,14 @@ mod tests {
     }
 
     const REFERENCE_TIMINGS: [Option<usize>; 5] = [None, Some(0), Some(1), Some(2), Some(3)];
+    const SHORT_PLAYING: std::ops::Range<usize> = 40..70;
+    const SHORT_PERIODS: usize = 100;
 
     #[test]
     fn the_suppressor_is_told_while_the_speaker_plays_and_for_half_a_second_after() {
+        let scene = scene(PERIODS, PLAYING);
         for late in REFERENCE_TIMINGS {
-            let view = suppressor_view(late);
+            let view = suppressor_view(&scene, late);
             let first = view.iter().position(|&(playing, _)| playing).unwrap();
             assert!(first <= PLAYING.start + 1 + late.map_or(0, |reads| reads + 1), "{late:?} {first}");
             assert!(view[..PLAYING.start].iter().all(|&(playing, _)| !playing));
@@ -1701,13 +1716,17 @@ mod tests {
     }
 
     #[test]
-    fn the_plain_estimate_does_not_keep_what_it_learned_in_the_reads_before_the_flag() {
-        for late in REFERENCE_TIMINGS {
-            let view = suppressor_view(late);
-            let before = view[PLAYING.start - 1].1;
-            let flagged = view.iter().position(|&(playing, _)| playing).unwrap();
-            let worst = view[flagged..PLAYING.end + 14].iter().map(|&(_, total)| total).fold(0.0, f32::max);
-            assert!(worst < 1.5 * before, "{late:?} {worst} {before}");
+    fn the_plain_estimate_does_not_keep_what_it_learned_in_the_reads_before_the_flag_at_any_phase() {
+        let scene = scene(SHORT_PERIODS, SHORT_PLAYING);
+        for hops in 0..8 {
+            let scene = shifted(&scene, hops);
+            for late in REFERENCE_TIMINGS {
+                let view = suppressor_view(&scene, late);
+                let before = view[SHORT_PLAYING.start - 2].1;
+                let flagged = view.iter().position(|&(playing, _)| playing).unwrap();
+                let worst = view[flagged..SHORT_PLAYING.end + 10].iter().map(|&(_, total)| total).fold(0.0, f32::max);
+                assert!(worst < 1.1 * before, "{hops} {late:?} {worst} {before}");
+            }
         }
     }
 
