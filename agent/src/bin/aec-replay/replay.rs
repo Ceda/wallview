@@ -335,7 +335,7 @@ mod tests {
         let microphone: Vec<u8> = (0..count)
             .flat_map(|index| {
                 let echo = if index >= delay { 0.3 * source[index - delay] } else { 0.0 };
-                (0..CAPTURE_CHANNELS).flat_map(move |channel| (if channel == 2 { (echo as i32) << 16 } else { 0 }).to_le_bytes())
+                (0..CAPTURE_CHANNELS).flat_map(move |channel| (if channel >= 2 { (echo as i32) << 16 } else { 0 }).to_le_bytes())
             })
             .collect();
         (microphone, reference)

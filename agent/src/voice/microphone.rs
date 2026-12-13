@@ -5,7 +5,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const CHUNK_SAMPLES: usize = 512;
 pub const CAPTURE_CHANNELS: usize = 4;
 pub const CAPTURE_SAMPLE_BYTES: usize = 4;
-const MICROPHONE_CHANNEL: usize = 2;
+const MICROPHONE_CHANNELS: [usize; 2] = [2, 3];
 pub const SETTLE_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 const HIGH_PASS_HZ: f64 = 100.0;
 const HIGH_PASS_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
@@ -28,6 +28,11 @@ pub struct Conditioner {
 
 pub fn high_pass() -> Biquad {
     Biquad::high_pass(SAMPLE_RATE as f64, HIGH_PASS_HZ, HIGH_PASS_Q)
+}
+
+fn sample(frame: &[u8], channel: usize) -> f64 {
+    let offset = channel * CAPTURE_SAMPLE_BYTES;
+    f64::from(i32::from_le_bytes([frame[offset], frame[offset + 1], frame[offset + 2], frame[offset + 3]]))
 }
 
 fn emit(pending: &mut Vec<u8>, limiter: &mut Limiter, output: f32, factor: f32) {
@@ -91,8 +96,7 @@ impl Conditioner {
         let frames: Vec<u8> = self.partial.drain(..whole).collect();
         let mut normalised = Vec::new();
         for frame in frames.chunks_exact(frame_bytes) {
-            let offset = MICROPHONE_CHANNEL * CAPTURE_SAMPLE_BYTES;
-            let input = i32::from_le_bytes([frame[offset], frame[offset + 1], frame[offset + 2], frame[offset + 3]]) as f64 * CAPTURE_TO_OUTPUT;
+            let input = MICROPHONE_CHANNELS.iter().map(|&channel| sample(frame, channel)).sum::<f64>() / MICROPHONE_CHANNELS.len() as f64 * CAPTURE_TO_OUTPUT;
             let filtered = self.high_pass.run(input);
             if self.settle > 0 {
                 self.settle -= 1;
@@ -138,7 +142,7 @@ mod tests {
             .iter()
             .flat_map(|&(microphone, other)| {
                 (0..CAPTURE_CHANNELS).flat_map(move |channel| {
-                    let sample = if channel == MICROPHONE_CHANNEL { microphone } else { other };
+                    let sample = if MICROPHONE_CHANNELS.contains(&channel) { microphone } else { other };
                     ((sample as i32) << 16).to_le_bytes()
                 })
             })
@@ -162,7 +166,7 @@ mod tests {
     fn keeps_the_low_24_bits_before_rounding() {
         let mut conditioner = Conditioner::new();
         let frame = |raw: i32| -> Vec<u8> {
-            (0..CAPTURE_CHANNELS).flat_map(|channel| (if channel == MICROPHONE_CHANNEL { raw } else { 0 }).to_le_bytes()).collect()
+            (0..CAPTURE_CHANNELS).flat_map(|channel| (if MICROPHONE_CHANNELS.contains(&channel) { raw } else { 0 }).to_le_bytes()).collect()
         };
         let mut data = Vec::new();
         for index in 0..SETTLE_SAMPLES + CHUNK_SAMPLES {
@@ -244,6 +248,20 @@ mod tests {
         let chunks = conditioner.push(&data, 0);
         let last = mono(chunks.last().unwrap());
         assert!(last.iter().all(|sample| sample.abs() <= 1), "{:?}", &last[..8]);
+    }
+
+    #[test]
+    fn averages_the_two_microphones() {
+        let frames: Vec<u8> = (0..SAMPLE_RATE as usize * 2)
+            .flat_map(|index| {
+                let tone = (index as f64 * 2.0 * std::f64::consts::PI * 1000.0 / SAMPLE_RATE as f64).sin();
+                let channels = [9000.0, 9000.0, 3000.0 * tone, -2000.0 * tone];
+                channels.into_iter().flat_map(|value: f64| ((value as i32) << 16).to_le_bytes())
+            })
+            .collect();
+        let chunks = Conditioner::new().push(&frames, 0);
+        let peak = mono(chunks.last().unwrap()).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        assert!((485..=505).contains(&peak), "{peak}");
     }
 
     #[test]
