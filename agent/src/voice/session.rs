@@ -278,6 +278,12 @@ pub fn event_from(response: &VoiceAssistantEventResponse) -> Event {
     }
 }
 
+struct PendingWake {
+    id: String,
+    phrase: String,
+    heard: Instant,
+}
+
 struct Worker {
     sender: Sender,
     device: Device,
@@ -290,7 +296,8 @@ struct Worker {
     capture_mode: Mode,
     listener: Option<Listener>,
     listener_for: Option<(Vec<String>, Sensitivity)>,
-    pending_wake: Option<(String, Instant)>,
+    pending_wake: Option<PendingWake>,
+    counted_run: Option<(u64, String)>,
     conversation_wake_word: String,
     levels: Levels,
     speech: SpeechDetector,
@@ -340,6 +347,7 @@ impl Worker {
             listener: None,
             listener_for: None,
             pending_wake: None,
+            counted_run: None,
             conversation_wake_word: String::new(),
             levels: Levels::new(),
             speech: SpeechDetector::new(),
@@ -533,12 +541,17 @@ impl Worker {
         let Some(run) = &mut self.run else {
             return;
         };
+        let mut speech_in = None;
         match response.event_type {
             EVENT_ERROR => run.fail(&event_value(response, "code")),
             EVENT_RUN_START => run.mark(Stage::RunStart, now),
             EVENT_STT_END => {
                 run.mark(Stage::SttEnd, now);
-                run.set_stt_text(event_value(response, "text"));
+                let text = event_value(response, "text");
+                if !text.trim().is_empty() {
+                    speech_in = Some(run.id());
+                }
+                run.set_stt_text(text);
             }
             EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),
             EVENT_TTS_START => {
@@ -548,6 +561,18 @@ impl Worker {
             EVENT_TTS_STREAM_START => run.mark(Stage::TtsStream, now),
             EVENT_RUN_END => run.mark(Stage::RunEnd, now),
             _ => {}
+        }
+        if let Some(run) = speech_in {
+            self.note_speech(run);
+        }
+    }
+
+    fn note_speech(&mut self, run: u64) {
+        let (Some((counted, id)), Some(listener)) = (&self.counted_run, &mut self.listener) else {
+            return;
+        };
+        if *counted == run {
+            listener.run_heard_speech(id);
         }
     }
 
@@ -776,7 +801,7 @@ impl Worker {
         if let Some(capture) = &self.capture {
             capture.pause_test_input();
         }
-        self.pending_wake = Some((detection.phrase, now));
+        self.pending_wake = Some(PendingWake { id: detection.id, phrase: detection.phrase, heard: now });
         actions
     }
 
@@ -786,21 +811,23 @@ impl Worker {
             self.listener_for = None;
             return;
         }
-        if self.listener.as_ref().is_some_and(Listener::counting) {
-            return;
-        }
         let active = self.device.voice.wake_words();
         let sensitivity = self.device.voice.wake_sensitivity();
         if self.listener_for.as_ref().is_some_and(|(words, chosen)| *words == active && *chosen == sensitivity) {
             return;
         }
         self.listener_for = Some((active.clone(), sensitivity));
+        if let Some(listener) = self.listener.as_mut().filter(|listener| listener.counting()) {
+            crate::log_notice!("voice: wake word settings changed while counting, applied to the runs at once: {}", active.join(", "));
+            listener.configure(active, sensitivity);
+            return;
+        }
         self.listener = None;
         let directory = Path::new(listener::MODEL_DIRECTORY);
         let counter = measure::wake_count_files().map(|(counts, flag)| Counter::new(counts, flag));
         let ids = match counter {
             Some(_) => listener::installed_wake_words(directory).into_iter().map(|word| word.id).collect(),
-            None => active,
+            None => active.clone(),
         };
         let (words, problems) = listener::load(directory, &ids, sensitivity);
         for problem in problems {
@@ -810,9 +837,9 @@ impl Worker {
             return;
         }
         if counter.is_some() {
-            crate::log_notice!("voice: counting wake words only for a test, no run starts on a detection");
+            crate::log_notice!("voice: counting wake words for a test, every installed model is counted, a detection by an active wake word starts a run as usual (none with injected test input)");
         }
-        let mut listener = Listener::new(words, counter);
+        let mut listener = Listener::new(words, counter, active);
         crate::log_info!("voice: listening on the panel for {}", listener.ids().join(", "));
         if let Some(capture) = &self.capture {
             listener.restart(SETTLE_SAMPLES as u64, capture.injected());
@@ -1011,14 +1038,16 @@ impl Worker {
                 self.cue_after_chime = false;
                 let press = self.pending_press.take();
                 let wake = self.pending_wake.take();
+                let mut woken_by = None;
                 let mut wake_word_phrase = String::new();
                 if flags & FLAG_USE_WAKE_WORD == 0 {
                     self.pending_error_tone = false;
                     let (trigger, origin) = match (wake, press) {
-                        (Some((phrase, heard)), _) => {
-                            self.conversation_wake_word = phrase.clone();
-                            wake_word_phrase = phrase;
-                            (Trigger::PanelWakeWord, heard)
+                        (Some(wake), _) => {
+                            self.conversation_wake_word = wake.phrase.clone();
+                            wake_word_phrase = wake.phrase;
+                            woken_by = Some(wake.id);
+                            (Trigger::PanelWakeWord, wake.heard)
                         }
                         (None, Some(press)) => {
                             self.conversation_wake_word.clear();
@@ -1032,6 +1061,11 @@ impl Worker {
                     self.begin_run(trigger, origin);
                     if let (Some(run), Some(capture), Trigger::PanelWakeWord) = (&mut self.run, &self.capture, trigger) {
                         run.set_injected(capture.injected());
+                    }
+                    if let (Some(id), Some(run), Some(listener)) = (woken_by, &self.run, &mut self.listener) {
+                        if listener.run_started(&id) {
+                            self.counted_run = Some((run.id(), id));
+                        }
                     }
                 } else {
                     self.finish_run();

@@ -85,6 +85,14 @@ struct Counts {
     detections: u64,
     per_hour: Vec<u64>,
     highest_per_minute: [u64; HISTOGRAM_BINS],
+    runs: u64,
+    runs_with_speech: u64,
+}
+
+impl Counts {
+    fn new(id: String, cutoff: f32) -> Counts {
+        Counts { id, cutoff, detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS], runs: 0, runs_with_speech: 0 }
+    }
 }
 
 pub struct Counter {
@@ -92,25 +100,52 @@ pub struct Counter {
     flag: PathBuf,
     injected: bool,
     words: Vec<Counts>,
-    minute_ends: u64,
+    next_check: u64,
+    armed_samples: u64,
     minutes: u64,
+    cutoff_changes: u64,
     detections: Vec<Value>,
 }
 
 impl Counter {
     pub fn new(path: PathBuf, flag: PathBuf) -> Counter {
-        Counter { path, flag, injected: false, words: Vec::new(), minute_ends: MINUTE_SAMPLES, minutes: 0, detections: Vec::new() }
+        Counter { path, flag, injected: false, words: Vec::new(), next_check: MINUTE_SAMPLES, armed_samples: 0, minutes: 0, cutoff_changes: 0, detections: Vec::new() }
     }
 
     fn start(&mut self, detector: &Detector, origin: u64, injected: bool) {
         self.injected = injected;
-        self.minute_ends = origin + MINUTE_SAMPLES;
+        self.next_check = origin + MINUTE_SAMPLES;
+        self.armed_samples = 0;
         if self.words.is_empty() {
-            self.words = detector
-                .words()
-                .iter()
-                .map(|word| Counts { id: word.id.clone(), cutoff: word.cutoff(), detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS] })
-                .collect();
+            self.words = detector.words().iter().map(|word| Counts::new(word.id.clone(), word.cutoff())).collect();
+        }
+        self.write();
+    }
+
+    fn cutoffs_changed(&mut self, detector: &Detector) {
+        let mut changed = false;
+        for counts in &mut self.words {
+            if let Some(word) = detector.words().iter().find(|word| word.id == counts.id).filter(|word| word.cutoff() != counts.cutoff) {
+                counts.cutoff = word.cutoff();
+                changed = true;
+            }
+        }
+        if changed {
+            self.cutoff_changes += 1;
+            self.write();
+        }
+    }
+
+    fn run_started(&mut self, id: &str) {
+        if let Some(counts) = self.words.iter_mut().find(|counts| counts.id == id) {
+            counts.runs += 1;
+        }
+        self.write();
+    }
+
+    fn run_heard_speech(&mut self, id: &str) {
+        if let Some(counts) = self.words.iter_mut().find(|counts| counts.id == id) {
+            counts.runs_with_speech += 1;
         }
         self.write();
     }
@@ -130,25 +165,33 @@ impl Counter {
         self.write();
     }
 
-    fn advance(&mut self, position: u64, detector: &mut Detector) -> bool {
-        if position < self.minute_ends {
-            return true;
-        }
-        for (counts, highest) in self.words.iter_mut().zip(detector.take_highest()) {
-            let bin = ((highest * HISTOGRAM_BINS as f32) as usize).min(HISTOGRAM_BINS - 1);
-            counts.highest_per_minute[bin] += 1;
-        }
-        self.minutes += 1;
-        self.minute_ends += MINUTE_SAMPLES;
-        if !self.flag.is_file() {
-            return false;
-        }
-        if self.minutes % MINUTES_PER_HOUR == 0 {
-            for counts in &mut self.words {
-                counts.per_hour.push(0);
+    fn advance(&mut self, position: u64, armed_samples: u64, detector: &mut Detector) -> bool {
+        self.armed_samples += armed_samples;
+        let mut changed = false;
+        if self.armed_samples >= MINUTE_SAMPLES {
+            self.armed_samples -= MINUTE_SAMPLES;
+            for (counts, highest) in self.words.iter_mut().zip(detector.take_highest()) {
+                let bin = ((highest * HISTOGRAM_BINS as f32) as usize).min(HISTOGRAM_BINS - 1);
+                counts.highest_per_minute[bin] += 1;
             }
+            self.minutes += 1;
+            if self.minutes % MINUTES_PER_HOUR == 0 {
+                for counts in &mut self.words {
+                    counts.per_hour.push(0);
+                }
+            }
+            changed = true;
         }
-        self.write();
+        if position >= self.next_check {
+            self.next_check += MINUTE_SAMPLES;
+            if !self.flag.is_file() {
+                return false;
+            }
+            changed = true;
+        }
+        if changed {
+            self.write();
+        }
         true
     }
 
@@ -164,11 +207,21 @@ impl Counter {
                         "detections": counts.detections,
                         "detections_per_hour": counts.per_hour,
                         "highest_per_minute": counts.highest_per_minute,
+                        "runs": counts.runs,
+                        "runs_with_speech": counts.runs_with_speech,
                     }),
                 )
             })
             .collect();
-        let mut report = json!({"input": if self.injected { "file" } else { "microphone" }, "minutes": self.minutes, "models": models});
+        let runs: u64 = self.words.iter().map(|counts| counts.runs).sum();
+        let with_speech: u64 = self.words.iter().map(|counts| counts.runs_with_speech).sum();
+        let mut report = json!({
+            "input": if self.injected { "file" } else { "microphone" },
+            "minutes": self.minutes,
+            "cutoff_changes": self.cutoff_changes,
+            "runs": {"started": runs, "with_speech": with_speech},
+            "models": models,
+        });
         if self.injected {
             report["detections"] = Value::Array(self.detections.clone());
         }
@@ -200,15 +253,16 @@ pub enum Heard {
 pub struct Listener {
     detector: Detector,
     ids: Vec<String>,
+    active: Vec<String>,
     position: u64,
     armed: bool,
     counter: Option<Counter>,
 }
 
 impl Listener {
-    pub fn new(words: Vec<WakeWord>, counter: Option<Counter>) -> Listener {
+    pub fn new(words: Vec<WakeWord>, counter: Option<Counter>, active: Vec<String>) -> Listener {
         let ids = words.iter().map(|word| word.id.clone()).collect();
-        Listener { detector: Detector::new(words), ids, position: 0, armed: false, counter }
+        Listener { detector: Detector::new(words), ids, active, position: 0, armed: false, counter }
     }
 
     pub fn ids(&self) -> &[String] {
@@ -217,6 +271,24 @@ impl Listener {
 
     pub fn counting(&self) -> bool {
         self.counter.is_some()
+    }
+
+    pub fn configure(&mut self, active: Vec<String>, sensitivity: Sensitivity) {
+        self.active = active;
+        self.detector.set_cutoffs(|id| sensitivity_cutoff(id, sensitivity));
+        if let Some(counter) = &mut self.counter {
+            counter.cutoffs_changed(&self.detector);
+        }
+    }
+
+    pub fn run_started(&mut self, id: &str) -> bool {
+        self.counter.as_mut().map(|counter| counter.run_started(id)).is_some()
+    }
+
+    pub fn run_heard_speech(&mut self, id: &str) {
+        if let Some(counter) = &mut self.counter {
+            counter.run_heard_speech(id);
+        }
     }
 
     pub fn restart(&mut self, origin: u64, injected: bool) {
@@ -240,17 +312,24 @@ impl Listener {
             self.detector.push(samples, |detection| detections.push(detection));
         }
         self.position += samples.len() as u64;
+        self.judge(detections, if armed { samples.len() as u64 } else { 0 })
+    }
+
+    fn judge(&mut self, detections: Vec<Detection>, armed_samples: u64) -> Heard {
+        let wake = detections.iter().filter(|detection| self.active.contains(&detection.id)).max_by(|first, second| first.probability.total_cmp(&second.probability)).cloned();
         let Some(counter) = &mut self.counter else {
-            return detections.into_iter().max_by(|first, second| first.probability.total_cmp(&second.probability)).map_or(Heard::Nothing, Heard::WakeWord);
+            return wake.map_or(Heard::Nothing, Heard::WakeWord);
         };
         for detection in &detections {
             counter.record(detection);
         }
-        if counter.advance(self.position, &mut self.detector) {
-            Heard::Nothing
-        } else {
+        if !counter.advance(self.position, armed_samples, &mut self.detector) {
             self.counter = None;
-            Heard::CountingEnded
+            return Heard::CountingEnded;
+        }
+        match wake {
+            Some(detection) if !counter.injected => Heard::WakeWord(detection),
+            _ => Heard::Nothing,
         }
     }
 }
@@ -307,6 +386,163 @@ mod tests {
         assert_eq!(samples(&[0x01, 0x00, 0xff, 0xff, 0x00, 0x80, 0x07]), vec![1, -1, i16::MIN]);
     }
 
+    fn detection(id: &str, probability: f32) -> Detection {
+        Detection { id: id.to_string(), phrase: id.to_string(), probability, peak: probability, cutoff: 0.69, end_sample: 4000 }
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    struct Counting {
+        listener: Listener,
+        directory: PathBuf,
+        flag: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Counting {
+        fn new(name: &str, active: &[&str], injected: bool) -> Counting {
+            let directory = scratch(name);
+            let flag = directory.join("wake-count");
+            fs::write(&flag, "").unwrap();
+            let path = directory.join("wake-counts.json");
+            let mut counter = Counter::new(path.clone(), flag.clone());
+            counter.words = vec![Counts::new("okay_nabu".into(), 0.69), Counts::new("hey_jarvis".into(), 0.92)];
+            let mut listener = Listener::new(Vec::new(), Some(counter), strings(active));
+            listener.restart(0, injected);
+            Counting { listener, directory, flag, path }
+        }
+
+        fn report(&self) -> Value {
+            serde_json::from_str(&fs::read_to_string(&self.path).unwrap()).unwrap()
+        }
+
+        fn hear_seconds(&mut self, seconds: usize, armed: bool) -> Vec<Heard> {
+            (0..seconds).map(|_| self.listener.hear(&[0; 16_000], armed)).collect()
+        }
+    }
+
+    impl Drop for Counting {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    #[test]
+    fn an_active_detection_while_counting_starts_a_run_and_is_counted() {
+        let mut counting = Counting::new("active", &["okay_nabu"], false);
+        let heard = counting.listener.judge(vec![detection("okay_nabu", 0.9)], 512);
+        assert!(matches!(heard, Heard::WakeWord(detection) if detection.id == "okay_nabu"));
+        let report = counting.listener.counter.as_ref().unwrap().report();
+        assert_eq!(report["models"]["okay_nabu"]["detections"], 1);
+        assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([1]));
+        assert_eq!(counting.report()["models"]["okay_nabu"]["detections"], 1);
+    }
+
+    #[test]
+    fn a_detection_by_a_model_that_is_not_active_is_only_counted() {
+        let mut counting = Counting::new("inactive", &["okay_nabu"], false);
+        assert!(matches!(counting.listener.judge(vec![detection("hey_jarvis", 0.99)], 512), Heard::Nothing));
+        let report = counting.report();
+        assert_eq!(report["models"]["hey_jarvis"]["detections"], 1);
+        assert_eq!(report["models"]["okay_nabu"]["detections"], 0);
+    }
+
+    #[test]
+    fn the_active_detection_with_the_highest_probability_wins_over_a_louder_inactive_one() {
+        let mut counting = Counting::new("best", &["okay_nabu", "hey_mycroft"], false);
+        let heard = counting.listener.judge(vec![detection("hey_jarvis", 0.99), detection("okay_nabu", 0.7), detection("hey_mycroft", 0.8)], 512);
+        assert!(matches!(heard, Heard::WakeWord(detection) if detection.id == "hey_mycroft"));
+        let report = counting.report();
+        assert_eq!(report["models"]["okay_nabu"]["detections"], 1);
+        assert_eq!(report["models"]["hey_jarvis"]["detections"], 1);
+    }
+
+    #[test]
+    fn without_counting_only_active_models_are_heard() {
+        let mut listener = Listener::new(Vec::new(), None, strings(&["okay_nabu"]));
+        assert!(matches!(listener.judge(vec![detection("okay_nabu", 0.9)], 512), Heard::WakeWord(_)));
+        assert!(matches!(listener.judge(vec![detection("hey_jarvis", 0.9)], 512), Heard::Nothing));
+        assert!(!listener.run_started("okay_nabu"));
+    }
+
+    #[test]
+    fn a_change_of_the_active_models_applies_at_once_and_the_counter_keeps_running() {
+        let mut counting = Counting::new("configure", &["okay_nabu"], false);
+        counting.listener.configure(strings(&["hey_jarvis"]), Sensitivity::Very);
+        assert!(counting.listener.counting());
+        assert!(matches!(counting.listener.judge(vec![detection("okay_nabu", 0.9)], 512), Heard::Nothing));
+        assert!(matches!(counting.listener.judge(vec![detection("hey_jarvis", 0.95)], 512), Heard::WakeWord(_)));
+        let report = counting.report();
+        assert_eq!(report["models"]["okay_nabu"]["detections"], 1);
+        assert_eq!(report["models"]["hey_jarvis"]["detections"], 1);
+    }
+
+    #[test]
+    fn injected_test_input_is_counted_without_starting_runs() {
+        let mut counting = Counting::new("injected", &["okay_nabu"], true);
+        assert!(matches!(counting.listener.judge(vec![detection("okay_nabu", 0.9)], 512), Heard::Nothing));
+        let report = counting.report();
+        assert_eq!(report["input"], "file");
+        assert_eq!(report["detections"], json!([{"model": "okay_nabu", "end_sample": 4000, "probability": 0.9}]));
+    }
+
+    #[test]
+    fn minutes_count_only_the_time_the_detector_was_armed() {
+        let mut counting = Counting::new("armed", &["okay_nabu"], false);
+        counting.hear_seconds(130, false);
+        assert_eq!(counting.report()["minutes"], 0);
+        counting.hear_seconds(59, true);
+        counting.listener.counter.as_ref().unwrap().write();
+        assert_eq!(counting.report()["minutes"], 0);
+        counting.hear_seconds(1, true);
+        counting.hear_seconds(10, false);
+        counting.listener.counter.as_ref().unwrap().write();
+        let report = counting.report();
+        assert_eq!(report["minutes"], 1);
+        assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([0]));
+        assert_eq!(report["models"]["okay_nabu"]["highest_per_minute"].as_array().unwrap().len(), HISTOGRAM_BINS);
+    }
+
+    #[test]
+    fn runs_and_whether_home_assistant_heard_speech_are_counted_per_model() {
+        let mut counting = Counting::new("runs", &["okay_nabu"], false);
+        assert!(counting.listener.run_started("okay_nabu"));
+        counting.listener.run_heard_speech("okay_nabu");
+        assert!(counting.listener.run_started("okay_nabu"));
+        let report = counting.report();
+        assert_eq!(report["runs"], json!({"started": 2, "with_speech": 1}));
+        assert_eq!(report["models"]["okay_nabu"]["runs"], 2);
+        assert_eq!(report["models"]["okay_nabu"]["runs_with_speech"], 1);
+        assert_eq!(report["models"]["hey_jarvis"]["runs"], 0);
+    }
+
+    #[test]
+    fn the_report_holds_numbers_only() {
+        let counting = Counting::new("schema", &["okay_nabu"], false);
+        let report = counting.report();
+        let mut keys: Vec<&String> = report.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["cutoff_changes", "input", "minutes", "models", "runs"]);
+        let mut keys: Vec<&String> = report["models"]["okay_nabu"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["cutoff", "detections", "detections_per_hour", "highest_per_minute", "runs", "runs_with_speech"]);
+        assert_eq!(report["input"], "microphone");
+        assert_eq!(report["runs"], json!({"started": 0, "with_speech": 0}));
+    }
+
+    #[test]
+    fn removing_the_flag_ends_counting_within_a_minute() {
+        let mut counting = Counting::new("flag", &["okay_nabu"], false);
+        fs::remove_file(&counting.flag).unwrap();
+        let heard = counting.hear_seconds(59, false);
+        assert!(heard.iter().all(|heard| matches!(heard, Heard::Nothing)));
+        assert!(counting.listener.counting());
+        assert!(matches!(counting.hear_seconds(1, false).pop(), Some(Heard::CountingEnded)));
+        assert!(!counting.listener.counting());
+    }
+
     fn okay_nabu() -> Option<Vec<WakeWord>> {
         let directory = models()?;
         let (words, problems) = load(&directory, &["okay_nabu".to_string()], Sensitivity::Slightly);
@@ -333,12 +569,12 @@ mod tests {
         let flag = directory.join("wake-count");
         fs::write(&flag, "").unwrap();
         let path = directory.join("wake-counts.json");
-        let mut listener = Listener::new(words, Some(Counter::new(path.clone(), flag.clone())));
+        let mut listener = Listener::new(words, Some(Counter::new(path.clone(), flag.clone())), vec!["okay_nabu".to_string()]);
         listener.restart(4000, true);
         let mut seed = 7;
         let chunk = 512;
         let minute_chunks = (MINUTE_SAMPLES as usize).div_ceil(chunk);
-        for index in 0..minute_chunks + 1 {
+        for index in 0..minute_chunks * 50 / 49 + 2 {
             assert!(matches!(listener.hear(&noise(chunk, &mut seed), index % 50 != 0), Heard::Nothing));
         }
         let report: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -347,6 +583,10 @@ mod tests {
         assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.851);
         assert_eq!(report["models"]["okay_nabu"]["detections"], 0);
         assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([0]));
+        assert_eq!(report["models"]["okay_nabu"]["runs"], 0);
+        assert_eq!(report["models"]["okay_nabu"]["runs_with_speech"], 0);
+        assert_eq!(report["runs"], json!({"started": 0, "with_speech": 0}));
+        assert_eq!(report["cutoff_changes"], 0);
         let histogram: Vec<u64> = serde_json::from_value(report["models"]["okay_nabu"]["highest_per_minute"].clone()).unwrap();
         assert_eq!(histogram.len(), HISTOGRAM_BINS);
         assert_eq!(histogram.iter().sum::<u64>(), 1);
@@ -354,6 +594,10 @@ mod tests {
         listener.restart(4000, true);
         let report: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(report["minutes"], 1);
+        listener.configure(vec!["okay_nabu".to_string()], Sensitivity::Very);
+        let report: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.561);
+        assert_eq!(report["cutoff_changes"], 1);
         fs::remove_file(&flag).unwrap();
         let mut ended = false;
         for _ in 0..minute_chunks + 1 {
@@ -370,7 +614,7 @@ mod tests {
         let Some(words) = okay_nabu() else {
             return;
         };
-        let mut listener = Listener::new(words, None);
+        let mut listener = Listener::new(words, None, vec!["okay_nabu".to_string()]);
         listener.restart(0, false);
         let mut seed = 3;
         for _ in 0..100 {
