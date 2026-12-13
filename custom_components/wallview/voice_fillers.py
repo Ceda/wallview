@@ -133,6 +133,9 @@ class Limits:
     max_set_bytes: int
 
 
+NO_LIMITS: Final = Limits(0, 0, 0, 0)
+
+
 @dataclass
 class Attempts:
     """Failed synthesis attempts of one key."""
@@ -151,7 +154,7 @@ class Panel:
     told: Use | None = None
     key: str = ""
     held: list[str] = field(default_factory=list)
-    limits: Limits | None = None
+    limits: Limits = NO_LIMITS
     forced_key: str = ""
     supply: asyncio.Task[None] | None = None
     supply_key: str = ""
@@ -532,8 +535,6 @@ class VoiceFillers:
     async def _async_tell(self, panel: Panel) -> None:
         """Send the panel its voice and supply the set it does not hold."""
         async with panel.lock:
-            if self._panels.get(panel.entry.entry_id) is not panel:
-                return
             name = action_name(self.hass, panel.entry, ACTION_VOICE_FILLERS_USE)
             if name is None or not self.hass.services.has_service(ESPHOME_DOMAIN, name):
                 _LOGGER.debug("%s has no filler word actions", panel.entry.title)
@@ -630,8 +631,6 @@ class VoiceFillers:
         """Push the set of a voice, synthesizing it first if needed."""
         failures = 0
         while (filler_set := await self._async_set(panel, voice)) is not None:
-            if panel.limits is None:
-                return
             clips = _fitting(filler_set.clips, panel.limits)
             if sum(clip.pool == POOL_ANY for clip in clips) < MIN_ANY:
                 _LOGGER.warning(
