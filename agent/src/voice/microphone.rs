@@ -1,5 +1,5 @@
 use super::echo::{Echo, EchoPath};
-use crate::media::Biquad;
+use crate::media::{Biquad, Limiter};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const CHUNK_SAMPLES: usize = 512;
@@ -19,6 +19,7 @@ pub struct Conditioner {
     high_pass: Biquad,
     pending: Vec<u8>,
     partial: Vec<u8>,
+    limiter: Limiter,
     echo: Option<EchoPath>,
     meter: Option<Meter>,
     metered_sum: f64,
@@ -29,14 +30,27 @@ pub fn high_pass() -> Biquad {
     Biquad::high_pass(SAMPLE_RATE as f64, HIGH_PASS_HZ, HIGH_PASS_Q)
 }
 
-fn emit(pending: &mut Vec<u8>, output: f32, factor: f32) {
-    let sample = (output * factor).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+fn emit(pending: &mut Vec<u8>, limiter: &mut Limiter, output: f32, factor: f32) {
+    let amplified = f64::from(output * factor);
+    let finite = if amplified.is_finite() { amplified } else { 0.0 };
+    let limited = limiter.run(finite / FULL_SCALE) * FULL_SCALE;
+    let sample = limited.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
     pending.extend_from_slice(&sample.to_le_bytes());
 }
 
 impl Conditioner {
     pub fn new() -> Self {
-        Conditioner { settle: SETTLE_SAMPLES, high_pass: high_pass(), pending: Vec::new(), partial: Vec::new(), echo: None, meter: None, metered_sum: 0.0, metered_samples: 0 }
+        Conditioner {
+            settle: SETTLE_SAMPLES,
+            high_pass: high_pass(),
+            pending: Vec::new(),
+            partial: Vec::new(),
+            limiter: Limiter::new(SAMPLE_RATE as f64),
+            echo: None,
+            meter: None,
+            metered_sum: 0.0,
+            metered_samples: 0,
+        }
     }
 
     pub fn metered(self, meter: Meter) -> Self {
@@ -54,6 +68,10 @@ impl Conditioner {
             self.metered_sum = 0.0;
             self.metered_samples = 0;
         }
+    }
+
+    pub fn delay(&self) -> usize {
+        self.limiter.lookahead()
     }
 
     pub fn with_echo(echo: EchoPath) -> Self {
@@ -83,7 +101,7 @@ impl Conditioner {
             self.measure(filtered);
             let output = filtered as f32;
             match self.echo {
-                None => emit(&mut self.pending, output, factor),
+                None => emit(&mut self.pending, &mut self.limiter, output, factor),
                 Some(_) => normalised.push(output / FULL_SCALE as f32),
             }
         }
@@ -97,9 +115,10 @@ impl Conditioner {
                 }
             };
             for sample in processed {
-                emit(&mut self.pending, sample * FULL_SCALE as f32, factor);
+                emit(&mut self.pending, &mut self.limiter, sample * FULL_SCALE as f32, factor);
             }
         }
+        self.limiter.resync();
         let mut chunks = Vec::new();
         while self.pending.len() >= CHUNK_SAMPLES * 2 {
             chunks.push(self.pending.drain(..CHUNK_SAMPLES * 2).collect());
@@ -158,9 +177,37 @@ mod tests {
     fn echo_cancellation_without_a_reference_keeps_the_bytes() {
         let tone: Vec<(i16, i16)> = (0..SAMPLE_RATE as usize).map(|index| (((index as f32 * 0.31).sin() * 3000.0) as i16, 0)).collect();
         let data = capture(&tone);
-        let plain = Conditioner::new().push(&data, 12);
-        let mut echo = Conditioner::with_echo(EchoPath::new(Preset::Balanced, SharedLoopback::default(), Vec::new()));
-        assert_eq!(echo.push(&data, 12), plain);
+        for gain in [12, 30] {
+            let plain = Conditioner::new().push(&data, gain);
+            let mut echo = Conditioner::with_echo(EchoPath::new(Preset::Balanced, SharedLoopback::default(), Vec::new()));
+            assert_eq!(echo.push(&data, gain), plain);
+        }
+    }
+
+    #[test]
+    fn the_limiter_delays_by_its_lookahead_and_keeps_its_state_between_reads() {
+        let mut frames = vec![(0i16, 0i16); SETTLE_SAMPLES + 2 * CHUNK_SAMPLES];
+        frames[SETTLE_SAMPLES + 100].0 = 8000;
+        let data = capture(&frames);
+        let whole = Conditioner::new().push(&data, 0);
+        let mut split = Conditioner::new();
+        let pieces: Vec<Vec<u8>> = data.chunks(1000).map(|piece| piece.to_vec()).collect();
+        let parts: Vec<Vec<u8>> = pieces.iter().flat_map(|piece| split.push(piece, 0)).collect();
+        assert_eq!(parts, whole);
+        let samples: Vec<i16> = whole.iter().flat_map(|chunk| mono(chunk)).collect();
+        let loudest = (0..samples.len()).max_by_key(|&index| samples[index].unsigned_abs()).unwrap();
+        assert_eq!(loudest, 100 + Conditioner::new().delay());
+    }
+
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_silence_the_microphone() {
+        let mut limiter = Limiter::new(SAMPLE_RATE as f64);
+        let mut pending = Vec::new();
+        emit(&mut pending, &mut limiter, f32::NAN, 1.0);
+        for _ in 0..CHUNK_SAMPLES {
+            emit(&mut pending, &mut limiter, 1000.0, 1.0);
+        }
+        assert_eq!(mono(&pending).last(), Some(&1000));
     }
 
     #[test]
@@ -200,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn applies_the_gain_and_clips() {
+    fn applies_the_gain_and_limits_peaks_to_the_ceiling() {
         let tone: Vec<(i16, i16)> = (0..SAMPLE_RATE as usize * 2)
             .map(|index| (((index as f32 * 2.0 * std::f32::consts::PI * 1000.0 / SAMPLE_RATE as f32).sin() * 1000.0) as i16, 0))
             .collect();
@@ -215,6 +262,10 @@ mod tests {
         let loud: Vec<(i16, i16)> = tone.iter().map(|(sample, other)| (sample.saturating_mul(30), *other)).collect();
         let mut conditioner = Conditioner::new();
         let chunks = conditioner.push(&capture(&loud), 30);
-        assert_eq!(mono(chunks.last().unwrap()).into_iter().map(|sample| sample.unsigned_abs()).max(), Some(32768));
+        let ceiling = (10f64.powf(crate::media::CEILING_DBFS / 20.0) * FULL_SCALE).round() as u16;
+        let last = mono(chunks.last().unwrap());
+        let loudest = last.iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        assert!(loudest <= ceiling && loudest + 2 >= ceiling, "{loudest} {ceiling}");
+        assert!(chunks.iter().flat_map(|chunk| mono(chunk)).all(|sample| sample.unsigned_abs() <= ceiling));
     }
 }

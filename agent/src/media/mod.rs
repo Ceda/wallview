@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use speaker::{Claim, Speaker};
-pub(crate) use tuning::Biquad;
+pub(crate) use tuning::{Biquad, Limiter, CEILING_DBFS};
 pub use tuning::Tuning;
 pub use wav::Format;
 

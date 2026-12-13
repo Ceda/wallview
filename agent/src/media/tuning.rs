@@ -6,7 +6,7 @@ const HIGH_PASS_Q: [f64; 2] = [0.541_196_1, 1.306_562_96];
 const BASS: Peak = Peak { hz: 450.0, q: 1.0, gain_db: 3.0 };
 const PRESENCE: Peak = Peak { hz: 3000.0, q: 0.9, gain_db: 2.0 };
 const MAKEUP_DB: f64 = 4.0;
-const CEILING_DBFS: f64 = -1.0;
+pub(crate) const CEILING_DBFS: f64 = -1.0;
 const LOOKAHEAD_SECONDS: f64 = 0.005;
 const RELEASE_SECONDS: f64 = 0.1;
 const CROSSFADE_SECONDS: f64 = 0.02;
@@ -92,7 +92,7 @@ fn filters(rate: f64) -> Vec<Biquad> {
     filters
 }
 
-struct Limiter {
+pub(crate) struct Limiter {
     lookahead: usize,
     release: f64,
     ceiling: f64,
@@ -105,7 +105,7 @@ struct Limiter {
 }
 
 impl Limiter {
-    fn new(rate: f64) -> Self {
+    pub(crate) fn new(rate: f64) -> Self {
         let lookahead = ((LOOKAHEAD_SECONDS * rate).round() as usize).max(1);
         Limiter {
             lookahead,
@@ -120,7 +120,7 @@ impl Limiter {
         }
     }
 
-    fn run(&mut self, x: f64) -> f64 {
+    pub(crate) fn run(&mut self, x: f64) -> f64 {
         let need = if x.abs() <= self.ceiling { 1.0 } else { self.ceiling / x.abs() };
         let index = self.index;
         self.index += 1;
@@ -141,7 +141,11 @@ impl Limiter {
         (delayed * gain).clamp(-self.ceiling, self.ceiling)
     }
 
-    fn resync(&mut self) {
+    pub(crate) fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
+    pub(crate) fn resync(&mut self) {
         self.window_sum = self.window.iter().sum();
     }
 }

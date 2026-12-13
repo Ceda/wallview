@@ -3,7 +3,9 @@
 mod tuning;
 
 mod media {
-    pub(crate) use super::tuning::Biquad;
+    pub(crate) use super::tuning::{Biquad, Limiter};
+    #[cfg(test)]
+    pub(crate) use super::tuning::CEILING_DBFS;
 }
 
 #[allow(dead_code)]
