@@ -60,7 +60,7 @@ pub fn enter_bootloader(link: &mut dyn Link) -> io::Result<bool> {
 
 pub fn guard_in(text: &str) -> Option<String> {
     let start = text.find(GUARD_PREFIX)?;
-    guard_line(text[start..].as_bytes())
+    guard_line(&text.as_bytes()[start..])
 }
 
 pub fn note_guard(line: &str) -> bool {
