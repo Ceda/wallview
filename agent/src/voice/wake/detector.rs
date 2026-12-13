@@ -78,7 +78,7 @@ impl Smoother {
     }
 
     fn set_window(&mut self, window: usize) {
-        self.values = vec![0; window];
+        self.values = vec![0; window.clamp(1, MAX_WINDOW)];
         self.last = 0;
     }
 
