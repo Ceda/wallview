@@ -43,6 +43,9 @@ pub struct Faults {
     pub ncp_flow_control: Option<u8>,
     pub drop_echo: Option<usize>,
     pub drop_all_echoes: bool,
+    pub no_version_info: bool,
+    pub silent_version_info: bool,
+    pub ncp_versions: Option<(u8, u16, [u8; 4])>,
 }
 
 pub struct Chip {
@@ -255,6 +258,10 @@ impl Chip {
         self.emit(&frame);
     }
 
+    fn ncp_versions(&self) -> (u8, u16, [u8; 4]) {
+        self.faults.ncp_versions.unwrap_or((19, 0x9110, [9, 1, 1, 2]))
+    }
+
     fn ncp(&mut self, data: &[u8]) {
         for frame in self.ash.push(data) {
             match frame {
@@ -278,8 +285,26 @@ impl Chip {
         let mut response = if extended { vec![sequence, 0x80, 0x01, payload[3], payload[4]] } else { vec![sequence, 0x80, payload[2]] };
         match frame_id {
             0x0000 => {
-                response.extend_from_slice(&[19, 2]);
-                response.extend_from_slice(&0x9112u16.to_le_bytes());
+                let (protocol, stack, _) = self.ncp_versions();
+                response.extend_from_slice(&[protocol, 2]);
+                response.extend_from_slice(&stack.to_le_bytes());
+                self.ncp_send(&response);
+            }
+            0x00AA if parameters == [0x11] => {
+                if self.faults.silent_version_info {
+                    return;
+                }
+                let (protocol, _, release) = self.ncp_versions();
+                let status_size = if protocol >= 14 { 4 } else { 1 };
+                if self.faults.no_version_info {
+                    response.extend_from_slice(&0x21u32.to_le_bytes()[..status_size]);
+                    response.push(0);
+                } else {
+                    response.extend(std::iter::repeat_n(0, status_size));
+                    response.extend_from_slice(&[7, 0x00, 0x00]);
+                    response.extend_from_slice(&release);
+                    response.push(0xAA);
+                }
                 self.ncp_send(&response);
             }
             0x0047 => {

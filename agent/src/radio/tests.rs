@@ -35,6 +35,9 @@ fn run(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> Outcome
 #[test]
 fn probe_tells_every_application_apart() {
     assert!(matches!(probe(&mut Chip::running(Firmware::ZigbeeNcp), None).unwrap(), Running::Ezsp(info) if info.protocol == 19 && info.stack_version == "9.1.1.2"));
+    let mut no_version_info = Chip::running(Firmware::ZigbeeNcp);
+    no_version_info.faults.no_version_info = true;
+    assert!(matches!(probe(&mut no_version_info, None).unwrap(), Running::Ezsp(info) if info.protocol == 19 && info.stack_version == "9.1.1"));
     assert_eq!(probe(&mut Chip::running(Firmware::OpenThreadRcp), None).unwrap(), Running::Spinel(RCP_VERSION.into()));
     assert_eq!(probe(&mut Chip::running(Firmware::ZigbeeRouter), Some(Firmware::ZigbeeRouter)).unwrap(), Running::Router("9.1.1.2 GA".into()));
     assert_eq!(probe(&mut Chip::in_bootloader(Flash::Empty), None).unwrap(), Running::Bootloader("1.12.00".into()));
@@ -214,6 +217,40 @@ fn gated_radio(mode: Mode, images: &[Firmware]) -> Radio {
         update: Update::load(),
         thread_open: false,
     }
+}
+
+#[test]
+fn the_update_is_never_offered_for_the_image_that_runs() {
+    let mut coordinator = radio(Mode::ZigbeeCoordinator, &[]);
+    coordinator.images = Arc::new(vec![Image { firmware: Firmware::ZigbeeNcp, version: "9.1.1.2".into(), path: PathBuf::from("ncp.gbl"), sha256: String::new() }]);
+    let report = |chip: &mut Chip| {
+        coordinator.state.lock().unwrap().running = Some(probe(chip, None).unwrap());
+        let report = coordinator.update_report();
+        (report.current, report.latest)
+    };
+    assert_eq!(report(&mut Chip::running(Firmware::ZigbeeNcp)), ("9.1.1.2".into(), "9.1.1.2".into()));
+    let mut no_version_info = Chip::running(Firmware::ZigbeeNcp);
+    no_version_info.faults.no_version_info = true;
+    assert_eq!(report(&mut no_version_info), ("9.1.1".into(), "9.1.1".into()));
+    let mut disagreeing = Chip::running(Firmware::ZigbeeNcp);
+    disagreeing.faults.ncp_versions = Some((19, 0x9110, [9, 2, 0, 0]));
+    assert_eq!(report(&mut disagreeing), ("9".into(), "9".into()));
+    disagreeing.faults.ncp_versions = Some((19, 0x9100, [9, 1, 1, 2]));
+    assert_eq!(report(&mut disagreeing), ("9.1".into(), "9.1".into()));
+    let mut factory = Chip::running(Firmware::ZigbeeNcp);
+    factory.faults.ncp_versions = Some((8, 0x6A10, [6, 10, 1, 0]));
+    assert_eq!(report(&mut factory), ("6.10.1.0".into(), "9.1.1.2".into()));
+    let mut older = Chip::running(Firmware::ZigbeeNcp);
+    older.faults.ncp_versions = Some((14, 0x8020, [8, 0, 2, 0]));
+    assert_eq!(report(&mut older), ("8.0.2.0".into(), "9.1.1.2".into()));
+    older.faults.no_version_info = true;
+    assert_eq!(report(&mut older), ("8.0.2".into(), "9.1.1.2".into()));
+    coordinator.install_update();
+    assert!(matches!(coordinator.state.lock().unwrap().job, Some(super::Job::Update)));
+    coordinator.state.lock().unwrap().job = None;
+    coordinator.state.lock().unwrap().running = Some(probe(&mut Chip::running(Firmware::ZigbeeNcp), None).unwrap());
+    coordinator.install_update();
+    assert!(coordinator.state.lock().unwrap().job.is_none());
 }
 
 #[test]
@@ -425,6 +462,10 @@ fn the_probe_reads_the_flow_control_the_ncp_reports() {
     assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(ncp_info(Some(FlowControl::Software))));
     chip.faults.ncp_flow_control = None;
     assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(ncp_info(None)));
+    chip.faults.ncp_flow_control = Some(0x01);
+    chip.faults.silent_version_info = true;
+    let unanswered = Info { stack_version: "9.1.1".into(), ..ncp_info(Some(FlowControl::Hardware)) };
+    assert_eq!(probe(&mut chip, None).unwrap(), Running::Ezsp(unanswered));
 }
 
 #[test]
