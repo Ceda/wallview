@@ -211,6 +211,7 @@ pub fn custom_valid() -> bool {
 
 pub fn follow_custom_directory(restored: SoundSet, wanted: impl Fn() -> bool, on_change: impl Fn()) {
     start_in(&CACHE, &CUSTOM, restored, &wanted, &on_change);
+    CACHE.prepare(restored);
     loop {
         thread::sleep(WATCH_INTERVAL);
         if CUSTOM.changed() {
@@ -236,6 +237,19 @@ pub fn pcm(set: SoundSet, sound: Sound) -> Vec<u8> {
 
 pub fn preview(set: SoundSet) -> Option<Vec<u8>> {
     preview_in(&CACHE, &CUSTOM, set)
+}
+
+pub fn thinking(set: SoundSet) -> Option<Thinking> {
+    thinking_in(&CACHE, &CUSTOM, set)
+}
+
+pub(super) fn thinking_in(cache: &Cache, custom: &Custom, set: SoundSet) -> Option<Thinking> {
+    if set == SoundSet::Custom {
+        if let Some(sounds) = custom.current() {
+            return sounds.thinking.clone();
+        }
+    }
+    cache.thinking(set).cloned()
 }
 
 pub(super) fn pcm_in(cache: &Cache, custom: &Custom, set: SoundSet, sound: Sound) -> Vec<u8> {
@@ -799,6 +813,20 @@ mod tests {
         let tail = &preview[thinking_end - 8..thinking_end];
         assert!(tail.iter().all(|sample| sample.unsigned_abs() < 64), "{tail:?}");
         assert!(preview[thinking_end..thinking_end + 2 * seconds(PREVIEW_GAP)].iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn the_thinking_loop_of_a_set_without_its_own_is_the_wood_one() {
+        let directory = std::env::temp_dir().join(format!("wallview-thinking-{}", std::process::id()));
+        let cache = Cache::new();
+        let custom = Custom::new(directory);
+        assert!(thinking_in(&cache, &custom, SoundSet::Classic).is_none());
+        cache.prepare(SoundSet::Classic);
+        let wood = cache.thinking(SoundSet::Wood).unwrap().looped.clone();
+        for set in [SoundSet::Classic, SoundSet::Custom, SoundSet::Wood] {
+            assert_eq!(thinking_in(&cache, &custom, set).unwrap().looped, wood);
+        }
+        assert!(thinking_in(&cache, &custom, SoundSet::Glass).is_none());
     }
 
     #[test]

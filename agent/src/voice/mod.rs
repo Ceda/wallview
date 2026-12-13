@@ -7,6 +7,7 @@ mod listener;
 mod measure;
 mod microphone;
 mod pipeline;
+mod prelude;
 mod session;
 mod sounds;
 mod wake;
@@ -158,6 +159,7 @@ struct Settings {
     wake_word_mode: Option<Mode>,
     wake_sensitivity: Sensitivity,
     sound_set: SoundSet,
+    thinking_sound: bool,
 }
 
 impl Default for Settings {
@@ -174,6 +176,7 @@ impl Default for Settings {
             wake_word_mode: None,
             wake_sensitivity: DEFAULT_SENSITIVITY,
             sound_set: SoundSet::DEFAULT,
+            thinking_sound: true,
         }
     }
 }
@@ -228,6 +231,7 @@ fn parse_settings(text: &str) -> Settings {
             "wake-word-mode" => settings.wake_word_mode = Mode::from_key(value.trim()).filter(|mode| mode.listens_continuously()),
             "wake-sensitivity" => settings.wake_sensitivity = Sensitivity::from_key(value.trim()).unwrap_or(DEFAULT_SENSITIVITY),
             "sound-set" => settings.sound_set = SoundSet::parse(value.trim()).unwrap_or(SoundSet::DEFAULT),
+            "thinking-sound" => settings.thinking_sound = value.trim() != "off",
             _ => {}
         }
     }
@@ -242,7 +246,7 @@ fn parse_settings(text: &str) -> Settings {
 
 fn format_settings(settings: &Settings) -> String {
     format!(
-        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\nsound-set={}\n",
+        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\nsound-set={}\nthinking-sound={}\n",
         SETTINGS_VERSION,
         settings.mode.key(),
         settings.gain,
@@ -254,7 +258,8 @@ fn format_settings(settings: &Settings) -> String {
         settings.wake_words.join(","),
         settings.wake_word_mode.map_or("", Mode::key),
         settings.wake_sensitivity.key(),
-        settings.sound_set.as_str()
+        settings.sound_set.as_str(),
+        if settings.thinking_sound { "on" } else { "off" }
     )
 }
 
@@ -497,6 +502,10 @@ impl Voice {
         self.shared.settings.lock().unwrap().wake_sound
     }
 
+    pub fn thinking_sound(&self) -> bool {
+        self.shared.settings.lock().unwrap().thinking_sound
+    }
+
     pub fn follow_up(&self) -> bool {
         self.shared.settings.lock().unwrap().follow_up
     }
@@ -595,6 +604,10 @@ impl Voice {
 
     pub fn set_wake_sound(&self, on: bool) {
         self.update(|settings| settings.wake_sound = on);
+    }
+
+    pub fn set_thinking_sound(&self, on: bool) {
+        self.update(|settings| settings.thinking_sound = on);
     }
 
     pub fn set_follow_up(&self, on: bool) {
@@ -821,12 +834,15 @@ mod tests {
                 wake_word_mode: None,
                 wake_sensitivity: Sensitivity::Moderately,
                 sound_set: SoundSet::Classic,
+                thinking_sound: true,
             }
         );
         assert_eq!(parse_settings("mode=wake-word\ngain=12\n"), Settings { mode: Mode::WakeWord, gain: 12, wake_word_mode: Some(Mode::WakeWord), ..defaults.clone() });
         assert_eq!(parse_settings("mode=button\ngain=99\nvolume=150\n"), Settings { mode: Mode::Button, gain: MAXIMUM_GAIN, volume: 100, ..defaults.clone() });
         assert_eq!(parse_settings("mode=loud\ngain=x\nwake-sound=off\n"), Settings { mode: Mode::Off, gain: DEFAULT_GAIN, wake_sound: false, ..defaults.clone() });
         assert_eq!(parse_settings("speaker-tuning=off\n"), Settings { speaker_tuning: false, ..defaults.clone() });
+        assert_eq!(parse_settings("thinking-sound=off\n"), Settings { thinking_sound: false, ..defaults.clone() });
+        assert_eq!(parse_settings("thinking-sound=maybe\n"), defaults);
     }
 
     #[test]
@@ -847,7 +863,7 @@ mod tests {
         for mode in Mode::ALL {
             for wake_word_mode in [Some(Mode::WakeWord), Some(Mode::PanelWakeWord)] {
                 let wake_words = vec!["hey_jarvis".into(), "okay_nabu".into()];
-                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very, sound_set: SoundSet::Glass };
+                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very, sound_set: SoundSet::Glass, thinking_sound: false };
                 assert_eq!(parse_settings(&format_settings(&settings)), settings);
             }
         }

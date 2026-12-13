@@ -36,6 +36,7 @@ pub enum Action {
     Start { flags: u32, conversation_id: String },
     Stop,
     EndAudio,
+    Thinking,
     StartPlayback,
     EndPlayback,
     WakeDisplay,
@@ -260,11 +261,8 @@ impl Pipeline {
                 }
                 vec![Action::CheckSpeech]
             }
-            Phase::Streaming { stage: Stage::Speech, .. } if self.guard.is_some_and(|guard| guard.quiet_after_speech(now)) => self.stop_streaming(now),
-            Phase::Streaming { stage: Stage::Speech, since } if now.duration_since(since) >= SPEECH_LIMIT => {
-                self.phase = Phase::Waiting { since: now };
-                vec![Action::EndAudio]
-            }
+            Phase::Streaming { stage: Stage::Speech, .. } if self.guard.is_some_and(|guard| guard.quiet_after_speech(now)) => self.end_of_speech(now),
+            Phase::Streaming { stage: Stage::Speech, since } if now.duration_since(since) >= SPEECH_LIMIT => self.end_of_speech(now),
             Phase::Waiting { since } if now.duration_since(since) >= RESULT_TIMEOUT && self.wake_word_ended => {
                 self.continue_conversation = false;
                 if self.run_failed {
@@ -441,7 +439,7 @@ impl Pipeline {
                 }
                 Vec::new()
             }
-            Event::SpeechEnd => self.stop_streaming(now),
+            Event::SpeechEnd => self.end_of_speech(now),
             Event::IntentEnd { conversation_id, continue_conversation } => {
                 self.conversation_id = conversation_id;
                 self.continue_conversation = continue_conversation && self.follow_up;
@@ -543,6 +541,14 @@ impl Pipeline {
         }
     }
 
+    fn end_of_speech(&mut self, now: Instant) -> Vec<Action> {
+        let mut actions = self.stop_streaming(now);
+        if actions.contains(&Action::EndAudio) {
+            actions.push(Action::Thinking);
+        }
+        actions
+    }
+
     pub fn microphone_failed(&mut self, now: Instant) -> Vec<Action> {
         match self.phase {
             Phase::Starting { stage: Stage::Speech, .. } | Phase::Confirming { stage: Stage::Speech, .. } | Phase::Streaming { stage: Stage::Speech, .. } => {
@@ -601,7 +607,7 @@ mod tests {
         assert!(pipeline.streaming());
         assert!(pipeline.event(now, Event::RunStart).is_empty());
         assert_eq!(pipeline.event(now, Event::WakeWordEnd), vec![Action::WakeDisplay, Action::Cue]);
-        assert_eq!(pipeline.event(now, Event::SpeechEnd), vec![Action::EndAudio]);
+        assert_eq!(pipeline.event(now, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
         assert!(!pipeline.streaming());
         assert!(pipeline.event(now, Event::TtsEnd { has_audio: true }).is_empty());
         assert!(pipeline.event(now, Event::RunEnd).is_empty());
@@ -635,7 +641,7 @@ mod tests {
         started(&mut pipeline, later);
         assert_eq!(pipeline.streaming_stage(), Some("speech"));
         assert!(pipeline.in_conversation());
-        assert_eq!(pipeline.event(later, Event::SpeechEnd), vec![Action::EndAudio]);
+        assert_eq!(pipeline.event(later, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
         pipeline.event(later, Event::TtsEnd { has_audio: true });
         assert_eq!(pipeline.event(later, Event::TtsStreamStart), vec![Action::StartPlayback]);
         assert!(pipeline.event(later, Event::RunEnd).is_empty());
@@ -1209,7 +1215,7 @@ mod tests {
         pipeline.listen(now, Mode::Button);
         started(&mut pipeline, now);
         assert!(pipeline.tick(now + SPEECH_LIMIT - Duration::from_millis(1), Mode::Button).is_empty());
-        assert_eq!(pipeline.tick(now + SPEECH_LIMIT, Mode::Button), vec![Action::EndAudio]);
+        assert_eq!(pipeline.tick(now + SPEECH_LIMIT, Mode::Button), vec![Action::EndAudio, Action::Thinking]);
         let waiting = now + SPEECH_LIMIT;
         assert_eq!(pipeline.tick(waiting + RESULT_TIMEOUT, Mode::Button), vec![Action::Stop, Action::ErrorTone]);
         assert!(!pipeline.busy());
@@ -1266,7 +1272,7 @@ mod tests {
         let deadline = now + OPEN_MICROPHONE;
         assert_eq!(pipeline.tick(deadline, Mode::Button), vec![Action::CheckSpeech]);
         assert!(pipeline.speech_checked(deadline, Some(now + Duration::from_secs(1))).is_empty());
-        assert_eq!(pipeline.tick(deadline, Mode::Button), vec![Action::EndAudio]);
+        assert_eq!(pipeline.tick(deadline, Mode::Button), vec![Action::EndAudio, Action::Thinking]);
         assert!(!pipeline.streaming());
         assert!(pipeline.busy());
     }
@@ -1288,7 +1294,7 @@ mod tests {
         let last = at - Duration::from_millis(32);
         assert!(pipeline.tick(last + TRAILING_QUIET - Duration::from_millis(1), Mode::Button).is_empty());
         assert!(pipeline.streaming());
-        assert_eq!(pipeline.tick(last + TRAILING_QUIET, Mode::Button), vec![Action::EndAudio]);
+        assert_eq!(pipeline.tick(last + TRAILING_QUIET, Mode::Button), vec![Action::EndAudio, Action::Thinking]);
     }
 
     #[test]
@@ -1303,7 +1309,7 @@ mod tests {
         assert!(!pipeline.listening(deadline));
         assert!(pipeline.tick(deadline + Duration::from_secs(10), Mode::Button).is_empty());
         assert!(pipeline.streaming());
-        assert_eq!(pipeline.event(deadline, Event::SpeechEnd), vec![Action::EndAudio]);
+        assert_eq!(pipeline.event(deadline, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
     }
 
     #[test]
@@ -1315,7 +1321,7 @@ mod tests {
         assert!(pipeline.tick(now + OPEN_MICROPHONE, Mode::Button).is_empty());
         assert!(pipeline.tick(now + Duration::from_secs(20), Mode::Button).is_empty());
         assert!(pipeline.streaming());
-        assert_eq!(pipeline.event(now, Event::SpeechEnd), vec![Action::EndAudio]);
+        assert_eq!(pipeline.event(now, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
     }
 
     #[test]
@@ -1323,7 +1329,7 @@ mod tests {
         let now = Instant::now();
         let mut pipeline = listening_run(now);
         pipeline.listening(now);
-        assert_eq!(pipeline.event(now + OPEN_MICROPHONE, Event::SpeechEnd), vec![Action::EndAudio]);
+        assert_eq!(pipeline.event(now + OPEN_MICROPHONE, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
         assert!(pipeline.tick(now + OPEN_MICROPHONE, Mode::Button).is_empty());
         assert!(pipeline.speech_checked(now + OPEN_MICROPHONE, None).is_empty());
         assert!(pipeline.busy());
@@ -1450,5 +1456,26 @@ mod tests {
         assert_eq!(pipeline.speech_checked(now + OPEN_MICROPHONE, None), vec![Action::Stop, Action::ErrorTone]);
         assert!(pipeline.event(now + OPEN_MICROPHONE, Event::Error { code: "stt-stream-failed".into() }).is_empty());
         assert!(pipeline.event(now + OPEN_MICROPHONE, Event::RunEnd).is_empty());
+    }
+
+    #[test]
+    fn only_the_end_of_speech_starts_the_thinking_sound() {
+        let now = Instant::now();
+        let speaking = || {
+            let mut pipeline = Pipeline::new(now);
+            pipeline.listen(now, Mode::Button);
+            started(&mut pipeline, now);
+            pipeline
+        };
+        for event in [Event::Error { code: "stt-stream-failed".into() }, Event::RunEnd] {
+            let actions = speaking().event(now, event);
+            assert!(actions.contains(&Action::EndAudio) && !actions.contains(&Action::Thinking), "{actions:?}");
+        }
+        assert!(!speaking().speech_checked(now, None).contains(&Action::Thinking));
+        assert!(!speaking().announce(now).contains(&Action::Thinking));
+        assert!(!speaking().listen(now, Mode::Button).contains(&Action::Thinking));
+        let mut pipeline = speaking();
+        assert_eq!(pipeline.event(now, Event::SpeechEnd), vec![Action::EndAudio, Action::Thinking]);
+        assert!(pipeline.event(now, Event::SpeechEnd).is_empty());
     }
 }
