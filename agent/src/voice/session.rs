@@ -25,7 +25,7 @@ use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
-use super::prelude;
+use super::prelude::{self, Ended};
 use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -483,7 +483,7 @@ impl Worker {
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
             if !self.device.voice.thinking_sound() {
-                self.fade_prelude();
+                self.fade_prelude(Ended::SwitchedOff);
             }
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
                 failed = true;
@@ -1145,9 +1145,9 @@ impl Worker {
         }
     }
 
-    fn fade_prelude(&self) {
+    fn fade_prelude(&self, ended: Ended) {
         if let Some(playback) = &self.playback {
-            playback.fade_out();
+            playback.fade_out(ended);
         }
     }
 
@@ -1217,7 +1217,7 @@ impl Worker {
             Action::Stop => {
                 self.pending_cue = false;
                 self.cue_after_chime = false;
-                self.fade_prelude();
+                self.fade_prelude(Ended::RunEnd);
                 self.request(false, 0, String::new(), String::new())
             }
             Action::EndAudio => {
@@ -1285,7 +1285,7 @@ impl Worker {
                 Ok(())
             }
             Action::AnswerFinished => {
-                self.fade_prelude();
+                self.fade_prelude(Ended::RunEnd);
                 let finished = VoiceAssistantAnnounceFinished { success: true };
                 self.sender.send(message_type::VOICE_ASSISTANT_ANNOUNCE_FINISHED, &finished.encode_to_vec())
             }

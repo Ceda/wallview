@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ChildStderr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -31,6 +31,7 @@ const POLL: Duration = Duration::from_millis(5);
 const SETTLED_POLL: Duration = Duration::from_millis(100);
 const PRIME_AGAIN: Duration = Duration::from_millis(100);
 const AFTER_HANDOVER: Duration = Duration::from_millis(100);
+const CLOSING_MARGIN: Duration = Duration::from_millis(500);
 const PCM_DIRECTORY: &str = "/proc/asound/Pro/pcm0p";
 
 const OPEN: u8 = 0;
@@ -42,7 +43,7 @@ pub enum Feed {
     #[cfg_attr(not(test), allow(dead_code))]
     Filler(Arc<[i16]>),
     EndWith(Vec<u8>),
-    FadeOut,
+    FadeOut(Ended),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub enum Ended {
     Answer,
     Error,
     RunEnd,
+    SwitchedOff,
     Limit,
     Killed,
 }
@@ -60,6 +62,7 @@ impl Ended {
             Ended::Answer => "answer",
             Ended::Error => "error",
             Ended::RunEnd => "run_end",
+            Ended::SwitchedOff => "switched_off",
             Ended::Limit => "limit",
             Ended::Killed => "killed",
         }
@@ -178,6 +181,7 @@ pub struct Writer {
     filler: Option<(Arc<[i16]>, usize)>,
     state: State,
     started: Instant,
+    closing_since: Option<Instant>,
     input_closed: bool,
     trim_budget: Option<usize>,
     queued_at_handover: Option<usize>,
@@ -213,6 +217,7 @@ impl Writer {
             filler: None,
             state: State::Prelude,
             started: now,
+            closing_since: None,
             input_closed: false,
             trim_budget: None,
             queued_at_handover: None,
@@ -270,12 +275,27 @@ impl Writer {
         thinking * gain + filler
     }
 
-    pub fn render(&mut self, now: Instant) -> Output {
+    fn limit(&mut self, now: Instant) {
         let waiting = matches!(self.state, State::Prelude) && self.filler.is_none() && self.trim_budget.is_none();
         if waiting && now.saturating_duration_since(self.started) >= THINKING_LIMIT {
             self.state = State::Closing(Ramp::new(1.0, 0.0, LIMIT_FADE));
             self.ended = Some(Ended::Limit);
         }
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        self.limit(now);
+        if let State::Closing(fade) = &mut self.state {
+            let since = *self.closing_since.get_or_insert(now);
+            let length = Duration::from_millis(fade.length as u64 * 1000 / u64::from(SAMPLE_RATE));
+            if now.saturating_duration_since(since) >= length + CLOSING_MARGIN {
+                fade.done = fade.length;
+            }
+        }
+    }
+
+    pub fn render(&mut self, now: Instant) -> Output {
+        self.limit(now);
         let mut stream = Vec::with_capacity(BLOCK * 2);
         for _ in 0..BLOCK {
             let sample = self.prelude_sample();
@@ -355,10 +375,10 @@ impl Writer {
                 }
                 return Output { stream: self.mix(tone), answer: Vec::new() };
             }
-            Feed::FadeOut => {
+            Feed::FadeOut(ended) => {
                 if matches!(self.state, State::Prelude) {
                     self.state = State::Closing(Ramp::new(1.0, 0.0, END_FADE));
-                    self.ended = Some(Ended::RunEnd);
+                    self.ended = Some(ended);
                 }
             }
         }
@@ -402,12 +422,24 @@ impl Depth {
     }
 }
 
-#[derive(Default)]
 struct Pacer {
+    started: Instant,
     primed: Option<Instant>,
 }
 
 impl Pacer {
+    fn new(started: Instant) -> Pacer {
+        Pacer { started, primed: None }
+    }
+
+    fn prime(&mut self, now: Instant, last: Option<Instant>, piped: usize) -> usize {
+        if last.is_some_and(|last| now.saturating_duration_since(last) < PRIME_AGAIN) {
+            return 0;
+        }
+        self.primed = Some(now);
+        LEAD.saturating_sub(piped).div_ceil(BLOCK)
+    }
+
     fn blocks_due(&mut self, now: Instant, depth: Depth) -> usize {
         let Some(piped) = depth.piped else {
             return 0;
@@ -417,11 +449,9 @@ impl Pacer {
                 self.primed = None;
                 LEAD.saturating_sub(depth.queued()).div_ceil(BLOCK)
             }
-            Device::Underrun if self.primed.is_none_or(|primed| now.saturating_duration_since(primed) >= PRIME_AGAIN) => {
-                self.primed = Some(now);
-                LEAD.saturating_sub(piped).div_ceil(BLOCK)
-            }
-            Device::Underrun | Device::Other => 0,
+            Device::Underrun => self.prime(now, self.primed, piped),
+            Device::Other if piped == 0 => self.prime(now, Some(self.primed.unwrap_or(self.started)), piped),
+            Device::Other => 0,
         }
     }
 }
@@ -486,9 +516,9 @@ fn note(shared: &Shared, writer: &Writer) {
     }
 }
 
-pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, depth: &mut impl FnMut() -> Depth, outlet: &mut Outlet<W>) -> io::Result<()> {
+pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, stopping: &AtomicBool, depth: &mut impl FnMut() -> Depth, outlet: &mut Outlet<W>) -> io::Result<()> {
     let shared = outlet.shared;
-    let mut pacer = Pacer::default();
+    let mut pacer = Pacer::new(Instant::now());
     let mut handed_over: Option<Instant> = None;
     let mut measured = false;
     for _ in 0..LEAD / BLOCK {
@@ -502,9 +532,13 @@ pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, depth: &mu
         } else {
             received.recv_timeout(wait)
         };
+        if stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         match message {
             Ok(feed) => {
-                let output = writer.feed(feed, depth().queued());
+                let queued = if writer.paced() { depth().queued() } else { 0 };
+                let output = writer.feed(feed, queued);
                 note(shared, &writer);
                 outlet.write(output)?;
             }
@@ -516,6 +550,7 @@ pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, depth: &mu
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
+        writer.expire(now);
         if writer.paced() {
             for _ in 0..pacer.blocks_due(now, depth()) {
                 outlet.write(writer.render(now))?;
@@ -663,7 +698,7 @@ mod tests {
     #[test]
     fn the_queue_never_exceeds_the_lead_by_more_than_a_block() {
         let now = Instant::now();
-        let mut pacer = Pacer::default();
+        let mut pacer = Pacer::new(now);
         let mut queue = LEAD;
         for step in 0..2000 {
             let at = now + POLL * step;
@@ -677,15 +712,41 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_while_the_device_has_not_started_and_an_underrun_is_primed_once() {
+    fn nothing_is_written_while_the_device_is_starting_and_an_underrun_is_primed_once() {
         let now = Instant::now();
-        let mut pacer = Pacer::default();
+        let mut pacer = Pacer::new(now);
         assert_eq!(pacer.blocks_due(now, Depth { device: Device::Other, piped: Some(0) }), 0);
         assert_eq!(pacer.blocks_due(now, Depth { device: Device::Running { delay: 0 }, piped: None }), 0);
         let underrun = Depth { device: Device::Underrun, piped: Some(0) };
         assert_eq!(pacer.blocks_due(now, underrun), LEAD / BLOCK);
         assert_eq!(pacer.blocks_due(now + POLL, underrun), 0);
         assert_eq!(pacer.blocks_due(now + PRIME_AGAIN, underrun), LEAD / BLOCK);
+    }
+
+    #[test]
+    fn a_device_that_stays_prepared_is_topped_up_while_its_pipe_is_empty() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(now);
+        let prepared = Depth { device: Device::Other, piped: Some(0) };
+        assert_eq!(pacer.blocks_due(now + PRIME_AGAIN - POLL, prepared), 0);
+        assert_eq!(pacer.blocks_due(now + PRIME_AGAIN, prepared), LEAD / BLOCK);
+        assert_eq!(pacer.blocks_due(now + PRIME_AGAIN + POLL, prepared), 0);
+        assert_eq!(pacer.blocks_due(now + 2 * PRIME_AGAIN, prepared), LEAD / BLOCK);
+        assert_eq!(pacer.blocks_due(now + 3 * PRIME_AGAIN, Depth { device: Device::Other, piped: Some(1) }), 0);
+    }
+
+    #[test]
+    fn the_limit_and_the_fade_end_by_time_when_nothing_is_rendered() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.expire(now + THINKING_LIMIT);
+        assert!(matches!(writer.state, State::Closing(_)));
+        assert_eq!(writer.ended, Some(Ended::Limit));
+        let end = now + THINKING_LIMIT + Duration::from_secs(1) + CLOSING_MARGIN;
+        writer.expire(end - POLL);
+        assert!(!writer.faded());
+        writer.expire(end);
+        assert!(writer.faded());
     }
 
     #[test]
@@ -784,7 +845,7 @@ mod tests {
     fn a_fade_out_closes_after_the_end_fade_and_still_takes_the_error_tone() {
         let now = Instant::now();
         let mut writer = started(now);
-        writer.feed(Feed::FadeOut, 0);
+        writer.feed(Feed::FadeOut(Ended::RunEnd), 0);
         rendered(&mut writer, now, END_FADE - BLOCK);
         assert!(!writer.faded());
         let last = samples(&writer.render(now).stream);
@@ -847,14 +908,14 @@ mod tests {
         drop(sender);
         let mut outlet = Outlet::new(&mut sink, &speaker, None, &first_written, &shared);
         let mut depth = || Depth { device: Device::Running { delay: 0 }, piped: Some(0) };
-        drive(Writer::new(thinking(), Instant::now()), &received, &mut depth, &mut outlet).unwrap();
+        drive(Writer::new(thinking(), Instant::now()), &received, &AtomicBool::new(false), &mut depth, &mut outlet).unwrap();
         let ended = shared.report.lock().unwrap().ended;
         (sink, first_written.get().is_some(), ended)
     }
 
     #[test]
     fn the_first_written_time_is_left_to_the_answer() {
-        let (stream, first_written, ended) = driven(vec![Feed::FadeOut]);
+        let (stream, first_written, ended) = driven(vec![Feed::FadeOut(Ended::RunEnd)]);
         assert!(!first_written);
         assert!(stream.len() >= (LEAD + END_FADE) * 2);
         assert_eq!(ended, Some(Ended::RunEnd));
@@ -862,6 +923,45 @@ mod tests {
         assert!(first_written);
         assert_eq!(stream.len(), (LEAD + 1600) * 2 + 160);
         assert_eq!(ended, Some(Ended::Answer));
+    }
+
+    fn stalled(feeds: Vec<Feed>, stopping: bool, piped: usize) -> (usize, Option<Ended>) {
+        let (result, returned) = mpsc::channel();
+        thread::spawn(move || {
+            let shared = Shared::new("wood");
+            let speaker = Speaker::default();
+            speaker.set_tuned(false);
+            let first_written = OnceLock::new();
+            let mut sink = Vec::new();
+            let (sender, received) = mpsc::channel();
+            for feed in feeds {
+                sender.send(feed).unwrap();
+            }
+            drop(sender);
+            let mut outlet = Outlet::new(&mut sink, &speaker, None, &first_written, &shared);
+            let mut depth = || Depth { device: Device::Other, piped: Some(piped) };
+            drive(Writer::new(thinking(), Instant::now()), &received, &AtomicBool::new(stopping), &mut depth, &mut outlet).unwrap();
+            let ended = shared.report.lock().unwrap().ended;
+            result.send((sink.len(), ended)).unwrap();
+        });
+        returned.recv_timeout(Duration::from_secs(5)).expect("the writer did not return")
+    }
+
+    #[test]
+    fn a_dropped_playback_returns_at_once_from_a_device_that_is_gone() {
+        assert_eq!(stalled(Vec::new(), true, 0), (LEAD * 2, None));
+    }
+
+    #[test]
+    fn a_closing_stream_ends_by_time_when_the_device_takes_nothing() {
+        assert_eq!(stalled(Vec::new(), false, LEAD), (LEAD * 2 + 160, Some(Ended::RunEnd)));
+    }
+
+    #[test]
+    fn switching_the_thinking_sound_off_is_reported_as_that() {
+        let (_, ended) = stalled(vec![Feed::FadeOut(Ended::SwitchedOff)], false, 0);
+        assert_eq!(ended, Some(Ended::SwitchedOff));
+        assert_eq!(Report { ended, ..Report::default() }.json()["ended"], "switched_off");
     }
 
     #[test]

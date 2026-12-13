@@ -448,7 +448,7 @@ fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
 impl Playback {
     pub fn start(speaker: Claim, format: Format, tap: Option<File>, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { child, stdin } = spawn_player(format, false)?;
-        Playback::run(speaker, child, None, finished, move |received, output, first_written| write_all(stdin, received, output, format, tap, first_written))
+        Playback::run(speaker, child, None, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written))
     }
 
     pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
@@ -463,11 +463,11 @@ impl Playback {
         };
         let owner = child.id();
         let writing = shared.clone();
-        Playback::run(speaker, child, Some(shared), finished, move |received, output, first_written| {
+        Playback::run(speaker, child, Some(shared), finished, move |received, output, first_written, stopping| {
             let mut status = Status::new(owner);
             let mut depth = || Depth { device: status.read(), piped: piped_samples(&stdin) };
             let mut outlet = Outlet::new(&stdin, output, stream_tap, first_written, &writing);
-            let delivered = prelude::drive(Writer::new(thinking, Instant::now()), &received, &mut depth, &mut outlet).is_ok();
+            let delivered = prelude::drive(Writer::new(thinking, Instant::now()), &received, stopping, &mut depth, &mut outlet).is_ok();
             drop(stdin);
             if let Some(watcher) = watcher {
                 let _ = watcher.join();
@@ -481,7 +481,7 @@ impl Playback {
         child: Child,
         prelude: Option<Arc<Shared>>,
         finished: impl FnOnce(&AtomicBool, bool) + Send + 'static,
-        write: impl FnOnce(Receiver<Feed>, &Speaker, &OnceLock<Instant>) -> bool + Send + 'static,
+        write: impl FnOnce(Receiver<Feed>, &Speaker, &OnceLock<Instant>, &AtomicBool) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let child = Arc::new(Mutex::new(Some(child)));
         let (samples, received) = mpsc::channel();
@@ -492,7 +492,7 @@ impl Playback {
         let first_written = Arc::new(OnceLock::new());
         let written = first_written.clone();
         let writer = thread::Builder::new().name("voice-playback".into()).spawn(move || {
-            let delivered = write(received, &output, &written);
+            let delivered = write(received, &output, &written, &stopped);
             let exited = reap(&waiting);
             if !stopped.load(Ordering::SeqCst) {
                 finished(&stopped, delivered && exited);
@@ -545,10 +545,10 @@ impl Playback {
         }
     }
 
-    pub fn fade_out(&self) {
+    pub fn fade_out(&self, ended: Ended) {
         if let Some(shared) = self.prelude.as_ref().filter(|shared| !shared.taken()) {
-            shared.ending(Ended::RunEnd);
-            self.send(Feed::FadeOut);
+            shared.ending(ended);
+            self.send(Feed::FadeOut(ended));
         }
     }
 
