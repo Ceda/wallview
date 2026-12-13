@@ -609,7 +609,8 @@ function enter(next) {
 		const riseAt = dip ? dip.t0 + dip.dur - now : 0;
 		if (dip) params.gy.segs = [dip];
 		set("gy", RISE.y, RISE.dur, "move", riseAt);
-		if (prev !== "thinking") { since.thinking = now + riseAt + span(RISE.dur); thinkingAt = now; sacDir = 1; }
+		since.thinking = now + riseAt + span(RISE.dur);
+		if (prev !== "thinking") { thinkingAt = now; sacDir = 1; }
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("glance", 1, 0);
@@ -681,8 +682,10 @@ function enter(next) {
 	if (opening === "cut") settle();
 	if (next === "busy") {
 		const d = opening === "cut" ? span(80) : 0;
-		set("squint", 0.72, 100, "enter", d);
-		set("squint", 0.76, 140, "move", d + span(100));
+		if (motionMode() === "full") {
+			set("squint", 0.72, 100, "enter", d);
+			set("squint", 0.76, 140, "move", d + span(100));
+		} else set("squint", 0.76, 140, "move", d);
 	}
 	markButtons();
 }
@@ -702,7 +705,7 @@ function leave() {
 	wordsEl.classList.add("leaving");
 	wordsEl.style.transition = mode === "static" ? "none" : "";
 	set("blinkOn", 0, 0);
-	set("tilt", 0, 100);
+	set("tilt", 0, 90);
 	if (!closed) set("open", CLOSED, EXIT.close, "exit");
 	set("eyes", 0, EXIT.fade, "exit", closed || mode !== "full" ? 0 : EXIT.fadeAt);
 	set("haloIn", 0, EXIT.close, "exit");
