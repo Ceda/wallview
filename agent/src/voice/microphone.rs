@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::aec::Preset;
 use super::echo::{self, Echo, EchoPath, SharedLoopback};
-use super::suppressor::Suppressor;
+use super::suppressor::{Suppressor, HOP};
 use crate::media::{Biquad, Limiter};
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -25,6 +25,7 @@ const WAKE_LAG_LIMIT: usize = SAMPLE_RATE as usize / 8;
 const WAKE_LAG_ENTER: usize = echo::LINEAR_QUEUE_LIMIT;
 const WAKE_REPORT_SAMPLES: usize = 60 * SAMPLE_RATE as usize;
 const WAKE_FADE_SAMPLES: usize = 128;
+const PLAYBACK_HOLD_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
 pub type Suppression = Arc<AtomicBool>;
@@ -232,6 +233,7 @@ pub struct Conditioner {
     reattachable: bool,
     suppression: Option<(Suppression, Suppressor)>,
     suppressing: bool,
+    playback: usize,
     splice: Join,
     meter: Option<Meter>,
     metered_sum: f64,
@@ -302,6 +304,7 @@ impl Conditioner {
             reattachable: false,
             suppression: None,
             suppressing: false,
+            playback: 0,
             splice: Join::new(),
             meter: None,
             metered_sum: 0.0,
@@ -334,16 +337,20 @@ impl Conditioner {
     }
 
     fn suppress_wake(&mut self, filtered: f64, factor: f32, linear: bool) {
+        let playing = self.playback > 0;
+        self.playback = self.playback.saturating_sub(1);
         let suppressor = self.suppression.as_mut().filter(|_| self.suppressing).map(|(_, suppressor)| suppressor);
         let Some(suppressor) = suppressor else {
             return self.put_wake(filtered, factor, false);
         };
         suppressor.select(usize::from(linear));
+        suppressor.playback(playing);
         let Some(block) = suppressor.run((filtered / FULL_SCALE) as f32) else {
             return;
         };
-        let block = block.to_vec();
-        for sample in block {
+        let mut hop = [0.0; HOP];
+        hop.copy_from_slice(block);
+        for sample in hop {
             self.put_wake(f64::from(sample) * FULL_SCALE, factor, true);
         }
     }
@@ -506,9 +513,12 @@ impl Conditioner {
             None => Vec::new(),
             Some(path) => {
                 let echo = path.push(&queued);
+                let audible = path.take_audible();
+                if audible {
+                    self.playback = PLAYBACK_HOLD_SAMPLES;
+                }
                 if self.wake_feed.is_some() {
                     let samples: Vec<f32> = path.take_linear().into_iter().map(|sample| sample * FULL_SCALE as f32).collect();
-                    let audible = path.take_audible();
                     if !samples.is_empty() {
                         let active = audible && path.locked();
                         linear = Some((path.linear_end() - samples.len() as u64, samples, active));
@@ -587,7 +597,6 @@ mod tests {
     use super::*;
     use crate::voice::aec::Preset;
     use crate::voice::echo::{self, ReferenceConditioner};
-    use crate::voice::suppressor::HOP;
 
     fn capture(frames: &[(i16, i16)]) -> Vec<u8> {
         frames
@@ -1650,6 +1659,23 @@ mod tests {
         }
         sources.dedup();
         assert_eq!(sources, [0, 1, 0]);
+    }
+
+    #[test]
+    fn the_wake_path_tells_the_suppressor_when_the_speaker_played_and_for_half_a_second_after() {
+        let scene = scene(PERIODS, PLAYING);
+        let loopback = SharedLoopback::default();
+        let mut conditioner = linear_wake(&loopback).suppressing(Some(Suppression::new(AtomicBool::new(true))));
+        let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
+        let mut holding = Vec::new();
+        for (reference_bytes, microphone_bytes) in scene.reference.iter().zip(&scene.microphone) {
+            echo::deliver(&mut reference, reference_bytes, &loopback);
+            conditioner.push(microphone_bytes, 12);
+            holding.push(conditioner.playback > 0);
+        }
+        assert!(holding[..PLAYING.start].iter().all(|&held| !held));
+        assert!(holding[PLAYING.start + 4..PLAYING.end].iter().all(|&held| held));
+        assert!(holding[PLAYING.end + 20..].iter().all(|&held| !held));
     }
 
     #[test]

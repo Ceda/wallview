@@ -7,6 +7,8 @@ FRAME = 256
 HOP = FRAME // 2
 BINS = FRAME // 2 + 1
 SOURCES = 2
+PLAIN = 0
+WARM_UP = 16
 NOISE_RISE = 0.0005
 NOISE_FALL = 0.02
 NOISE_MARGIN = 3.0
@@ -43,10 +45,14 @@ def source_at(index):
     return 1 if SECOND_SOURCE[0] <= index < SECOND_SOURCE[1] else 0
 
 
+def playing_at(index):
+    return False
+
+
 def suppress(x):
     window = np.sqrt(np.hanning(FRAME + 1)[:FRAME])
     noise = [np.zeros(BINS) for _ in range(SOURCES)]
-    started = [False] * SOURCES
+    learned = [0] * SOURCES
     gain = np.ones(BINS)
     overlap = np.zeros(HOP)
     blocks = []
@@ -56,18 +62,23 @@ def suppress(x):
         spectrum = np.fft.rfft(frame * window)
         power = np.abs(spectrum) ** 2
         silent = power.sum() < SILENCE_POWER
-        seeding = not started[source]
-        if not (silent and seeding):
-            if seeding:
-                noise[source] = np.maximum(power, POWER_FLOOR)
-            elif not silent:
-                rate = np.where(power < NOISE_MARGIN * noise[source], NOISE_FALL, NOISE_RISE)
-                noise[source] = np.maximum(noise[source] + rate * (power - noise[source]), POWER_FLOOR)
+        pure = all(source_at(index) == source for index in range(start, start + FRAME))
+        learning = not silent and pure and not (playing_at(start + FRAME - 1) and source == PLAIN)
+        if learning or learned[source] > 0:
+            if learning:
+                if learned[source] == 0:
+                    estimate = power
+                elif learned[source] < WARM_UP:
+                    estimate = noise[source] + (power - noise[source]) / (learned[source] + 1)
+                else:
+                    rate = np.where(power < NOISE_MARGIN * noise[source], NOISE_FALL, NOISE_RISE)
+                    estimate = noise[source] + rate * (power - noise[source])
+                noise[source] = np.maximum(estimate, POWER_FLOOR)
+                learned[source] = min(learned[source] + 1, WARM_UP)
             ratio = power / noise[source]
             prior = SMOOTHING * gain ** 2 * ratio + (1 - SMOOTHING) * np.maximum(ratio - 1, 0)
             gain = np.maximum(prior / (1 + prior), GAIN_FLOOR)
             spectrum = spectrum * gain
-            started[source] = True
         restored = np.fft.irfft(spectrum, FRAME) * window
         block = overlap + restored[:HOP]
         overlap = restored[HOP:]

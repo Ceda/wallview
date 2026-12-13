@@ -6,6 +6,8 @@ pub const FRAME: usize = 256;
 pub const HOP: usize = FRAME / 2;
 const BINS: usize = FRAME / 2 + 1;
 const SOURCES: usize = 2;
+const PLAIN: usize = 0;
+const WARM_UP: usize = 16;
 const NOISE_RISE: f32 = 0.0005;
 const NOISE_FALL: f32 = 0.02;
 const NOISE_MARGIN: f32 = 3.0;
@@ -21,8 +23,10 @@ pub struct Suppressor {
     input: Vec<f32>,
     fill: usize,
     noise: [Vec<f32>; SOURCES],
-    started: [bool; SOURCES],
+    learned: [usize; SOURCES],
     source: usize,
+    since_switch: usize,
+    playing: bool,
     gain: Vec<f32>,
     fresh: bool,
     spectrum: Vec<Complex<f32>>,
@@ -40,8 +44,10 @@ impl Suppressor {
             input: vec![0.0; FRAME],
             fill: 0,
             noise: [vec![0.0; BINS], vec![0.0; BINS]],
-            started: [false; SOURCES],
-            source: 0,
+            learned: [0; SOURCES],
+            source: PLAIN,
+            since_switch: 0,
+            playing: false,
             gain: vec![1.0; BINS],
             fresh: true,
             spectrum: vec![Complex::default(); BINS],
@@ -53,8 +59,9 @@ impl Suppressor {
 
     pub fn reset(&mut self) {
         self.fill = 0;
-        self.started = [false; SOURCES];
-        self.source = 0;
+        self.learned = [0; SOURCES];
+        self.source = PLAIN;
+        self.since_switch = 0;
         for noise in &mut self.noise {
             noise.fill(0.0);
         }
@@ -64,7 +71,15 @@ impl Suppressor {
     }
 
     pub fn select(&mut self, source: usize) {
-        self.source = source.min(SOURCES - 1);
+        let source = source.min(SOURCES - 1);
+        if source != self.source {
+            self.source = source;
+            self.since_switch = 0;
+        }
+    }
+
+    pub fn playback(&mut self, playing: bool) {
+        self.playing = playing;
     }
 
     #[cfg(test)]
@@ -79,6 +94,7 @@ impl Suppressor {
     pub fn run(&mut self, sample: f32) -> Option<&[f32]> {
         self.input[self.fill] = if sample.is_finite() { sample } else { 0.0 };
         self.fill += 1;
+        self.since_switch = (self.since_switch + 1).min(FRAME);
         if self.fill < FRAME {
             return None;
         }
@@ -95,22 +111,28 @@ impl Suppressor {
         self.fft.forward(&self.scratch, &mut self.spectrum);
         let source = self.source;
         let silent = self.spectrum.iter().map(|bin| bin.norm_sqr()).sum::<f32>() < SILENCE_POWER;
-        let seeding = !self.started[source];
-        if !(silent && seeding) {
+        let learning = !silent && self.since_switch >= FRAME && !(self.playing && source == PLAIN);
+        let learned = self.learned[source];
+        if learning || learned > 0 {
             for ((bin, noise), gain) in self.spectrum.iter_mut().zip(&mut self.noise[source]).zip(&mut self.gain) {
                 let power = bin.norm_sqr();
-                if seeding {
-                    *noise = power.max(POWER_FLOOR);
-                } else if !silent {
-                    let rate = if power < NOISE_MARGIN * *noise { NOISE_FALL } else { NOISE_RISE };
-                    *noise = (*noise + rate * (power - *noise)).max(POWER_FLOOR);
+                if learning {
+                    let estimate = if learned == 0 {
+                        power
+                    } else if learned < WARM_UP {
+                        *noise + (power - *noise) / (learned + 1) as f32
+                    } else {
+                        let rate = if power < NOISE_MARGIN * *noise { NOISE_FALL } else { NOISE_RISE };
+                        *noise + rate * (power - *noise)
+                    };
+                    *noise = estimate.max(POWER_FLOOR);
                 }
                 let ratio = power / *noise;
                 let prior = SMOOTHING * *gain * *gain * ratio + (1.0 - SMOOTHING) * (ratio - 1.0).max(0.0);
                 *gain = (prior / (1.0 + prior)).max(GAIN_FLOOR);
                 *bin *= *gain;
             }
-            self.started[source] = true;
+            self.learned[source] = (learned + usize::from(learning)).min(WARM_UP);
         }
         self.fft.inverse(&self.spectrum, &mut self.scratch);
         for (index, output) in self.block.iter_mut().enumerate() {
@@ -252,7 +274,7 @@ mod tests {
     #[test]
     fn leading_silence_does_not_seed_the_noise_estimate() {
         let room = noise(24_000, 0.01, 9);
-        let mut delayed = vec![0.0; 40_064];
+        let mut delayed = vec![0.0; 40_180];
         delayed.extend(&room);
         let tail = |input: &[f32]| {
             let output = run_all(&mut Suppressor::new(), input);
@@ -281,6 +303,76 @@ mod tests {
         };
         let (separate, shared) = (run(true), run(false));
         assert!(separate > 0.5 && separate > 1.5 * shared, "{separate} {shared}");
+    }
+
+    fn tone_kept(suppressor: &mut Suppressor, stretches: &[(usize, &[f32])], tone: &[f32]) -> f32 {
+        let mut output = Vec::new();
+        for &(source, part) in stretches {
+            suppressor.select(source);
+            output.extend(run_all(suppressor, part));
+        }
+        let start = output.len() - 2000;
+        rms(&output[start..]) / rms(&tone[tone.len() - 2000..])
+    }
+
+    fn weak_tone_in_room(count: usize, seed: u32) -> (Vec<f32>, Vec<f32>) {
+        let tone: Vec<f32> = (0..count).map(|index| 0.008 * (index as f32 * 0.3).sin()).collect();
+        let heard: Vec<f32> = tone.iter().zip(noise(count, 0.01, seed)).map(|(tone, floor)| tone + floor).collect();
+        (tone, heard)
+    }
+
+    #[test]
+    fn a_frame_across_a_switch_does_not_seed_the_other_estimate() {
+        let room = noise(16_000, 0.01, 15);
+        let music = noise(1000, 0.4, 16);
+        let (tone, speech) = weak_tone_in_room(4000, 17);
+        let heard: Vec<f32> = noise(8000, 0.01, 24).into_iter().chain(speech).collect();
+        let clean = tone_kept(&mut Suppressor::new(), &[(0, &room), (1, &heard)], &tone);
+        let across = tone_kept(&mut Suppressor::new(), &[(0, &room), (0, &music[..777]), (1, &heard)], &tone);
+        assert!(clean > 0.5, "{clean}");
+        assert!(across > 0.8 * clean, "{across} {clean}");
+    }
+
+    #[test]
+    fn the_plain_estimate_does_not_learn_while_the_speaker_plays() {
+        let room = noise(16_000, 0.01, 18);
+        let music = noise(24_000, 0.4, 19);
+        let (tone, heard) = weak_tone_in_room(8000, 20);
+        let run = |frozen: bool| {
+            let mut suppressor = Suppressor::new();
+            suppressor.select(0);
+            let mut output = run_all(&mut suppressor, &room);
+            suppressor.playback(frozen);
+            output.extend(run_all(&mut suppressor, &music));
+            suppressor.playback(false);
+            output.extend(run_all(&mut suppressor, &heard));
+            rms(&output[output.len() - 2000..]) / rms(&tone[tone.len() - 2000..])
+        };
+        let (frozen, learning) = (run(true), run(false));
+        assert!(frozen > 0.5 && frozen > 1.5 * learning, "{frozen} {learning}");
+    }
+
+    #[test]
+    fn the_linear_estimate_still_learns_while_the_speaker_plays() {
+        let residual = noise(32_000, 0.4, 21);
+        let mut suppressor = Suppressor::new();
+        suppressor.select(1);
+        suppressor.playback(true);
+        let output = run_all(&mut suppressor, &residual);
+        assert!(rms(&output[16_000..]) < 0.3 * rms(&residual[16_000..]));
+    }
+
+    #[test]
+    fn a_plain_stream_that_starts_during_playback_passes_until_it_has_an_estimate() {
+        let music = noise(8000, 0.4, 22);
+        let mut suppressor = Suppressor::new();
+        suppressor.playback(true);
+        let output = run_all(&mut suppressor, &music);
+        let ratio = rms(&output[FRAME..]) / rms(&music[FRAME..]);
+        assert!(ratio > 0.99 && ratio < 1.01, "{ratio}");
+        suppressor.playback(false);
+        let quiet = run_all(&mut suppressor, &noise(16_000, 0.01, 23));
+        assert!(rms(&quiet[8000..]) < 0.3 * 0.01 / 3.0f32.sqrt());
     }
 
     #[test]
