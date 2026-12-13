@@ -226,8 +226,9 @@ fn end_upload(link: &mut dyn Link) -> io::Result<Upload> {
         }
     }
     let status = status_message(&received);
-    wait_for(link, &mut received, MENU_TIMEOUT, |text| find(text, MENU_PROMPT).is_some())?;
+    let menu = wait_for(link, &mut received, MENU_TIMEOUT, |text| find(text, MENU_PROMPT).is_some())?;
     Ok(match status {
+        Some(Ok(())) if !menu => Upload::Failed("the bootloader printed no menu after the upload".into()),
         Some(Ok(())) => Upload::Complete,
         Some(Err(message)) => Upload::Failed(message),
         None => Upload::Failed("the bootloader reported no upload result".into()),

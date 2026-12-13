@@ -40,6 +40,7 @@ pub struct Faults {
     pub silent_launch: bool,
     pub launch_refused: bool,
     pub silent_application: bool,
+    pub menu_lost_after_uploads: usize,
     pub guard_rejects: Option<Firmware>,
     pub leave_after_block: Option<(usize, Option<u8>, Duration)>,
     pub ncp_flow_control: Option<u8>,
@@ -180,7 +181,11 @@ impl Chip {
                     self.flash = Flash::Complete { firmware, data: image };
                     self.faults.silent_application |= self.faults.silent_new_application;
                     self.emit(b"\r\nSerial upload complete\r\n");
-                    self.emit(MENU);
+                    if self.faults.menu_lost_after_uploads > 0 {
+                        self.faults.menu_lost_after_uploads -= 1;
+                    } else {
+                        self.emit(MENU);
+                    }
                 }
                 None => {
                     self.flash = Flash::Partial;

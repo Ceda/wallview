@@ -12,6 +12,7 @@ const BOOTLOADER_PROBES: usize = 4;
 const UPLOAD_ATTEMPTS: usize = 2;
 const VERIFY_WINDOW: Duration = Duration::from_secs(15);
 const GUARD_PREFIX: &str = "wallview-guard";
+const GUARD_LIMIT: usize = 120;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Running {
@@ -79,12 +80,12 @@ pub enum Step<'a> {
     Guard(&'a str),
 }
 
-fn guard_line(output: &[u8]) -> Option<String> {
+pub fn guard_line(output: &[u8]) -> Option<String> {
     String::from_utf8_lossy(output)
         .lines()
         .map(str::trim)
         .rfind(|line| line.starts_with(GUARD_PREFIX))
-        .map(str::to_string)
+        .map(|line| line.chars().take(GUARD_LIMIT).collect())
 }
 
 pub fn probe_firmware(link: &mut dyn Link, firmware: Firmware) -> io::Result<Option<Running>> {
