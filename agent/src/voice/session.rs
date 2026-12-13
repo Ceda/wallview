@@ -24,6 +24,7 @@ use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
+use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
 
@@ -315,6 +316,7 @@ struct Worker {
     last_answer_audio: Instant,
     generation: u64,
     listen_requests: u64,
+    previews_seen: u64,
     conversation: Option<Claim>,
     run: Option<Run>,
     pending_press: Option<Instant>,
@@ -326,6 +328,7 @@ impl Worker {
     fn new(sender: Sender, device: Device, inbox: Inbox, control: Arc<Control>) -> Self {
         let now = Instant::now();
         let listen_requests = device.voice.open_session();
+        let previews_seen = device.voice.preview_requests();
         let mutings = device.voice.mutings();
         Worker {
             sender,
@@ -364,6 +367,7 @@ impl Worker {
             last_answer_audio: now,
             generation: 0,
             listen_requests,
+            previews_seen,
             conversation: None,
             run: None,
             pending_press: None,
@@ -424,6 +428,10 @@ impl Worker {
                     self.error_tone();
                 }
                 actions.extend(started);
+            }
+            if self.device.voice.preview_requests() != self.previews_seen {
+                self.previews_seen = self.device.voice.preview_requests();
+                self.preview();
             }
             actions.extend(self.pipeline.tick(now, mode));
             actions.extend(self.feed_announcement(now));
@@ -621,9 +629,9 @@ impl Worker {
         }
         let actions = self.pipeline.playback_finished(now, answer);
         if std::mem::take(&mut self.pending_error_tone) {
-            self.play_sound(audio::error_tone(), true);
+            self.play_sound(self.sound(Sound::Error), true);
         } else if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if std::mem::take(&mut self.cue_after_chime) && self.pipeline.streaming() {
@@ -829,7 +837,8 @@ impl Worker {
     }
 
     fn play_cue(&mut self) {
-        self.play_sound(audio::cue(), true);
+        let sound = if self.pipeline.follow_up_run() { Sound::FollowUp } else { Sound::Wake };
+        self.play_sound(self.sound(sound), true);
         if self.playback.is_some() && !self.playback_answer {
             self.mark(Stage::Cue);
         }
@@ -937,11 +946,11 @@ impl Worker {
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if !success {
-            self.play_sound(audio::error_tone(), true);
+            self.play_sound(self.sound(Sound::Error), true);
         }
         vec![Action::AnnouncementFinished { success }]
     }
@@ -951,9 +960,23 @@ impl Worker {
         if self.playback_answer || self.pipeline.announcing() {
             self.pending_chime = true;
         } else {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
         }
+    }
+
+    fn preview(&mut self) {
+        let media_playing = matches!(self.device.media.state(), crate::media::State::Playing | crate::media::State::Announcing);
+        let idle = self.run.is_none() && self.playback.is_none() && !self.pipeline.announcing() && !self.pipeline.in_conversation() && !media_playing;
+        if idle {
+            self.play_sound(sounds::preview(self.device.voice.sound_set()), false);
+        } else {
+            crate::log_info!("voice: the sound set preview was skipped, the panel is busy");
+        }
+    }
+
+    fn sound(&self, sound: Sound) -> Vec<u8> {
+        sounds::pcm(self.device.voice.sound_set(), sound)
     }
 
     fn play_sound(&mut self, sound: Vec<u8>, replace: bool) {
@@ -976,7 +999,7 @@ impl Worker {
     fn error_tone(&mut self) {
         let announcing = self.pipeline.announcing();
         match tone_timing(self.playback.is_some() || announcing, self.playback_answer || announcing) {
-            ToneTiming::Now => self.play_sound(audio::error_tone(), false),
+            ToneTiming::Now => self.play_sound(self.sound(Sound::Error), false),
             ToneTiming::Skip => crate::log_info!("voice: error tone skipped, the answer of this run is playing"),
             ToneTiming::AfterSound => self.pending_error_tone = true,
         }
@@ -1215,7 +1238,7 @@ fn injected_capture_outlived(injected: bool, capture_mode: Mode, mode: Mode, run
 }
 
 pub fn play_error_tone(device: &Device) {
-    play_aside(device, audio::error_tone());
+    play_aside(device, sounds::pcm(device.voice.sound_set(), Sound::Error));
 }
 
 pub fn play_aside(device: &Device, sound: Vec<u8>) {
