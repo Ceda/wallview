@@ -1722,19 +1722,19 @@ mod tests {
     #[test]
     fn the_plain_estimate_does_not_keep_what_it_learned_in_the_reads_before_the_flag_at_any_phase() {
         let scene = scene(SHORT_PERIODS, SHORT_PLAYING);
-        let mut phases = std::collections::BTreeSet::new();
-        for hops in 0..8 {
-            let scene = silenced(&scene, SETTLE_SAMPLES + hops * HOP);
-            for late in REFERENCE_TIMINGS {
-                let (view, restores) = suppressor_view(&scene, late);
+        let scenes: Vec<_> = (1..=8).map(|hops| silenced(&scene, SETTLE_SAMPLES + hops * HOP)).collect();
+        for late in REFERENCE_TIMINGS {
+            let mut phases = std::collections::BTreeSet::new();
+            for (hops, scene) in (1..=8).zip(&scenes) {
+                let (view, restores) = suppressor_view(scene, late);
                 phases.extend(restores);
                 let before = view[SHORT_PLAYING.start - 2].1;
                 let flagged = view.iter().position(|&(playing, _)| playing).unwrap();
                 let worst = view[flagged..SHORT_PLAYING.end + 10].iter().map(|&(_, total)| total).fold(0.0, f32::max);
                 assert!(worst < 1.1 * before, "{hops} {late:?} {worst} {before}");
             }
+            assert_eq!(phases, (0..8).collect(), "{late:?}");
         }
-        assert_eq!(phases.len(), 8, "{phases:?}");
     }
 
     #[test]
