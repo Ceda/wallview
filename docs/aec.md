@@ -52,7 +52,7 @@ Other crates looked at: `aec3` (MIT or BSD-3, a second AEC3 port), `fdaf-aec` (M
 
 | stage | latency |
 |---|---|
-| capture period (both streams, `-F 32000`) | 32 ms; the agent sets `-F 32000` only with the canceller, without it `arecord`'s default period applies |
+| capture period (both streams, `-F 32000`) | 32 ms; both `arecord` processes always run with `-F 32000 -B 256000` |
 | MDF block | no wait of its own: a 512-sample chunk is four 128-sample blocks; when they run is the reference wait below |
 | RES overlap-add | 8 ms (before the lock the microphone is delayed by the same block) |
 | waiting for the reference | 64 ms expected live (32 ms only at the alignment read): the alignment skips 256 reference samples (16 ms) so that the reference leads the echo, and at each microphone read only the blocks whose paired reference samples (256 later, because of the margin) are already in the FIFO are processed. The canceller runs only at microphone reads and its output leaves in 512-sample (32 ms) chunks, so a reference shortfall at a read costs whole 32 ms steps. When the loopback starts together with or before the microphone, the shortfall is 22 ms (352 samples: the margin plus 6 ms, because the alignment read carries only the 96 samples left after the settle) and costs one step (32 ms). When it starts after the microphone, as expected live, its period of the same time arrives after that microphone read, the shortfall is 48 ms and costs two steps (64 ms) |
