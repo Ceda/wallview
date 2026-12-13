@@ -98,6 +98,7 @@ pub const SOUND_THRESHOLD: u32 = 71;
 pub const SOUND_HOLD: u32 = 72;
 pub const WAKE_WORD_SENSITIVITY: u32 = 73;
 pub const SOUND_SET: u32 = 77;
+pub const THINKING_SOUND: u32 = 78;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -867,6 +868,17 @@ fn voice_entities_with(sound_sets: Vec<String>) -> Vec<Encoded> {
         encode(
             message_type::LIST_ENTITIES_SWITCH,
             ListEntitiesSwitchResponse {
+                object_id: "thinking_sound".into(),
+                key: THINKING_SOUND,
+                name: "Thinking sound".into(),
+                icon: "mdi:head-dots-horizontal".into(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_SWITCH,
+            ListEntitiesSwitchResponse {
                 object_id: "speaker_tuning".into(),
                 key: SPEAKER_TUNING,
                 name: "Speaker tuning".into(),
@@ -1010,6 +1022,7 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
             message_type::SELECT_STATE,
             SelectStateResponse { key: SOUND_SET, state: device.voice.sound_set().label().into(), missing_state: false, ..Default::default() },
         ),
+        encode(message_type::SWITCH_STATE, SwitchStateResponse { key: THINKING_SOUND, state: device.voice.thinking_sound(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SPEAKER_TUNING, state: device.voice.speaker_tuning(), ..Default::default() }),
         encode(
             message_type::NUMBER_STATE,
@@ -1381,6 +1394,7 @@ pub fn handle_switch(device: &Device, data: &[u8], keyed: bool) {
         WAKE_SOUND => device.voice.set_wake_sound(command.state),
         SOUND_SENSOR => device.sound.set_enabled(command.state),
         FOLLOW_UP => device.voice.set_follow_up(command.state),
+        THINKING_SOUND => device.voice.set_thinking_sound(command.state),
         SPEAKER_TUNING => {
             device.voice.set_speaker_tuning(command.state);
             device.media.speaker().set_tuned(device.voice.speaker_tuning());
@@ -1532,6 +1546,19 @@ mod tests {
         assert_eq!(select.options, ["Wood", "Glass", "Air", "Classic"]);
         assert_eq!(select.entity_category, EntityCategory::Config as i32);
         assert_eq!(select_setting(SOUND_SET, "Wood"), None);
+    }
+
+    #[test]
+    fn the_thinking_sound_is_a_config_switch() {
+        let switches: Vec<ListEntitiesSwitchResponse> = voice_entities()
+            .into_iter()
+            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SWITCH)
+            .filter_map(|(_, bytes)| ListEntitiesSwitchResponse::decode(bytes.as_slice()).ok())
+            .collect();
+        let thinking = switches.iter().find(|entity| entity.key == THINKING_SOUND).unwrap();
+        assert_eq!((thinking.object_id.as_str(), thinking.name.as_str()), ("thinking_sound", "Thinking sound"));
+        assert_eq!(thinking.entity_category, EntityCategory::Config as i32);
+        assert_eq!(switch_setting(THINKING_SOUND, true), None);
     }
 
     fn sound_set_options(custom_valid: bool) -> Vec<String> {

@@ -1,8 +1,9 @@
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
+use super::prelude;
 use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -480,6 +482,9 @@ impl Worker {
             actions.extend(self.pipeline.tick(now, mode));
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
+            if !self.device.voice.thinking_sound() {
+                self.fade_prelude();
+            }
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
                 failed = true;
                 break;
@@ -902,7 +907,7 @@ impl Worker {
     fn play_cue(&mut self) {
         let sound = if self.pipeline.follow_up_run() { Sound::FollowUp } else { Sound::Wake };
         self.play_sound(self.sound(sound), true);
-        if self.playback.is_some() && !self.playback_answer {
+        if self.playback.is_some() && !self.playback_answer && !self.preluding() {
             self.mark(Stage::Cue);
         }
     }
@@ -1020,7 +1025,7 @@ impl Worker {
 
     fn ring(&mut self) {
         self.device.screensaver.display_on(&self.device);
-        if self.playback_answer || self.pipeline.announcing() {
+        if self.playback_answer || self.preluding() || self.pipeline.announcing() {
             self.pending_chime = true;
         } else {
             self.play_sound(self.sound(Sound::Chime), true);
@@ -1055,7 +1060,7 @@ impl Worker {
     }
 
     fn play_sound(&mut self, sound: Vec<u8>, replace: bool) {
-        if self.pipeline.announcing() || (self.playback.is_some() && (self.playback_answer || !replace)) {
+        if self.pipeline.announcing() || (self.playback.is_some() && (self.playback_answer || self.preluding() || !replace)) {
             return;
         }
         self.playback = None;
@@ -1073,19 +1078,23 @@ impl Worker {
 
     fn error_tone(&mut self) {
         let announcing = self.pipeline.announcing();
-        match tone_timing(self.playback.is_some() || announcing, self.playback_answer || announcing) {
+        match tone_timing(self.playback.is_some() || announcing, self.playback_answer || self.preluding() || announcing) {
             ToneTiming::Now => self.play_sound(self.sound(Sound::Error), false),
             ToneTiming::Skip => crate::log_info!("voice: error tone skipped, the answer of this run is playing"),
             ToneTiming::AfterSound => self.pending_error_tone = true,
         }
     }
 
-    fn answer_tap(&self) -> Option<std::fs::File> {
-        let path = self.run.as_ref()?.answer_file()?;
-        std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|error| crate::log_warning!("voice: cannot create the test answer: {error}")).ok()
+    fn answer_tap(&self) -> Option<File> {
+        test_file(&self.run.as_ref()?.answer_file()?)
     }
 
-    fn start_playback(&mut self, format: Format, tap: Option<std::fs::File>) -> Option<Playback> {
+    fn start_playback(&mut self, format: Format, tap: Option<File>) -> Option<Playback> {
+        let (speaker, finished) = self.next_playback();
+        opened(Playback::start(speaker, format, tap, finished))
+    }
+
+    fn next_playback(&mut self) -> (Claim, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
         self.generation += 1;
         let generation = self.generation;
         let inbox = self.inbox.clone();
@@ -1093,13 +1102,72 @@ impl Worker {
         self.playing_until = Instant::now();
         self.playback_finishing = false;
         let speaker = self.device.media.speaker().claim();
-        match Playback::start(speaker, format, tap, move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played))) {
-            Ok(playback) => Some(playback),
-            Err(error) => {
-                crate::log_notice!("voice: cannot start the speaker: {error}");
-                None
-            }
+        (speaker, move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played)))
+    }
+
+    fn preluding(&self) -> bool {
+        self.playback.as_ref().is_some_and(Playback::preluding)
+    }
+
+    fn start_prelude(&mut self) {
+        if !self.device.voice.thinking_sound() || self.playback.is_some() || self.pipeline.announcing() || self.chime_held {
+            return;
         }
+        let set = self.device.voice.sound_set();
+        let Some(thinking) = sounds::thinking(set) else {
+            crate::log_info!("voice: the thinking sound is not ready");
+            return;
+        };
+        if !prelude::readable() {
+            static UNREADABLE: Once = Once::new();
+            UNREADABLE.call_once(|| crate::log_notice!("voice: no thinking sound, the state of the speaker cannot be read"));
+            return;
+        }
+        let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
+        let (speaker, finished) = self.next_playback();
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, finished));
+        self.last_answer_audio = Instant::now();
+        if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
+            run.watch_prelude(report);
+        }
+    }
+
+    fn begin_answer_stream(&mut self) {
+        if self.playback.as_ref().is_some_and(Playback::take_for_answer) {
+            let tap = self.answer_tap();
+            if let Some(playback) = &self.playback {
+                playback.record_answer(tap);
+            }
+        } else {
+            self.playback = None;
+            let tap = self.answer_tap();
+            self.playback = self.start_playback(audio::VOICE_FORMAT, tap);
+        }
+    }
+
+    fn fade_prelude(&self) {
+        if let Some(playback) = &self.playback {
+            playback.fade_out();
+        }
+    }
+
+    fn end_prelude_with_error(&mut self) -> bool {
+        if !self.preluding() {
+            return false;
+        }
+        let tone = self.sound(Sound::Error);
+        let length = audio::duration(tone.len());
+        let Some(playback) = &mut self.playback else {
+            return false;
+        };
+        if !playback.end_with(tone) {
+            self.playback = None;
+            return false;
+        }
+        playback.finish();
+        self.playback_finishing = true;
+        self.playing_until = Instant::now() + length;
+        true
     }
 
     fn apply(&mut self, action: Action) -> std::io::Result<()> {
@@ -1107,6 +1175,9 @@ impl Worker {
             Action::Start { flags, conversation_id } => {
                 if flags & FLAG_USE_WAKE_WORD == 0 {
                     self.stop_preview();
+                    if self.preluding() {
+                        self.playback = None;
+                    }
                 }
                 self.speech.clear();
                 self.pending_cue = false;
@@ -1146,6 +1217,7 @@ impl Worker {
             Action::Stop => {
                 self.pending_cue = false;
                 self.cue_after_chime = false;
+                self.fade_prelude();
                 self.request(false, 0, String::new(), String::new())
             }
             Action::EndAudio => {
@@ -1153,15 +1225,17 @@ impl Worker {
                 let audio = VoiceAssistantAudio { end: true, ..Default::default() };
                 self.sender.send(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec())
             }
+            Action::Thinking => {
+                self.start_prelude();
+                Ok(())
+            }
             Action::StartPlayback => {
                 if std::mem::take(&mut self.playback_chime) {
                     self.pending_chime = true;
                 }
                 self.chime_held = false;
-                self.playback = None;
                 self.last_answer_audio = Instant::now();
-                let tap = self.answer_tap();
-                self.playback = self.start_playback(audio::VOICE_FORMAT, tap);
+                self.begin_answer_stream();
                 self.playback_answer = self.playback.is_some();
                 if let (Some(run), Some(playback)) = (&mut self.run, &self.playback) {
                     run.watch_first_audio(playback.first_written());
@@ -1192,7 +1266,9 @@ impl Worker {
             }
             Action::ErrorTone => {
                 self.fail_run("timeout");
-                self.error_tone();
+                if !self.end_prelude_with_error() {
+                    self.error_tone();
+                }
                 Ok(())
             }
             Action::CheckSpeech => {
@@ -1209,6 +1285,7 @@ impl Worker {
                 Ok(())
             }
             Action::AnswerFinished => {
+                self.fade_prelude();
                 let finished = VoiceAssistantAnnounceFinished { success: true };
                 self.sender.send(message_type::VOICE_ASSISTANT_ANNOUNCE_FINISHED, &finished.encode_to_vec())
             }
@@ -1300,6 +1377,14 @@ impl Worker {
             }
         }
     }
+}
+
+fn opened(playback: io::Result<Playback>) -> Option<Playback> {
+    playback.map_err(|error| crate::log_notice!("voice: cannot start the speaker: {error}")).ok()
+}
+
+fn test_file(path: &Path) -> Option<File> {
+    File::options().create(true).append(true).open(path).map_err(|error| crate::log_warning!("voice: cannot create the test recording: {error}")).ok()
 }
 
 fn warn_unloaded(listener: &Listener, active: &[String]) {
