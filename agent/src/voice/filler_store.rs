@@ -27,7 +27,7 @@ const MAX_FILES: usize = 24;
 const MIN_FILE_BYTES: usize = 6_400;
 const MAX_FILE_BYTES: usize = 48_000;
 const MAX_SET_BYTES: usize = 768 * 1024;
-const MIN_FILES: usize = 4;
+const MIN_FILES: usize = 2;
 const MAX_TEXT: usize = 40;
 const MAX_LANGUAGE: usize = 16;
 const QUEUED_JOBS: usize = 4;
@@ -728,10 +728,8 @@ mod tests {
             fixture.put(KEY, index, 4, MIN_FILE_BYTES).unwrap();
         }
         assert_eq!(fixture.commit(KEY, 4).unwrap_err(), "files are missing");
-        for index in 0..3 {
-            fixture.put(KEY, index, 3, MIN_FILE_BYTES).unwrap();
-        }
-        assert_eq!(fixture.commit(KEY, 3).unwrap_err(), "fewer than 4 files");
+        fixture.put(KEY, 0, 1, MIN_FILE_BYTES).unwrap();
+        assert_eq!(fixture.commit(KEY, 1).unwrap_err(), "fewer than 2 files");
         fixture.put(KEY, 0, 1, MIN_FILE_BYTES).unwrap();
         assert!(fixture.commit(OTHER, 1).is_err());
         fixture.store.free = |_| Ok(MIN_FREE_BYTES - 1);
