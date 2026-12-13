@@ -136,12 +136,8 @@ pub fn numbers(version: &str) -> Vec<u32> {
 
 pub fn is_newer(candidate: &str, running: &str) -> bool {
     let (candidate, running) = (numbers(candidate), numbers(running));
-    if candidate.is_empty() || running.is_empty() {
-        return false;
-    }
-    let length = candidate.len().max(running.len());
-    let pad = |numbers: &[u32]| (0..length).map(|index| numbers.get(index).copied().unwrap_or(0)).collect::<Vec<_>>();
-    pad(&candidate) > pad(&running)
+    let length = candidate.len().min(running.len());
+    length > 0 && candidate[..length] > running[..length]
 }
 
 #[cfg(test)]
@@ -219,5 +215,17 @@ mod tests {
         assert!(!is_newer("6.10.1.0", "9.1.1.2"));
         assert!(is_newer("SL-OPENTHREAD/3.1.2.0_GitHub-abc", "SL-OPENTHREAD/3.1.1.0_GitHub-abc; EFR32; Nov 30 2026"));
         assert!(!is_newer("", "9.1.1.2"));
+        assert!(!is_newer("9.1.1.2", ""));
+    }
+
+    #[test]
+    fn a_part_that_only_one_version_states_is_not_compared() {
+        assert!(!is_newer("9.1.1.2", "9.1.1"));
+        assert!(!is_newer("9.1.1.9", "9.1.1"));
+        assert!(is_newer("9.1.2.0", "9.1.1"));
+        assert!(is_newer("9.1.1.2", "8.0.2"));
+        assert!(!is_newer("9.1.1", "9.1.1.2"));
+        assert!(is_newer("9.1.1", "9.1.0.5"));
+        assert!(!is_newer("SL-OPENTHREAD/3.1.2.0.1_GitHub-abc", "SL-OPENTHREAD/3.1.2.0_GitHub-abc; EFR32; Nov 30 2026"));
     }
 }

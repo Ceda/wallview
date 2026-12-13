@@ -304,7 +304,9 @@ class Chip:
             response = bytes([sequence, 0x80, payload[2]])
         parameters = payload[5:] if payload[2] == 0x01 else payload[3:]
         if frame_id == 0x0000:
-            self.ncp_send(response + bytes([19, 2]) + struct.pack("<H", 0x9112))
+            self.ncp_send(response + bytes([19, 2]) + struct.pack("<H", 0x9110))
+        elif frame_id == 0x00AA and parameters == bytes([0x11]):
+            self.ncp_send(response + bytes([0, 0, 0, 0, 7]) + struct.pack("<H", 0) + bytes([9, 1, 1, 2, 0xAA]))
         elif frame_id == 0x0047 and parameters == bytes([3, 0x00, 0x00, 0x00]):
             self.ncp_send(response + bytes([0, 0, 0, 0, 7, 0x00, 0x80, 0x00, 0x10, 0, 0, 0]))
         elif frame_id == 0x0047 and parameters == bytes([3, 0x04, 0x00, 0x00]):
