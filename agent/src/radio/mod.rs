@@ -309,10 +309,6 @@ fn stored_mode(text: Option<&str>, thread_open: bool) -> Mode {
     text.and_then(|text| Mode::from_id(text.trim())).filter(|mode| *mode != Mode::Thread || thread_open).unwrap_or(Mode::Off)
 }
 
-fn file_name(image: &Image) -> String {
-    image.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 #[derive(Clone)]
 pub struct Radio {
     mode: Arc<Mutex<Mode>>,
@@ -332,6 +328,9 @@ impl Radio {
         let (images, problems) = images::load(&images::directory());
         for problem in problems {
             crate::log_warning!("radio image: {problem}");
+        }
+        for pin in images::test_pins() {
+            crate::log_warning!("radio image: test pin {pin}");
         }
         Radio {
             mode: Arc::new(Mutex::new(mode)),
@@ -547,7 +546,12 @@ impl Radio {
     }
 
     pub fn running(&self) -> String {
-        self.state().running.as_ref().map(Running::describe).unwrap_or_else(|| "Unknown".into())
+        let running = self.state().running.as_ref().map(Running::describe).unwrap_or_else(|| "Unknown".into());
+        if images::carries_test_pins() {
+            format!("{running} (test pins)")
+        } else {
+            running
+        }
     }
 
     pub fn client_connected(&self) -> bool {
@@ -871,7 +875,7 @@ impl Radio {
     }
 
     fn payload(image: &Image) -> Result<Payload, String> {
-        Ok(Payload { firmware: image.firmware, name: file_name(image), data: image.read()? })
+        Ok(Payload { firmware: image.firmware, name: image.file_name(), data: image.read()? })
     }
 
     fn mode_for(&self, firmware: Firmware) -> Mode {

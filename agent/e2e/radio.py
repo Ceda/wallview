@@ -16,9 +16,13 @@ import zlib
 
 from aioesphomeapi import APIClient
 
-AGENT = sys.argv[1]
-WORK = sys.argv[2]
+PINS_ONLY = sys.argv[1:] == ["--pins"]
+if not PINS_ONLY and len(sys.argv) != 4:
+    print("usage: radio.py AGENT WORK RELEASE_AGENT | --pins", file=sys.stderr)
+    sys.exit(2)
+AGENT, WORK, RELEASE_AGENT = ("", "", "") if PINS_ONLY else sys.argv[1:4]
 IMAGES = os.path.join(WORK, "radio")
+UNPINNED_IMAGES = os.path.join(WORK, "radio-unpinned")
 SERIAL = os.path.join(WORK, "radio-tty")
 AGENT_LOG = os.path.join(WORK, "agent.log")
 EMPTY_IMAGES = os.path.join(WORK, "no-radio-images")
@@ -37,6 +41,9 @@ GUARD_LINE = "wallview-guard family=80 swcapa0=00000002 swcapa1=00000000"
 MENU = b"\r\nGecko Bootloader v1.12.00\r\n1. upload gbl\r\n2. run\r\n3. ebl info\r\nBL > "
 RCP_VERSION = "SL-OPENTHREAD/2.4.4.0_GitHub-7074a43e4; EFR32; Oct 21 2024 14:40:57"
 NCP_VERSION = "9.1.1.2"
+NCP_NAME = "skyconnect_zigbee_ncp_test.gbl"
+RCP_NAME = "skyconnect_openthread_rcp_test.gbl"
+UNPINNED_NCP_VERSION = "9.1.1.3"
 BLOCK = 128
 BLOCK_WRITE = 0.09
 XMODEM_TIMEOUT = 2.5
@@ -399,6 +406,25 @@ def radio_check(*arguments):
     return finished.returncode, finished.stdout + finished.stderr
 
 
+def ncp_image(version):
+    return build_image({"metadata_version": 1, "fw_type": "zigbee_ncp", "ezsp_version": version, "baudrate": 115200})
+
+
+def rcp_test_image():
+    return build_image({"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200})
+
+
+def write_images(directory, image, rcp_image=None):
+    os.makedirs(directory)
+    files = [(NCP_NAME, image)] + ([(RCP_NAME, rcp_image)] if rcp_image else [])
+    for name, content in files:
+        with open(os.path.join(directory, name), "wb") as file:
+            file.write(content)
+    with open(os.path.join(directory, "SHA256SUMS"), "w") as file:
+        for name, content in files:
+            file.write(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
+
+
 def prepare():
     os.makedirs(TOOLS)
     write_tool("wallview-boot", f"""echo "$*" >> {BOOT_LOG}
@@ -410,22 +436,11 @@ esac
     write_tool("reboot", f'echo "$*" >> {REBOOT_LOG}\n')
     write_tool("wallview-log", "exit 0\n")
     os.makedirs(EMPTY_IMAGES)
-    os.makedirs(IMAGES)
-    image = build_image({"metadata_version": 1, "fw_type": "zigbee_ncp", "ezsp_version": NCP_VERSION, "baudrate": 115200})
-    name = "skyconnect_zigbee_ncp_test.gbl"
-    with open(os.path.join(IMAGES, name), "wb") as file:
-        file.write(image)
-    with open(os.path.join(IMAGES, "SHA256SUMS"), "w") as file:
-        file.write(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
-    rcp_image = build_image({"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200})
-    os.makedirs(FALLBACK_IMAGES)
-    with open(os.path.join(FALLBACK_IMAGES, name), "wb") as file:
-        file.write(image)
-    with open(os.path.join(FALLBACK_IMAGES, "skyconnect_openthread_rcp_test.gbl"), "wb") as file:
-        file.write(rcp_image)
-    with open(os.path.join(FALLBACK_IMAGES, "SHA256SUMS"), "w") as file:
-        file.write(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
-        file.write(f"{hashlib.sha256(rcp_image).hexdigest()}  skyconnect_openthread_rcp_test.gbl\n")
+    image = ncp_image(NCP_VERSION)
+    rcp_image = rcp_test_image()
+    write_images(IMAGES, image)
+    write_images(UNPINNED_IMAGES, ncp_image(UNPINNED_NCP_VERSION))
+    write_images(FALLBACK_IMAGES, image, rcp_image)
     return image, rcp_image
 
 
@@ -689,10 +704,10 @@ async def recover(chip, log_start):
     await api.disconnect()
 
 
-def start_agent(images):
+def start_agent(images, agent=None):
     environment = dict(os.environ, WALLVIEW_RADIO_SERIAL=SERIAL, WALLVIEW_RADIO_IMAGES=images, PATH=TOOLS + os.pathsep + os.environ.get("PATH", ""))
     with open(AGENT_LOG, "a") as log:
-        agent = subprocess.Popen([AGENT], env=environment, stdout=log, stderr=subprocess.STDOUT)
+        agent = subprocess.Popen([agent or AGENT], env=environment, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(50):
         time.sleep(0.2)
         try:
@@ -708,11 +723,47 @@ def stop_agent(agent):
     agent.wait(10)
 
 
+async def unpinned(chip, carries_test_pins, log_start):
+    api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
+    await api.connect(login=True)
+    entities, _ = await api.list_entities_services()
+    home_assistant = HomeAssistant(api, entities)
+    label = "an agent with test pins" if carries_test_pins else "an agent without test pins"
+    await home_assistant.until(f"{label} probes the OpenThread RCP", lambda: RCP_VERSION in (home_assistant.value("radio_running_firmware") or ""), 20)
+    running = home_assistant.value("radio_running_firmware") or ""
+    check(f"{label} says so in the running firmware", running.endswith("(test pins)") == carries_test_pins, running)
+    api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
+    await home_assistant.until(f"{label} marks the mode pending", lambda: (home_assistant.value("radio_status") or "").startswith("Press Apply radio mode"))
+    api.button_command(home_assistant.keys["apply_radio_mode"])
+    await home_assistant.until(f"{label} has no image for an unpinned file", lambda: "carries no" in (home_assistant.value("radio_last_error") or ""), 20)
+    log = log_since(log_start)
+    check(f"{label} logs that the image is not pinned", f"{NCP_NAME}: not pinned" in log, log[-1000:])
+    check(f"{label} logs its test pins only when it has them", ("radio image: test pin" in log) == carries_test_pins, log[-1000:])
+    check(f"{label} uploaded nothing", chip.uploads == 0 and chip.state == "rcp" and not chip.partial_started, (chip.uploads, chip.state))
+    await api.disconnect()
+
+
+def pins():
+    ncp = hashlib.sha256(ncp_image(NCP_VERSION)).hexdigest()
+    rcp = hashlib.sha256(rcp_test_image()).hexdigest()
+    return f"{ncp}:{NCP_NAME} {rcp}:{RCP_NAME}"
+
+
 def main():
+    if PINS_ONLY:
+        print(pins())
+        return
     image, rcp_image = prepare()
     status, output = radio_check("now")
     check("radio-check takes no argument", status == 2 and "usage" in output, (status, output))
     chip = Chip(image, rcp_image)
+    for binary, carries_test_pins in ((RELEASE_AGENT, False), (AGENT, True)):
+        log_start = os.path.getsize(AGENT_LOG) if os.path.exists(AGENT_LOG) else 0
+        agent = start_agent(UNPINNED_IMAGES, binary)
+        try:
+            asyncio.run(unpinned(chip, carries_test_pins, log_start))
+        finally:
+            stop_agent(agent)
     agent = start_agent(IMAGES)
     try:
         asyncio.run(run(chip, image))
