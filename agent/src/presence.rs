@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,11 +9,13 @@ use crate::device::Device;
 use crate::storage;
 
 const SETTINGS_FILE: &str = "/data/wallview/presence";
-const TICK: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(20);
 const MOST_SENSITIVE_RISE: f64 = 2.0;
 const LEAST_SENSITIVE_RISE: f64 = 1000.0;
 const RELEASE_FRACTION: f64 = 0.5;
-const BASELINE_FOLLOW: f64 = 0.01;
+const BASELINE_FOLLOW: Duration = Duration::from_secs(10);
+const BASELINE_DROP: Duration = Duration::from_millis(500);
+const CONFIRM: Duration = Duration::from_millis(480);
 pub const HOLD: Duration = Duration::from_secs(1);
 pub const STUCK: Duration = Duration::from_secs(600);
 const FAILURES_BEFORE_RESET: u32 = 10;
@@ -20,8 +23,10 @@ const PROXIMITY_SCALE: &str = "0.1";
 pub const INTEGRATION_TIMES: [&str; 7] = ["0.011840", "0.005920", "0.002960", "0.001480", "0.000741", "0.000370", "0.000185"];
 pub const BASELINE_CEILING: f64 = 1600.0;
 const NOISE_MARGIN: f64 = 2.0;
-const SETTLE: Duration = Duration::from_millis(400);
-const CALIBRATION_SAMPLES: usize = 10;
+const SETTLE: Duration = Duration::from_secs(1);
+const CALIBRATION_SAMPLES: usize = 50;
+const CALIBRATION_TRIM_DIVISOR: usize = 10;
+const CALIBRATION_GAP: Duration = Duration::from_millis(100);
 const MINIMUM_CALIBRATION_SAMPLES: usize = 5;
 pub const MINIMUM_SENSITIVITY: u32 = 1;
 pub const MAXIMUM_SENSITIVITY: u32 = 100;
@@ -50,15 +55,21 @@ pub fn calibrate(mut measure: impl FnMut(&'static str) -> Option<Vec<f64>>) -> O
         let Some(samples) = measure(integration_time).filter(|samples| samples.len() >= MINIMUM_CALIBRATION_SAMPLES) else {
             continue;
         };
-        let highest = samples.iter().cloned().fold(f64::MIN, f64::max);
-        let lowest = samples.iter().cloned().fold(f64::MAX, f64::min);
+        let (lowest, highest) = trimmed_range(&samples);
         let calibration = Calibration { integration_time, baseline: highest, noise: highest - lowest };
-        if highest <= BASELINE_CEILING {
+        if calibration.baseline <= BASELINE_CEILING {
             return Some(calibration);
         }
         fallback = Some(calibration);
     }
     fallback
+}
+
+fn trimmed_range(samples: &[f64]) -> (f64, f64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let trim = sorted.len() / CALIBRATION_TRIM_DIVISOR;
+    (sorted[trim], sorted[sorted.len() - 1 - trim])
 }
 
 fn calibrate_sensor(device: &Device) -> f64 {
@@ -76,7 +87,7 @@ fn calibrate_sensor(device: &Device) -> f64 {
             if let Some(raw) = device.proximity() {
                 samples.push(raw);
             }
-            thread::sleep(TICK);
+            thread::sleep(CALIBRATION_GAP);
         }
         Some(samples)
     });
@@ -111,13 +122,23 @@ pub struct Detector {
     near: bool,
     near_since: Option<Instant>,
     last_near: Option<Instant>,
+    updated_at: Option<Instant>,
+    recent: VecDeque<(Instant, f64)>,
+    above_since: Option<Instant>,
 }
 
 impl Detector {
     pub fn update(&mut self, raw: f64, rise: f64, now: Instant) -> bool {
-        let baseline = self.baseline.map_or(raw, |baseline| baseline.min(raw));
+        self.recent.push_back((now, raw));
+        while self.recent.front().is_some_and(|(at, _)| now.duration_since(*at) > BASELINE_DROP) {
+            self.recent.pop_front();
+        }
+        let lasting = self.recent.iter().map(|(_, raw)| *raw).fold(raw, f64::max);
+        let baseline = self.baseline.map_or(raw, |baseline| baseline.min(lasting));
         let signal = raw - baseline;
-        if signal >= rise || (self.near && signal >= rise * RELEASE_FRACTION) {
+        self.above_since = (signal >= rise).then(|| self.above_since.unwrap_or(now));
+        let confirmed = self.above_since.is_some_and(|since| now.duration_since(since) >= CONFIRM);
+        if confirmed || (self.near && signal >= rise * RELEASE_FRACTION) {
             if !self.near {
                 self.near_since = Some(now);
             }
@@ -128,7 +149,10 @@ impl Detector {
             self.near_since = None;
         }
         let stuck = self.near_since.is_some_and(|since| now.duration_since(since) >= STUCK);
-        self.baseline = Some(if self.near && !stuck { baseline } else { baseline + (raw - baseline) * BASELINE_FOLLOW });
+        let elapsed = self.updated_at.map_or(Duration::ZERO, |updated_at| now.duration_since(updated_at));
+        let follow = (elapsed.as_secs_f64() / BASELINE_FOLLOW.as_secs_f64()).min(1.0);
+        self.baseline = Some(if (self.near || self.above_since.is_some()) && !stuck { baseline } else { baseline + (raw - baseline) * follow });
+        self.updated_at = Some(now);
         self.near
     }
 }
@@ -138,10 +162,13 @@ struct State {
     near: Option<bool>,
 }
 
+type Watcher = Box<dyn Fn() -> bool + Send>;
+
 struct Shared {
     state: Mutex<State>,
     store: Mutex<()>,
     changes: AtomicU64,
+    watchers: Mutex<Vec<Watcher>>,
 }
 
 #[derive(Clone)]
@@ -157,6 +184,7 @@ impl Presence {
                 state: Mutex::new(State { sensitivity, near: None }),
                 store: Mutex::new(()),
                 changes: AtomicU64::new(0),
+                watchers: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -189,8 +217,17 @@ impl Presence {
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn on_near_change(&self, watcher: impl Fn() -> bool + Send + 'static) {
+        let mut watchers = self.shared.watchers.lock().unwrap();
+        watchers.retain(|watcher| watcher());
+        watchers.push(Box::new(watcher));
+    }
+
     fn set_near(&self, near: Option<bool>) {
-        self.shared.state.lock().unwrap().near = near;
+        let before = std::mem::replace(&mut self.shared.state.lock().unwrap().near, near);
+        if before != near {
+            self.shared.watchers.lock().unwrap().retain(|watcher| watcher());
+        }
     }
 }
 
@@ -251,6 +288,17 @@ mod tests {
     }
 
     #[test]
+    fn calibration_noise_ignores_a_few_glitches() {
+        let mut samples: Vec<f64> = (0..CALIBRATION_SAMPLES).map(|index| 950.0 + (index % 4) as f64).collect();
+        samples[7] = 1300.0;
+        samples[19] = 1100.0;
+        samples[31] = 820.0;
+        let calibration = calibrate(|_| Some(samples.clone())).unwrap();
+        assert_eq!(calibration.noise, 3.0);
+        assert_eq!(calibration.baseline, 953.0);
+    }
+
+    #[test]
     fn calibration_falls_back_to_the_shortest_time_that_answered() {
         let calibration = calibrate(|time| if time == "0.000185" { None } else { Some(vec![60000.0; MINIMUM_CALIBRATION_SAMPLES]) });
         assert_eq!(calibration.map(|calibration| calibration.integration_time), Some("0.000370"));
@@ -284,14 +332,25 @@ mod tests {
     fn rise_above_the_baseline_is_near_not_the_absolute_value() {
         let mut detector = Detector::default();
         let start = Instant::now();
-        assert_eq!(feed(&mut detector, start, &[(0, 300.0), (100, 300.0), (200, 330.0)], 20.0), [false, false, true]);
+        assert_eq!(feed(&mut detector, start, &[(0, 300.0), (100, 300.0), (200, 330.0), (700, 330.0)], 20.0), [false, false, false, true]);
     }
 
     #[test]
-    fn baseline_follows_down_at_once() {
+    fn baseline_follows_a_lower_reading_once_it_lasts_half_a_second() {
         let mut detector = Detector::default();
         let start = Instant::now();
-        assert_eq!(feed(&mut detector, start, &[(0, 300.0), (100, 3.0), (200, 30.0)], 20.0), [false, false, true]);
+        let lowered = [(0, 300.0), (100, 3.0), (300, 3.0), (550, 3.0), (650, 30.0), (1150, 30.0)];
+        assert_eq!(feed(&mut detector, start, &lowered, 20.0), [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_single_low_reading_does_not_lower_the_baseline() {
+        let mut detector = Detector::default();
+        let start = Instant::now();
+        let mut readings: Vec<(u64, f64)> = (0..20).map(|tick| (tick * 20, 945.0)).collect();
+        readings.extend((20..30).map(|tick| (tick * 20, 851.0)));
+        readings.extend((30..200).map(|tick| (tick * 20, 945.0)));
+        assert!(feed(&mut detector, start, &readings, 12.0).iter().all(|near| !near));
     }
 
     #[test]
@@ -306,16 +365,27 @@ mod tests {
     fn a_short_wave_stays_near_for_the_hold_time() {
         let mut detector = Detector::default();
         let start = Instant::now();
-        let near = feed(&mut detector, start, &[(0, 3.0), (100, 60.0), (200, 3.0), (900, 3.0), (1100, 3.0), (1200, 3.0)], 20.0);
-        assert_eq!(near, [false, true, true, true, false, false]);
+        let wave = [(0, 3.0), (100, 60.0), (300, 60.0), (600, 60.0), (700, 3.0), (1400, 3.0), (1600, 3.0), (1700, 3.0)];
+        assert_eq!(feed(&mut detector, start, &wave, 20.0), [false, false, false, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_glitch_of_two_readings_is_not_near() {
+        let mut detector = Detector::default();
+        let start = Instant::now();
+        let mut readings: Vec<(u64, f64)> = (0..20).map(|tick| (tick * 20, 961.0)).collect();
+        readings.extend((20..31).map(|tick| (tick * 20, 1019.0)));
+        readings.extend((31..43).map(|tick| (tick * 20, 976.0)));
+        readings.extend((43..200).map(|tick| (tick * 20, 961.0)));
+        assert!(feed(&mut detector, start, &readings, 12.0).iter().all(|near| !near));
     }
 
     #[test]
     fn hysteresis_keeps_near_until_the_signal_falls_below_half() {
         let mut detector = Detector::default();
         let start = Instant::now();
-        let near = feed(&mut detector, start, &[(0, 3.0), (100, 30.0), (1500, 15.0), (3000, 14.0), (4500, 12.0)], 20.0);
-        assert_eq!(near, [false, true, true, true, false]);
+        let near = feed(&mut detector, start, &[(0, 3.0), (100, 30.0), (600, 30.0), (1500, 15.0), (3000, 14.0), (4500, 12.0)], 20.0);
+        assert_eq!(near, [false, false, true, true, true, false]);
     }
 
     #[test]
@@ -325,8 +395,51 @@ mod tests {
         let ticks = (STUCK.as_millis() as u64 / 100) + 1200;
         let object: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..ticks).map(|tick| (tick * 100, 60.0))).collect();
         let near = feed(&mut detector, start, &object, 20.0);
-        assert!(near[1..(STUCK.as_millis() as usize / 100)].iter().all(|near| *near));
+        assert!(near[..6].iter().all(|near| !near));
+        assert!(near[6..(STUCK.as_millis() as usize / 100)].iter().all(|near| *near));
         assert!(!near.last().unwrap());
+    }
+
+    #[test]
+    fn the_baseline_follows_at_the_same_pace_however_often_it_is_sampled() {
+        for tick in [20, 100] {
+            let mut detector = Detector::default();
+            let start = Instant::now();
+            let raised: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..=1000 / tick).map(|step| (step * tick, 13.0))).collect();
+            assert!(feed(&mut detector, start, &raised, 20.0).iter().all(|near| !near));
+            assert!(!detector.update(25.5, 20.0, start + Duration::from_millis(1000 + tick)), "{tick} ms");
+            assert!(detector.update(25.5, 20.0, start + Duration::from_millis(1500 + tick)), "{tick} ms");
+        }
+    }
+
+    #[test]
+    fn watchers_hear_each_change_of_near_and_leave_when_they_are_gone() {
+        let presence = Presence::load();
+        let heard = Arc::new(AtomicU64::new(0));
+        let counter = heard.clone();
+        presence.on_near_change(move || counter.fetch_add(1, Ordering::SeqCst) < 2);
+        for near in [Some(false), Some(false), Some(true), Some(true), None, Some(false)] {
+            presence.set_near(near);
+        }
+        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert!(presence.shared.watchers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_watcher_clears_out_the_ones_that_are_gone() {
+        let presence = Presence::load();
+        presence.on_near_change(|| false);
+        presence.on_near_change(|| true);
+        presence.on_near_change(|| true);
+        assert_eq!(presence.shared.watchers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_steady_rise_just_above_the_threshold_is_near() {
+        let mut detector = Detector::default();
+        let start = Instant::now();
+        let hand: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..=50).map(|tick| (tick * 20, 15.5))).collect();
+        assert!(*feed(&mut detector, start, &hand, 12.0).last().unwrap());
     }
 
     #[test]
@@ -334,6 +447,6 @@ mod tests {
         let mut detector = Detector::default();
         let start = Instant::now();
         let hand: Vec<(u64, f64)> = std::iter::once((0, 3.0)).chain((1..600).map(|tick| (tick * 100, 60.0))).collect();
-        assert!(feed(&mut detector, start, &hand, 20.0)[1..].iter().all(|near| *near));
+        assert!(feed(&mut detector, start, &hand, 20.0)[6..].iter().all(|near| *near));
     }
 }

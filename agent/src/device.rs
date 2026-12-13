@@ -29,6 +29,7 @@ const DEFAULT_URL: &str = "http://homeassistant.local:8123";
 const BL_POWER_ON: &str = "0";
 const BL_POWER_OFF: &str = "4";
 const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LONGEST_LIGHT_INTEGRATION_S: f64 = 0.01184;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct WifiLink {
@@ -121,6 +122,10 @@ fn read(path: impl AsRef<Path>) -> Option<String> {
 
 fn read_number(path: impl AsRef<Path>) -> Option<f64> {
     read(path)?.parse().ok()
+}
+
+fn light_step(scale: f64, integration_s: f64) -> Option<f64> {
+    (integration_s > 0.0).then(|| scale * LONGEST_LIGHT_INTEGRATION_S / integration_s.min(LONGEST_LIGHT_INTEGRATION_S))
 }
 
 fn write_backlight(on: bool) {
@@ -341,11 +346,8 @@ impl Device {
     }
 
     pub fn illuminance_step(&self) -> Option<f64> {
-        read_number(self.light_sensor.as_ref()?.join("in_illuminance_scale"))
-    }
-
-    pub fn illuminance_integration_s(&self) -> Option<f64> {
-        read_number(self.light_sensor.as_ref()?.join("in_illuminance_integration_time"))
+        let sensor = self.light_sensor.as_ref()?;
+        light_step(read_number(sensor.join("in_illuminance_scale"))?, read_number(sensor.join("in_illuminance_integration_time"))?)
     }
 
     pub fn set_light_sensor(&self, attribute: &str, value: &str) -> bool {
@@ -403,6 +405,14 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_light_step_grows_as_the_integration_time_shrinks_below_the_longest_the_chip_has() {
+        for (scale, integration_s, step) in [(0.1, 0.18944, 0.1), (0.1, 0.01184, 0.1), (0.1, 0.00148, 0.8), (0.1, 0.00074, 1.6), (6.4, 0.18944, 6.4)] {
+            assert!((light_step(scale, integration_s).unwrap() - step).abs() < 1e-9, "{scale} {integration_s}");
+        }
+        assert_eq!(light_step(0.1, 0.0), None);
+    }
 
     #[test]
     fn parses_the_link_of_iw() {

@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -739,6 +739,8 @@ pub fn run(device: Device) {
     if let Err(error) = thread::Builder::new().name("touch-activity".into()).spawn(move || watch_touches(touch_device)) {
         crate::log_warning!("screensaver: cannot start a thread: {error}");
     }
+    let (presence_changed, presence_changes) = mpsc::channel();
+    device.presence.on_near_change(move || presence_changed.send(()).is_ok());
     let mut clock_known: Option<(Instant, bool)> = None;
     loop {
         let now = Instant::now();
@@ -748,7 +750,7 @@ pub fn run(device: Device) {
         }
         let known = clock_known.is_some_and(|(_, known)| known);
         device.screensaver.tick(&device, device.presence.near(), known, device.dark_room.get());
-        thread::sleep(TICK);
+        let _ = presence_changes.recv_timeout(TICK);
     }
 }
 

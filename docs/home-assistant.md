@@ -159,7 +159,7 @@ Auto: the Auto brightness switch, or the Display light's effect `Auto` (effect `
 
 The steps look even to the eye on either kind of backlight: when the kernel reports `scale` as `non-linear` (mainline `pwm-backlight` without `brightness-levels` builds a CIE 1931 table), `brightness` is already perceptual and is used as it is; with a `linear` scale the agent applies a square law.
 
-The minimum and maximum are percent of `max_brightness`, as the Display light's brightness. Raising the minimum above the maximum raises the maximum with it, and the other way round. The settings are stored in `/data/wallview/brightness` (`auto=on|off`, `minimum=`, `maximum=`) and survive a reboot. The lux readings of the `stk3310` are uncalibrated (raw × 0.1, see `test-log.md` 2026-11-25); 1 lx and 300 lx are constants in `agent/src/brightness.rs`.
+The minimum and maximum are percent of `max_brightness`, as the Display light's brightness. Raising the minimum above the maximum raises the maximum with it, and the other way round. The settings are stored in `/data/wallview/brightness` (`auto=on|off`, `minimum=`, `maximum=`) and survive a reboot. The lux readings of the `stk3310` are uncalibrated (0.1 per count of the chip's longest light integration, see `test-log.md` 2026-11-25 and [Sensor timing](#sensor-timing)); 1 lx and 300 lx are constants in `agent/src/brightness.rs`.
 
 Over MQTT the Display light has the same effects and follows the same rules; its state carries the effect and follows the auto ramps. The Auto brightness switch, its minimum and maximum and the Display brightness number are not available over MQTT.
 
@@ -184,13 +184,65 @@ The same rule will apply to the brightness slider of the panel's control centre,
 
 ## Presence
 
-The mainline `stk3310` driver leaves the proximity channel at the chip's reset values, which on the panel are the lowest gain (`in_proximity_scale` 6.4) and the shortest integration time (0.185 ms): the raw value then reads 0–1 with nothing in front and a hand barely moves it (read on the development panel on 2026-11-27). At start the agent therefore sets the highest gain (scale 0.1, 64×) and tries the integration times from 11.84 ms down to 0.185 ms, keeping the longest one whose reading with nothing in front stays at or below 1600 counts (at least four times headroom for a hand; the driver estimates about 6550 as the largest value at this gain); it logs the choice, the baseline and the noise (highest minus lowest of 10 readings). Someone in front of the panel while the agent starts makes it pick a shorter time until the next start. These are sysfs settings, gone after a reboot.
+The mainline `stk3310` driver leaves the proximity channel at the chip's reset values, which on the panel are the lowest gain (`in_proximity_scale` 6.4) and the shortest integration time (0.185 ms): the raw value then reads 0–1 with nothing in front and a hand barely moves it (read on the development panel on 2026-11-27). At start the agent therefore sets the highest gain (scale 0.1, 64×) and tries the integration times from 11.84 ms down to 0.185 ms, keeping the longest one whose reading with nothing in front (the 6th highest of the 50 calibration readings) stays at or below 1600 counts (at least four times headroom for a hand; the driver estimates about 6550 as the largest value at this gain); it lets each setting settle for 1 s and logs the choice, the baseline and the noise (50 readings 100 ms apart over 5 s, about 23 sensor cycles; the noise is the spread between the 6th highest and the 6th lowest, so a tenth of the readings at each end, glitches included, is ignored; with fewer than 10 readings it is highest minus lowest). Someone in front of the panel while the agent starts makes it pick a shorter time until the next start. These are sysfs settings, gone after a reboot.
 
-The agent samples the proximity channel every 100 ms. The raw value is compared with a baseline, not with a fixed number, because the reflection off the cover glass differs from panel to panel and drifts with temperature: the baseline follows a lower reading at once and a higher one slowly (about 10 s time constant) while nobody is near, and stays put while Presence is on.
+The sensor measures proximity and light in turn, so a new proximity reading comes once per cycle of both, and the cycle is set by the light integration time (see [Sensor timing](#sensor-timing)). The agent samples the proximity channel every 20 ms. The raw value is compared with a baseline, not with a fixed number, because the reflection off the cover glass differs from panel to panel and drifts with temperature: the baseline follows a reading that has stayed lower for 0.5 s at once and a higher one slowly (about 10 s time constant) while nobody is near, and stays put while Presence is on.
 
-- Presence turns on when the reading rises above the baseline by the rise that **Presence sensitivity** sets: 1000 counts at 1 %, 2 counts at 100 %, on a logarithmic scale (about 46 at the default 50 %; before, presence was a fixed raw value of 100 with a baseline of about 3), plus twice the noise measured at start (capped at the default rise, so someone moving in front during the start cannot make the sensor deaf), so even 100 % does not trigger on noise.
-- It turns off once the reading has been below half of that rise for 1 s, so a quick wave is still seen by Home Assistant (the API loop sends states every 500 ms) and the state does not flicker at the edge.
+- Presence turns on when the reading has stayed above the baseline for 480 ms by the rise that **Presence sensitivity** sets: 1000 counts at 1 %, 2 counts at 100 %, on a logarithmic scale (about 46 at the default 50 %; before, presence was a fixed raw value of 100 with a baseline of about 3), plus twice the noise measured at start (capped at the default rise, so someone moving in front during the start cannot make the sensor deaf). At 50 % and below no rest trace triggered; at 75 % and 100 % some evening glitches still do (see False triggers).
+- It turns off once the reading has been below half of that rise for 1 s, so a quick wave is still seen and the state does not flicker at the edge.
+- A change goes to Home Assistant and to the screensaver at once; neither waits for a poll.
 - To calibrate, watch the diagnostic **Proximity** sensor (raw value) with nothing in front and at the distance that should count; a slow drift is absorbed into the baseline, a person in front of the panel is not for the first 10 minutes; after 10 minutes of continuous presence the baseline starts to follow again, so an object left in front of the panel releases Presence. The panel's own [screensaver](#screensaver) turns the screen off or to the clock after a time without touches or presence; other delays belong in a Home Assistant automation.
+
+### Sensor timing
+
+The panel's sensor (chip id `0x5f`) does not follow the `stk3310` table for its light integration times: measured with a 1 ms sampler on the development panel (2026-12-12), the proximity and light readings both refresh once per cycle of 13.3 ms plus 25.7 ms × 2ⁿ, where n is the index of the value written to `in_illuminance_integration_time` (0 for 0.000185, 3 for 0.001480), and every value from 0.011840 up behaves as n = 6. The 0.189440 s set before therefore integrated light for 1.64 s and refreshed proximity only every 1.656 s.
+
+| `in_illuminance_integration_time` | n | measured cycle |
+|---|---|---|
+| 0.000185 | 0 | 39 ms |
+| 0.000370 | 1 | 65 ms |
+| 0.000741 | 2 | 117 ms |
+| 0.001480 | 3 | 219 ms |
+| 0.002960 | 4 | 424 ms |
+| 0.011840 to 0.189440 | 6 | 1656 ms |
+
+`S20wallview-devices` sets 0.001480, the shortest time whose light step stays at or below the dark room's 1 lx: the agent scales the light reading by the integration time it is shorter than the chip's longest (1.64 s), so a count is 0.8 lx instead of 0.1 lx and the illuminance keeps its old meaning. Shorter times would make proximity faster still (39 ms at n = 0) but a count would be 1.6 lx or more, too coarse to see a dark room. A side effect: the longest integration saturated at 6553.5 lx all day by a window; the illuminance now reaches 52 428 lx.
+
+### Presence latency
+
+Measured on the development panel on 2026-12-12 (2026.12.1.dev85, Screensaver Clock, delay 30 s). A file bind-mounted over `in_proximity_raw` stood in for a hand, so the software chain was timed without a person: a tool wrote a high value and timed the backlight (`brightness` leaving the clock's dim level), the `display.sleep` push on `ui.sock`, and Home Assistant's `last_changed` of Presence (panel and Home Assistant both on NTP). The sensor's part is the cycle from [Sensor timing](#sensor-timing): a hand waits from 0 to one cycle for the next reading.
+
+| Stage | Before (image agent, 0.189440 s) | Without confirmation (0.001480 s) | After (0.001480 s, 500 ms confirmation, now 480 ms) |
+|---|---|---|---|
+| Sensor: next proximity reading | 0–1656 ms | 0–219 ms | 0–219 ms |
+| Value written → backlight up (screen wakes), 5–7 trials | 25–181 ms, median 72 | 4–19 ms, median 13 | 510–529 ms, median 523 |
+| Value written → `display.sleep` pushed to the UI | not measured | 7–21 ms | 518–534 ms |
+| Value written → Presence on in Home Assistant, 2–5 trials | 76–493 ms, median 192 | 19–28 ms, median 22 | 532–535 ms |
+| Hand → screen wakes, from both rows | about 0.03–1.84 s | about 0.01–0.24 s | about 0.51–0.75 s |
+| Hand → Presence on in Home Assistant | about 0.08–2.15 s | about 0.02–0.25 s | about 0.53–0.75 s |
+
+The UI then fades the clock over 200 ms (50 ms hold, 150 ms fade), as for a touch ([panel-ui.md](panel-ui.md)). Before, the detector and the screensaver each polled every 100 ms and the API loop sent Presence every 500 ms. The calibration's noise at boot was also wrong (about 1200 counts, from a reading taken before the gain change took effect), which raised the rise to about 91 counts even at 100 %; after a restart of the agent it read 1 or 0 instead, because 10 readings within one 1.656 s cycle saw only one value. With 20 readings over about 9 cycles it read 5 counts with nothing in front, so the rise was 12 counts at 100 % and 56 at the default 50 %. The evening traces showed that the highest minus lowest of 20 readings can reach 124 (99th percentile), which would raise the rise at 50 % to 138, so the calibration now takes 50 readings and uses the trimmed spread: 29 in the evening, 3–7 at night. The latency columns above were measured with the 500 ms confirmation; 480 ms is about 20 ms faster.
+
+
+### False triggers
+
+Three 10-minute traces of the real sensor at 0.001480 s with nobody in front (development panel, evening of 2026-12-12, room lit, a 20 ms sampler) show a resting noise of 5–10 counts and glitches, about 280 per hour: up to +356 counts, mostly single readings, some pairs with a smaller second reading and about 16 runs of three or more readings per hour, often (28 of 79 intervals) 3.9–4.0 s apart, and single readings up to 150 counts low. The cause is unknown. A night of rest traces (2026-12-12 23:46 to 2026-12-13 06:19, six blocks of 50 min at 0.001480 s and 10 min at 0.000741 s, illuminance 0) shows only about 1 glitch per hour, at most +12 counts, mostly single readings, with no link to Wi-Fi packets and no trend; the baseline drifted from 939 to 946, and at 0.000741 s it is 34 counts higher.
+
+The detector therefore waits for the rise to last 480 ms, with the baseline held meanwhile. A glitch pair stays above the rise for less than two sensor cycles (2 × 219 ms), so 480 ms leaves about 40 ms of margin for tick timing and a slower cycle. Confirmations of 250–375 ms, two readings, the median of three and spike rejection all let pairs through (2 false detections). A low glitch used to lower the baseline at once, and the normal readings after it then looked like a hand; while Presence is on the baseline does not move, so Presence stayed on for up to 10 minutes (the image's agent has the same flaw, but a reading every 1.656 s made it rarer). The baseline now follows a lower reading only after it has lasted 0.5 s.
+
+False detections in the replay over all 6.5 h of traces (0.5 h evening, 6 h night), with a confirmation of at least 460 ms and a calibration noise of 5 (the rise plus 10 counts):
+
+| Sensitivity | False detections | Where |
+|---|---|---|
+| 100 % | 5 | evening, excursions of 3 or more readings |
+| 75 % | 4 | evening |
+| 50 % (default) | 0 | 95 % upper bound 0.5 per hour overall, about 6 per hour for evening conditions |
+
+The calibration noise at the six night starts was 7, 3, 5, 4, 3 and 3. Two real approaches in the night traces (a touch at 23:46 and about +200 counts for 3.5 s at 02:01) rose over three or four readings to about +200, and the replayed detector matched the panel's actual wake to 30 ms.
+
+Latency of a step hand at 0.001480 s, from the replay at 460 ms: 590 ms typical, 710 ms worst, so about 610 and 730 ms at 480 ms; a real approach that ramps to +200 over about 660 ms is seen after about 0.8 to 0.9 s. The size of the hand barely matters for a step. At 0.000741 s the confirmation would be 2 × 118 + 20 ms, about 290 ms faster, and the night was clean, but there is no evening trace at that time and a count would be 1.6 lx, against the dark-room rule of at most 1 lx; it is left for the screensaver work.
+
+Changing the light integration time while the agent runs shifts the baseline by +34 counts; at 100 % the agent then held Presence on until the 10-minute release. At boot this does not happen, because the time is set before the agent starts.
 
 ## Screensaver
 
