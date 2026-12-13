@@ -55,7 +55,8 @@ pub fn calibrate(mut measure: impl FnMut(&'static str) -> Option<Vec<f64>>) -> O
         let Some(samples) = measure(integration_time).filter(|samples| samples.len() >= MINIMUM_CALIBRATION_SAMPLES) else {
             continue;
         };
-        let calibration = Calibration { integration_time, baseline: highest(&samples), noise: noise(&samples) };
+        let (lowest, highest) = trimmed_range(&samples);
+        let calibration = Calibration { integration_time, baseline: highest, noise: highest - lowest };
         if calibration.baseline <= BASELINE_CEILING {
             return Some(calibration);
         }
@@ -64,15 +65,11 @@ pub fn calibrate(mut measure: impl FnMut(&'static str) -> Option<Vec<f64>>) -> O
     fallback
 }
 
-fn highest(samples: &[f64]) -> f64 {
-    samples.iter().cloned().fold(f64::MIN, f64::max)
-}
-
-fn noise(samples: &[f64]) -> f64 {
+fn trimmed_range(samples: &[f64]) -> (f64, f64) {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     let trim = sorted.len() / CALIBRATION_TRIM_DIVISOR;
-    sorted[sorted.len() - 1 - trim] - sorted[trim]
+    (sorted[trim], sorted[sorted.len() - 1 - trim])
 }
 
 fn calibrate_sensor(device: &Device) -> f64 {
@@ -298,7 +295,7 @@ mod tests {
         samples[31] = 820.0;
         let calibration = calibrate(|_| Some(samples.clone())).unwrap();
         assert_eq!(calibration.noise, 3.0);
-        assert_eq!(calibration.baseline, 1300.0);
+        assert_eq!(calibration.baseline, 953.0);
     }
 
     #[test]
@@ -378,8 +375,8 @@ mod tests {
         let start = Instant::now();
         let mut readings: Vec<(u64, f64)> = (0..20).map(|tick| (tick * 20, 961.0)).collect();
         readings.extend((20..31).map(|tick| (tick * 20, 1019.0)));
-        readings.extend((31..42).map(|tick| (tick * 20, 976.0)));
-        readings.extend((42..200).map(|tick| (tick * 20, 961.0)));
+        readings.extend((31..43).map(|tick| (tick * 20, 976.0)));
+        readings.extend((43..200).map(|tick| (tick * 20, 961.0)));
         assert!(feed(&mut detector, start, &readings, 12.0).iter().all(|near| !near));
     }
 
