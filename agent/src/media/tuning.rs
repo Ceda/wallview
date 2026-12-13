@@ -141,6 +141,10 @@ impl Limiter {
         (delayed * gain).clamp(-self.ceiling, self.ceiling)
     }
 
+    pub(crate) fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
     pub(crate) fn resync(&mut self) {
         self.window_sum = self.window.iter().sum();
     }

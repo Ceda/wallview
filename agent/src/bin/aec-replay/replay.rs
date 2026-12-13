@@ -164,6 +164,9 @@ pub fn run(input: &Input, preset: Preset) -> Replay {
             }
         }
     }
+    for samples in [&mut replay.microphone, &mut replay.output] {
+        samples.drain(..plain.delay().min(samples.len()));
+    }
     replay
 }
 
@@ -366,7 +369,7 @@ mod tests {
 
         assert!(replay.blocks > 0);
         assert!(!replay.changes.is_empty());
-        assert_eq!(replay.output, output);
+        assert_eq!(replay.output, output[direct.delay()..]);
         assert_eq!(replay.changes, changes);
         let processed = replay.linear.iter().filter(|value| value.is_finite()).count();
         assert_eq!(processed, replay.blocks * BLOCK);
@@ -457,6 +460,21 @@ mod tests {
     fn a_quiet_start_within_35_db_of_the_loudest_frame_is_the_onset() {
         let onset = onset_of(loopback(4.0, |time| tone(time, 2.0, 24.0) + tone(time, 2.5, 300.0))).unwrap();
         assert!((onset - 2.012).abs() < 0.002, "{onset}");
+    }
+
+    #[test]
+    fn the_microphone_keeps_its_input_time_base() {
+        let count = SETTLE_SAMPLES + 3 * MICROPHONE_PERIOD;
+        let microphone: Vec<u8> = (0..count)
+            .flat_map(|index| {
+                let value = if index == SETTLE_SAMPLES + 1000 { 8000i32 << 16 } else { 0 };
+                (0..CAPTURE_CHANNELS).flat_map(move |channel| (if channel == 2 { value } else { 0 }).to_le_bytes())
+            })
+            .collect();
+        let input = Input { microphone, references: Vec::new(), microphone_period: MICROPHONE_PERIOD, reference_period: REFERENCE_PERIOD };
+        let replay = run(&input, Preset::Balanced);
+        let loudest = (0..replay.microphone.len()).max_by_key(|&index| replay.microphone[index].unsigned_abs()).unwrap();
+        assert_eq!(loudest, 1000);
     }
 
     #[test]

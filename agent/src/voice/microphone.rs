@@ -31,7 +31,9 @@ pub fn high_pass() -> Biquad {
 }
 
 fn emit(pending: &mut Vec<u8>, limiter: &mut Limiter, output: f32, factor: f32) {
-    let limited = limiter.run(f64::from(output * factor) / FULL_SCALE) * FULL_SCALE;
+    let amplified = f64::from(output * factor);
+    let finite = if amplified.is_finite() { amplified } else { 0.0 };
+    let limited = limiter.run(finite / FULL_SCALE) * FULL_SCALE;
     let sample = limited.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
     pending.extend_from_slice(&sample.to_le_bytes());
 }
@@ -66,6 +68,10 @@ impl Conditioner {
             self.metered_sum = 0.0;
             self.metered_samples = 0;
         }
+    }
+
+    pub fn delay(&self) -> usize {
+        self.limiter.lookahead()
     }
 
     pub fn with_echo(echo: EchoPath) -> Self {
@@ -171,9 +177,37 @@ mod tests {
     fn echo_cancellation_without_a_reference_keeps_the_bytes() {
         let tone: Vec<(i16, i16)> = (0..SAMPLE_RATE as usize).map(|index| (((index as f32 * 0.31).sin() * 3000.0) as i16, 0)).collect();
         let data = capture(&tone);
-        let plain = Conditioner::new().push(&data, 12);
-        let mut echo = Conditioner::with_echo(EchoPath::new(Preset::Balanced, SharedLoopback::default(), Vec::new()));
-        assert_eq!(echo.push(&data, 12), plain);
+        for gain in [12, 30] {
+            let plain = Conditioner::new().push(&data, gain);
+            let mut echo = Conditioner::with_echo(EchoPath::new(Preset::Balanced, SharedLoopback::default(), Vec::new()));
+            assert_eq!(echo.push(&data, gain), plain);
+        }
+    }
+
+    #[test]
+    fn the_limiter_delays_by_its_lookahead_and_keeps_its_state_between_reads() {
+        let mut frames = vec![(0i16, 0i16); SETTLE_SAMPLES + 2 * CHUNK_SAMPLES];
+        frames[SETTLE_SAMPLES + 100].0 = 8000;
+        let data = capture(&frames);
+        let whole = Conditioner::new().push(&data, 0);
+        let mut split = Conditioner::new();
+        let pieces: Vec<Vec<u8>> = data.chunks(1000).map(|piece| piece.to_vec()).collect();
+        let parts: Vec<Vec<u8>> = pieces.iter().flat_map(|piece| split.push(piece, 0)).collect();
+        assert_eq!(parts, whole);
+        let samples: Vec<i16> = whole.iter().flat_map(|chunk| mono(chunk)).collect();
+        let loudest = (0..samples.len()).max_by_key(|&index| samples[index].unsigned_abs()).unwrap();
+        assert_eq!(loudest, 100 + Conditioner::new().delay());
+    }
+
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_silence_the_microphone() {
+        let mut limiter = Limiter::new(SAMPLE_RATE as f64);
+        let mut pending = Vec::new();
+        emit(&mut pending, &mut limiter, f32::NAN, 1.0);
+        for _ in 0..CHUNK_SAMPLES {
+            emit(&mut pending, &mut limiter, 1000.0, 1.0);
+        }
+        assert_eq!(mono(&pending).last(), Some(&1000));
     }
 
     #[test]
