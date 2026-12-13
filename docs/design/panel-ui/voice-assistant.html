@@ -18,7 +18,8 @@
 	--elevated: #1E293B;
 	--border: #2E3A4D;
 	--text: #F8FAFC;
-	--text-2: #94A3B8;
+	--text-2: #A3B1C6;
+	--neutral: #94A3B8;
 	--accent: #22D3EE;
 	--warning: #F59E0B;
 	--media: #8B5CF6;
@@ -59,6 +60,20 @@ h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
 .badge { position: absolute; right: 12px; top: 12px; width: 36px; height: 36px; border-radius: 18px; background: rgba(15, 23, 42, 0.7); color: var(--accent); display: none; align-items: center; justify-content: center; pointer-events: none; }
 .badge svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .badge.show { display: flex; }
+.sleep-clock { position: absolute; inset: 0; display: none; background: linear-gradient(180deg, #0D1526 0%, #0F172A 60%, #0E1830 100%); color: var(--text); font-variant-numeric: tabular-nums; }
+.sleep-clock.show { display: block; }
+.sleep-clock .sdate { position: absolute; left: 51px; top: 39px; font-size: 24px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); }
+.sleep-clock .shour, .sleep-clock .smin { position: absolute; font-size: 225px; font-weight: 600; line-height: 1; letter-spacing: -6px; }
+.sleep-clock .shour { left: 45px; top: 60px; }
+.sleep-clock .smin { right: 45px; top: 240px; color: var(--text-2); }
+.screen.night .sleep-clock { background: #000; }
+.screen.night .sleep-clock .shour { color: #6B7588; }
+.screen.night .sleep-clock .smin, .screen.night .sleep-clock .sdate { color: #69788F; }
+.screen.night .chip { background: #0B1220; border-color: #1A2333; color: #8A94A6; }
+.screen.night .badge { background: #0B1220; color: #147F8F; }
+.screen.night .words { color: #8A94A6; }
+.screen { transition: filter 400ms ease-in-out; }
+.screen.clock-dim { filter: brightness(0.84); }
 .controls { flex: 1 1 380px; min-width: 300px; font-size: 13px; }
 .group { margin-bottom: 18px; }
 .group h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--page-muted); margin: 0 0 8px; }
@@ -83,7 +98,7 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 <body>
 <div class="page">
 <h1>Voice assistant screen</h1>
-<p class="lead">Prototype of the native voice assistant screen at the panel's 480×480 px (one CSS px = one panel px). Pick a state or play a run; tap the screen to stop a run (taps in the first 150 ms are ignored); the dashboard's Assistant tile starts a run as a Listen press would. Levels are simulated speech, sampled every 32 ms as the agent would send them, then smoothed by the halo follower and the eye follower. Design: <code>docs/design/voice-assistant-screen.md</code>.</p>
+<p class="lead">Prototype of the native voice assistant screen at the panel's 480×480 px (one CSS px = one panel px). Pick a state or play a run; tap the screen to stop a run (taps in the first 150 ms are ignored); the dashboard's Assistant tile starts a run as a Listen press would. Levels are simulated speech, sampled every 32 ms as the agent would send them, then smoothed by the halo follower and the eye follower; the random syllables and blinks are seeded, so every load plays the same. The agent facts show what the speaker plays at each moment. Query parameters for headless use: <code>run</code>, <code>state</code>, <code>night=1</code>, <code>reduced=1</code>, <code>lang=cs</code>, <code>fps=30|static</code>, <code>sleep=clock|black|off</code>, <code>badge=1</code>, <code>level=speech|slider|silence</code>, <code>seed</code>. Design: <code>docs/design/voice-assistant-screen.md</code>.</p>
 <div class="layout">
 	<div class="bezel" id="bezel">
 		<div class="screen hidden-overlay" id="screen">
@@ -97,6 +112,7 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 					<div class="tile listen" id="listenTile"><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg><div><b data-s="assistant">Assistant</b><br><span data-s="assistant_state">Tap to talk</span></div></div>
 				</div>
 			</div>
+			<div class="sleep-clock" id="sleepClock"><div class="sdate" data-s="clock_date">Saturday 6 December</div><div class="shour">21</div><div class="smin">40</div></div>
 			<canvas id="canvas" width="480" height="480"></canvas>
 			<div class="words" id="words"></div>
 			<div class="chip" id="chip"><span id="chipIcon"></span><span id="chipText"></span></div>
@@ -107,17 +123,22 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 		<div class="group">
 			<h2>Runs</h2>
 			<div class="buttons">
-				<button class="run" data-run="conversation">Conversation</button>
+				<button class="run" data-run="conversation">Quick local answer</button>
+				<button class="run" data-run="slow">Slower answer, filler word</button>
 				<button class="run" data-run="followup">With follow-up</button>
 				<button class="run" data-run="longthink">Long answer wait</button>
 				<button class="run" data-run="nospeech">Nobody speaks</button>
 				<button class="run" data-run="notunderstood">Not understood</button>
 				<button class="run" data-run="announcement">Announcement</button>
+				<button class="run" data-run="interrupt">Announcement interrupts</button>
 				<button class="run" data-run="timer">Timer</button>
+				<button class="run" data-run="listentimer">Listen during a timer</button>
+				<button class="run" data-run="mutedtimer">Muted press during a timer</button>
 				<button class="run" data-run="unreachable">HA unreachable</button>
-				<button class="run" data-run="micoff">Microphone off</button>
+				<button class="run" data-run="muted">Microphone muted</button>
+				<button class="run" data-run="off">Voice off</button>
+				<button class="run" data-run="muterun">Muted during a run</button>
 				<button class="run" data-run="busy">Busy</button>
-				<button class="run" data-run="busytimer">Busy during a timer</button>
 			</div>
 		</div>
 		<div class="group">
@@ -128,12 +149,14 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 				<button data-state="listening">Listening</button>
 				<button data-state="followup">Follow-up</button>
 				<button data-state="thinking">Thinking</button>
+				<button data-state="thinkingaloud">Thinking aloud</button>
 				<button data-state="speaking">Speaking</button>
 				<button data-state="announcing">Announcement</button>
 				<button data-state="timer">Timer</button>
 				<button data-state="error">Error</button>
 				<button data-state="unreachable">Unreachable</button>
 				<button data-state="micoff">Microphone off</button>
+				<button data-state="voiceoff">Voice off</button>
 				<button data-state="busy">Busy</button>
 				<button data-state="exit">Exit</button>
 			</div>
@@ -151,7 +174,12 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 			<h2>Conditions</h2>
 			<label><input type="checkbox" id="night"> dark room (night palette)</label>
 			<label><input type="checkbox" id="reduced"> reduce motion</label>
-			<label><input type="checkbox" id="displayOff"> display off before the run</label>
+			<div style="margin:2px 0 8px">before the run:
+				<label><input type="radio" name="sleep" value="none" checked> awake</label>
+				<label><input type="radio" name="sleep" value="clock"> clock</label>
+				<label><input type="radio" name="sleep" value="black"> black</label>
+				<label><input type="radio" name="sleep" value="off"> display off</label>
+			</div>
 			<label><input type="checkbox" id="haWake"> mode: wake word in Home Assistant (badge)</label>
 			<label><input type="checkbox" id="czech"> čeština</label>
 			<div style="margin-top:6px">
@@ -174,19 +202,19 @@ const STRINGS = {
 	en: {
 		listening: "Listening", listening_again: "Listening again", thinking: "One moment", thinking_long: "Still working on it",
 		announcement: "Announcement", timer: "Timer finished", no_speech: "I didn't hear anything", not_understood: "Sorry, I didn't get that",
-		failed: "Something went wrong.\nTry again", unreachable: "Home Assistant is not reachable", microphone_off: "Microphone is off",
-		microphone_failed: "Microphone is not working", busy: "Try again in a moment",
+		failed: "Something went wrong.\nTry again", unreachable: "Home\u00A0Assistant is not reachable", microphone_off: "Microphone is off",
+		microphone_failed: "Microphone unavailable", voice_off: "Voice assistant is off", busy: "Try again in a moment",
 		heard_1: "Turn on the kitchen light", heard_2: "And in the living room", heard_long: "What's the weather tomorrow",
-		date: "Saturday 6 December", lights: "Lights", lights_state: "On · 60 %", blinds: "Blinds", blinds_state: "Open · 75 %",
+		date: "Saturday 6 December", clock_date: "Saturday 6 December", lights: "Lights", lights_state: "On · 60 %", blinds: "Blinds", blinds_state: "Open · 75 %",
 		media: "Media", media_state: "Paused", assistant: "Assistant", assistant_state: "Tap to talk"
 	},
 	cs: {
 		listening: "Poslouchám", listening_again: "Poslouchám dál", thinking: "Okamžik", thinking_long: "Ještě na tom pracuji",
 		announcement: "Oznámení", timer: "Časovač doběhl", no_speech: "Nic nebylo slyšet", not_understood: "Promiňte, tomu nerozumím",
-		failed: "Něco se pokazilo.\nZkuste to znovu", unreachable: "Home Assistant není dostupný", microphone_off: "Mikrofon je vypnutý",
-		microphone_failed: "Mikrofon nefunguje", busy: "Zkuste to za chvíli",
+		failed: "Něco se pokazilo.\nZkuste to znovu", unreachable: "Home\u00A0Assistant není dostupný", microphone_off: "Mikrofon je vypnutý",
+		microphone_failed: "Mikrofon není k\u00A0dispozici", voice_off: "Hlasový asistent je vypnutý", busy: "Zkuste to za chvíli",
 		heard_1: "Rozsviť světlo v kuchyni", heard_2: "A v obýváku", heard_long: "Jaké bude zítra počasí",
-		date: "Sobota 6. prosince", lights: "Světla", lights_state: "Zapnuto · 60 %", blinds: "Žaluzie", blinds_state: "Otevřeno · 75 %",
+		date: "Sobota 6. prosince", clock_date: "sobota 6. prosince", lights: "Světla", lights_state: "Zapnuto · 60 %", blinds: "Žaluzie", blinds_state: "Otevřeno · 75 %",
 		media: "Média", media_state: "Pozastaveno", assistant: "Asistent", assistant_state: "Klepněte a mluvte"
 	}
 };
@@ -198,23 +226,37 @@ const ICONS = {
 	warning: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
 	cloudOff: '<path d="M2 2l20 20M7 7.5A5 5 0 0 0 7 18h10M20.5 16A4 4 0 0 0 17 10h-1.3A7 7 0 0 0 10.2 5.2"/>',
 	dots: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
-	clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'
+	clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+	power: '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/>'
 };
 const COLOR = {
 	cyan: [34, 211, 238], blue: [10, 132, 255], violet: [139, 92, 246], grey: [148, 163, 184],
 	eyeTop: [120, 227, 244], eyeMid: [232, 246, 255], eyeBottom: [183, 155, 248],
 	greyTop: [196, 205, 218], greyMid: [220, 226, 234], greyBottom: [176, 186, 204]
 };
-const ACCENT = "#22D3EE", WARNING = "#F59E0B", TEXT2 = "#94A3B8";
+const ACCENT = "#22D3EE", WARNING = "#F59E0B", TEXT2 = "#A3B1C6";
+const NIGHT_INK = { [ACCENT]: "#147F8F", [WARNING]: "#9A6A16", [TEXT2]: "#6B7588" };
+const NIGHT_LABEL = { mic: "#C3CDDC", other: "#8A94A6" };
 const CX = 240, CY = 210, EYE_W = 60, EYE_H = 108, EYE_DX = 60, CLOSED = 6 / 72;
 const HALO = { core: 90, outer: 142, coreA: 0.18, coreMidA: 0.08, outerA: 0.09 };
-const NIGHT = { eyes: 0.4, glow: 0.3, text: 0.6 };
+const NIGHT = { eyes: 0.4, glow: 0.3 };
 const TAP_GUARD = 150, WORDS_MS = 3000, WORDS_OUT = 300;
 const LEVEL = { wire: [-70, -10], in: [-54, -12], out: [-46, -10], shape: 1.35, lead: 50 };
 const EYE_SPRING = { w: 20, z: 0.9 };
 const SACCADE = { first: 250, dart: 160, holds: [900, 800, 1000, 850], dx: 21, lag: 16 };
 const BREATH = { amount: 0.02, period: 3600 };
 const BAND = { rest: 0.45, listening: 0.6, speaking: 0.3 };
+const FILLER = { at: 400, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
+
+const query = new URLSearchParams(location.search);
+let seed = (parseInt(query.get("seed") ?? "1", 10) >>> 0) || 1;
+function rand() {
+	seed = (seed + 0x6D2B79F5) >>> 0;
+	let x = seed;
+	x = Math.imul(x ^ (x >>> 15), x | 1);
+	x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+	return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+}
 
 function bezier(x1, y1, x2, y2) {
 	const s = (a, b, u) => 3 * a * u * (1 - u) * (1 - u) + 3 * b * u * u * (1 - u) + u * u * u;
@@ -233,7 +275,7 @@ const EASE = {
 	spring: bezier(0.34, 1.56, 0.64, 1)
 };
 
-const opts = { night: false, reduced: false, displayOff: false, haWake: false, lang: "en", fps: "60", src: "speech" };
+const opts = { night: false, reduced: false, sleep: "none", haWake: false, lang: "en", fps: "60", src: "speech" };
 const screenEl = document.getElementById("screen");
 const dash = document.getElementById("dash");
 const canvas = document.getElementById("canvas");
@@ -242,6 +284,7 @@ const chipEl = document.getElementById("chip");
 const chipIcon = document.getElementById("chipIcon");
 const chipText = document.getElementById("chipText");
 const wordsEl = document.getElementById("words");
+const sleepClock = document.getElementById("sleepClock");
 const dpr = Math.min(window.devicePixelRatio || 1, 2);
 canvas.width = 480 * dpr;
 canvas.height = 480 * dpr;
@@ -265,7 +308,7 @@ function jump(name, v) { params[name].base = v; params[name].segs = []; }
 function target(name) { const p = params[name]; return p.segs.length ? p.segs[p.segs.length - 1].to : p.base; }
 [["backdrop", 0], ["eyes", 0], ["open", CLOSED], ["scale", 1], ["gx", 0], ["gy", 0], ["squint", 1], ["tilt", 0], ["raise", 1],
 	["glowA", 0], ["gr", 34], ["gg", 211], ["gb", 238], ["haloIn", 0], ["haloOut", 0], ["haloFixed", 0], ["grey", 0], ["dim", 1],
-	["glance", 0], ["bob", 0], ["sway", 0], ["blinkOn", 0], ["levelH", 0], ["asym", 0], ["band", BAND.rest]].forEach(([n, v]) => param(n, v));
+	["glance", 0], ["bob", 0], ["sway", 0], ["blinkOn", 0], ["levelH", 0], ["asym", 0], ["band", BAND.rest], ["hold", 0], ["fillerBob", 0]].forEach(([n, v]) => param(n, v));
 
 function value(name, now) {
 	const p = params[name];
@@ -310,7 +353,15 @@ function settle() {
 	Object.keys(params).forEach(n => { if (n !== "backdrop" && n !== "eyes") jump(n, target(n)); });
 }
 
-const facts = { mode: "button", microphone: null, run: 0, phase: "idle", follow_up: false, outcome: null, ended_at: null, refused: null };
+const facts = { mode: "button", muted: false, microphone: null, run: 0, phase: "idle", follow_up: false, outcome: null, ended_at: null, refused: null };
+let speaker = "–";
+let sleepNow = "none";
+let wokeFrom = null;
+let filler = null;
+let fillerFrozen = [0, 0];
+let fillerPlayedLast = false;
+let fillerBlocked = false;
+let sacDir = 1;
 let heard = null;
 let state = "hidden";
 let shownAt = 0;
@@ -333,7 +384,17 @@ function later(ms, fn) { timers.push(setTimeout(fn, ms)); }
 function clearTimers() { timers.forEach(clearTimeout); timers = []; clearThink(); }
 function clearThink() { thinkTimers.forEach(clearTimeout); thinkTimers = []; }
 function t(key) { return STRINGS[opts.lang][key]; }
-function idleMicrophone() { return facts.mode === "wake-word" ? "wake" : null; }
+function idleMicrophone() { return facts.mode === "wake-word" && !facts.muted && sleepNow !== "black" && sleepNow !== "off" ? "wake" : null; }
+const SLEEP_NAME = { clock: "the clock", black: "black", off: "display off" };
+function applySleep(s) {
+	clearTimeout(darkTimer);
+	darkTimer = null;
+	sleepNow = s;
+	dash.classList.toggle("off", s === "black" || s === "off");
+	sleepClock.classList.toggle("show", s === "clock");
+	screenEl.classList.toggle("clock-dim", s === "clock" && !opts.night);
+	if (facts.microphone !== "speech") setMicrophone(idleMicrophone());
+}
 function setMicrophone(v) {
 	facts.microphone = v;
 	if (v !== "speech") {
@@ -368,10 +429,11 @@ function updateChip(now) {
 	chipEl.classList.toggle("instant", !!want.mic || motionMode() === "static");
 	chipEl.style.transitionTimingFunction = "";
 	chipIcon.innerHTML = '<svg viewBox="0 0 24 24">' + ICONS[want.icon] + "</svg>";
-	chipIcon.style.color = want.color;
+	chipIcon.style.color = opts.night ? NIGHT_INK[want.color] : want.color;
 	chipText.textContent = t(want.key);
+	chipText.style.color = opts.night ? (want.mic ? NIGHT_LABEL.mic : NIGHT_LABEL.other) : "";
 	chipEl.dataset.mic = want.mic ? "1" : "0";
-	chipEl.style.opacity = opts.night ? String(NIGHT.text) : "1";
+	chipEl.style.opacity = "1";
 }
 function updateWords(now) {
 	const show = heard !== null && now < wordsUntil && facts.microphone !== "speech" && (state === "thinking" || state === "speaking") && !(refusal && now < refusal.until);
@@ -386,8 +448,7 @@ function updateWords(now) {
 		}
 	}
 	wordsEl.classList.toggle("show", show);
-	wordsEl.style.opacity = show ? (opts.night ? String(NIGHT.text) : "1") : "0";
-	wordsEl.style.color = opts.night ? "var(--text)" : "";
+	wordsEl.style.opacity = show ? "1" : "0";
 }
 function hear(key) {
 	heard = key;
@@ -395,7 +456,7 @@ function hear(key) {
 	wordsUntil = performance.now() + WORDS_MS;
 }
 
-const OPENING = { wake: "listen", listening: "listen", followup: "listen", thinking: "cut", speaking: "cut", announcing: "sound", timer: "sound", error: "cut", unreachable: "cut", micoff: "cut", busy: "cut" };
+const OPENING = { wake: "listen", listening: "listen", followup: "listen", thinking: "cut", speaking: "cut", announcing: "sound", timer: "sound", error: "cut", unreachable: "cut", micoff: "cut", voiceoff: "cut", busy: "cut" };
 function showOverlay(opening) {
 	if (state !== "hidden" && state !== "leaving") return null;
 	clearTimeout(leaveTimer);
@@ -403,7 +464,13 @@ function showOverlay(opening) {
 	const now = performance.now();
 	const fromLeave = state === "leaving";
 	if (fromLeave) Object.keys(params).forEach(n => jump(n, value(n, now)));
-	else startedDark = dash.classList.contains("off");
+	else {
+		wokeFrom = sleepNow === "none" ? null : sleepNow;
+		startedDark = wokeFrom === "black" || wokeFrom === "off";
+		clearTimeout(darkTimer);
+		sleepNow = "none";
+		screenEl.classList.remove("clock-dim");
+	}
 	shownAt = now;
 	screenEl.classList.remove("hidden-overlay");
 	if (startedDark) jump("backdrop", 1);
@@ -438,6 +505,8 @@ function resetPose(keepGlow, keep = []) {
 	set("sway", 0, 200);
 	set("levelH", 0, 200);
 	set("blinkOn", 0, 0);
+	set("hold", 0, 160);
+	set("fillerBob", 0, 200);
 	if (!keepGlow) setGlow(COLOR.cyan, 0.7, 300);
 	clearThink();
 }
@@ -448,8 +517,11 @@ const OUTCOME = {
 	failed: ["error", "failed", "warning", WARNING],
 	unreachable: ["unreachable", "unreachable", "cloudOff", TEXT2],
 	"refused:no-session": ["unreachable", "unreachable", "cloudOff", TEXT2],
-	"refused:off": ["micoff", "microphone_off", "micOff", TEXT2],
+	"refused:muted": ["micoff", "microphone_off", "micOff", TEXT2],
+	muted: ["micoff", "microphone_off", "micOff", TEXT2],
 	"refused:microphone": ["micoff", "microphone_failed", "micOff", TEXT2],
+	"refused:off": ["voiceoff", "voice_off", "power", TEXT2],
+	off: ["voiceoff", "voice_off", "power", TEXT2],
 	"refused:busy": ["busy", "busy", "clock", TEXT2]
 };
 
@@ -460,6 +532,7 @@ function enter(next) {
 	state = next;
 	clearThink();
 	stateChip = null;
+	filler = null;
 	switch (next) {
 	case "hidden":
 		clearTimers();
@@ -470,6 +543,7 @@ function enter(next) {
 		return;
 	case "wake": {
 		facts.phase = "waking";
+		speaker = facts.follow_up ? "follow-up cue" : "wake cue";
 		const wasOpen = !opening && value("open", performance.now()) > 0.9;
 		resetPose(true);
 		if (!opening) setGlow(COLOR.cyan, 0.7, 300);
@@ -482,6 +556,7 @@ function enter(next) {
 	case "listening":
 	case "followup":
 		facts.phase = "listening";
+		speaker = "–";
 		since.listening = performance.now();
 		resetPose(true);
 		setGlow(COLOR.cyan, 0.7, 300);
@@ -494,7 +569,8 @@ function enter(next) {
 	case "thinking": {
 		facts.phase = "thinking";
 		const now = performance.now();
-		if (prev !== "thinking") since.thinking = now;
+		if (prev !== "thinking") { since.thinking = now; sacDir = 1; }
+		speaker = "thinking sound";
 		resetPose(true, ["gy"]);
 		setGlow(COLOR.blue, 0.7, 400);
 		const dip = params.gy.segs.find(seg => seg.to > 0 && seg.t0 + seg.dur > now);
@@ -513,6 +589,8 @@ function enter(next) {
 	case "speaking":
 	case "announcing":
 		facts.phase = next;
+		speaker = next === "announcing" ? "announcement chime, then the message" : prev !== "thinking" ? "answer" : fillerPlayedLast ? "answer; the thinking sound and the filler word fade out under it in 25 ms" : "answer; the thinking sound fades out under it in 25 ms";
+		level.outQ = [];
 		resetPose(true);
 		setGlow(COLOR.violet, 0.75, 400);
 		set("band", BAND.speaking, 300);
@@ -524,6 +602,7 @@ function enter(next) {
 		break;
 	case "timer":
 		facts.phase = "timer";
+		speaker = "timer chime, three times";
 		since.timer = performance.now();
 		resetPose(true);
 		setGlow(COLOR.violet, 0.7, 400);
@@ -548,6 +627,7 @@ function enter(next) {
 		set("grey", 1, 300);
 		break;
 	case "micoff":
+	case "voiceoff":
 		facts.phase = "idle";
 		resetPose(true);
 		setGlow(COLOR.grey, 0, 200);
@@ -563,7 +643,7 @@ function enter(next) {
 	}
 	const o = OUTCOME[shownEnd];
 	if (o && o[0] === next) stateChip = chipSpec(o[1], o[2], o[3]);
-	if (next !== "micoff" && target("open") !== 1) set("open", 1, 200, "enter");
+	if (next !== "micoff" && next !== "voiceoff" && target("open") !== 1) set("open", 1, 200, "enter");
 	if (opening === "cut") settle();
 	if (next === "busy") {
 		const d = opening === "cut" ? span(180) : 0;
@@ -580,6 +660,7 @@ function leave() {
 	wordsUntil = 0;
 	facts.phase = "idle";
 	state = "leaving";
+	speaker = "–";
 	set("blinkOn", 0, 0);
 	set("open", CLOSED, 140, "exit");
 	set("eyes", 0, 100, "exit", span(140));
@@ -588,18 +669,23 @@ function leave() {
 	set("haloFixed", 0, 140, "exit");
 	set("glowA", 0, 140, "exit");
 	const wait = motionMode() === "static" ? 30 : 100;
-	if (startedDark) dash.classList.remove("off");
+	if (wokeFrom) {
+		dash.classList.remove("off");
+		sleepClock.classList.remove("show");
+	}
 	set("backdrop", 0, 150, "move", wait);
 	leaveTimer = setTimeout(() => {
 		hideNow();
-		if (!startedDark) return;
+		if (!wokeFrom) return;
+		const back = wokeFrom;
+		wokeFrom = null;
 		const left = 10000 - (performance.now() - (facts.ended_at ?? performance.now()));
 		darkTimer = setTimeout(() => {
-			if (state !== "hidden" || !opts.displayOff) return;
-			dash.classList.add("off");
-			note("Display off again 10 s after the run ended (the run started with the display off).");
+			if (state !== "hidden") return;
+			applySleep(back);
+			note("Back to " + SLEEP_NAME[back] + " 10 s after the run ended.");
 		}, Math.max(0, left));
-		note("The run started with the display off: the dashboard shows, and the display goes off 10 s after the run ended unless someone touches the panel.");
+		note("The run woke the panel from " + SLEEP_NAME[back] + ": the dashboard shows, and the panel goes back to it 10 s after the run ended unless someone touches it.");
 	}, Math.max(span(140) + span(100), wait + span(150)) + 10);
 	markButtons();
 }
@@ -617,10 +703,17 @@ function hideNow() {
 	markButtons();
 }
 
+const SILENT = new Set(["ok", "stopped", "off", "muted", "refused:off", "interrupted"]);
+function sound(text, ms) {
+	const before = speaker;
+	speaker = text;
+	later(ms, () => { if (speaker === text) speaker = before === text ? "–" : before; });
+}
 function refuse(o, hold) {
 	const o2 = OUTCOME[o];
 	facts.refused = o;
 	if (state !== "hidden" && state !== "leaving") {
+		if (!SILENT.has(o)) sound("error tone", 600);
 		refusal = { chip: chipSpec(o2[1], o2[2], o2[3]), until: performance.now() + 2000 };
 		wordsUntil = 0;
 		note("Refused while a run shows (" + o + "): only the chip changes for 2 s; the run's pose, outcome and microphone stay.");
@@ -635,11 +728,14 @@ function outcome(o, hold) {
 }
 function showEnd(o, hold) {
 	const run = facts.run;
+	const thinking = state === "thinking";
 	shownEnd = o;
 	facts.phase = "idle";
 	answerPlaying = false;
 	setMicrophone(idleMicrophone());
 	if (OUTCOME[o]) enter(OUTCOME[o][0]);
+	speaker = "–";
+	if (!SILENT.has(o)) sound(thinking ? "error tone, replacing the thinking sound at once" : "error tone", 600);
 	later(hold, () => {
 		if (facts.run === run && facts.phase === "idle" && state !== "hidden" && state !== "leaving") enter("exit");
 	});
@@ -651,6 +747,8 @@ function newRun(followUp) {
 	facts.ended_at = null;
 	shownEnd = null;
 	facts.follow_up = !!followUp;
+	fillerBlocked = !!followUp && fillerPlayedLast;
+	fillerPlayedLast = false;
 	refusal = null;
 	heard = null;
 	wordsUntil = 0;
@@ -663,41 +761,86 @@ function endOfSpeech(at) {
 	later(at, () => { setMicrophone(null); nod(); enter("thinking"); });
 }
 
+function speech(from, to) {
+	later(from, () => { userSpeaking = true; });
+	later(to, () => { userSpeaking = false; });
+}
+function fillerWord(dur) {
+	if (state !== "thinking") return;
+	if (fillerBlocked) { note("No filler word: this follow-up comes after a run that played one."); return; }
+	const now = performance.now();
+	const el = now - since.thinking - SACCADE.first;
+	const g = motionMode() === "full" ? value("glance", now) : 0;
+	fillerFrozen = [gazeX(now, -1) * g, gazeX(now, 1) * g];
+	if (el > 0) sacDir = -Math.sign(saccadeTarget(el)) * sacDir;
+	filler = { start: now + LEVEL.lead, end: now + LEVEL.lead + dur };
+	fillerPlayedLast = true;
+	speaker = "filler word; the thinking sound ducks to silence in 80 ms";
+	jump("glance", 0);
+	jump("hold", 1);
+	set("hold", 0, 160);
+	set("squint", FILLER.squint, 200);
+	set("asym", 0, 200);
+	set("fillerBob", 1, 160);
+	thinkTimers.push(setTimeout(() => { if (state === "thinking") speaker = "silence after the filler word"; }, LEVEL.lead + dur));
+	thinkTimers.push(setTimeout(() => {
+		if (state !== "thinking") return;
+		speaker = "thinking sound, back over 200 ms";
+		set("squint", 0.74, 300);
+		set("asym", 0.06, 300);
+		set("fillerBob", 0, 200);
+		since.thinking = performance.now();
+		jump("glance", 1);
+	}, LEVEL.lead + dur + FILLER.quiet));
+	note("Filler word " + FILLER.at + " ms after STT_END: the eyes centre and nod along with it, then go back to thinking.");
+}
+function fillerAfter(sttEnd, dur) { later(sttEnd + FILLER.at - LEVEL.lead, () => fillerWord(dur)); }
+
 const RUNS = {
-	conversation(base = 0) {
+	conversation() {
 		newRun();
-		startListening(base);
-		later(base + 850, () => { userSpeaking = true; });
-		later(base + 3400, () => { userSpeaking = false; });
-		endOfSpeech(base + 4400);
-		later(base + 5100, () => hear("heard_1"));
-		later(base + 6500, () => enter("speaking"));
-		later(base + 9700, () => outcome("ok", 500));
+		startListening(0);
+		speech(850, 3400);
+		endOfSpeech(4400);
+		later(4700, () => hear("heard_1"));
+		later(5000, () => { enter("speaking"); note("A local answer arrives before STT_END + 400 ms, so no filler word plays."); });
+		later(7400, () => outcome("ok", 500));
+	},
+	slow() {
+		newRun();
+		startListening(0);
+		speech(850, 3000);
+		endOfSpeech(4000);
+		later(4300, () => hear("heard_long"));
+		fillerAfter(4300, 800);
+		later(7000, () => enter("speaking"));
+		later(10200, () => outcome("ok", 500));
 	},
 	followup() {
 		newRun();
 		startListening(0);
-		later(850, () => { userSpeaking = true; });
-		later(2800, () => { userSpeaking = false; });
+		speech(850, 2800);
 		endOfSpeech(3800);
-		later(4500, () => hear("heard_1"));
-		later(5700, () => enter("speaking"));
-		later(8300, () => outcome("ok", 500));
-		startListening(8500, true);
-		later(9300, () => { userSpeaking = true; });
-		later(10400, () => { userSpeaking = false; });
-		endOfSpeech(11400);
-		later(12100, () => hear("heard_2"));
-		later(12900, () => enter("speaking"));
-		later(14900, () => outcome("ok", 500));
+		later(4100, () => hear("heard_1"));
+		fillerAfter(4100, 700);
+		later(6000, () => enter("speaking"));
+		later(8600, () => outcome("ok", 500));
+		startListening(8800, true);
+		speech(9600, 10700);
+		endOfSpeech(11700);
+		later(12000, () => hear("heard_2"));
+		fillerAfter(12000, 700);
+		later(13300, () => enter("speaking"));
+		later(15300, () => outcome("ok", 500));
 	},
 	longthink() {
 		newRun();
 		startListening(0);
-		later(850, () => { userSpeaking = true; });
-		later(2600, () => { userSpeaking = false; });
+		speech(850, 2600);
 		endOfSpeech(3600);
-		later(4300, () => hear("heard_long"));
+		later(3900, () => hear("heard_long"));
+		fillerAfter(3900, 800);
+		later(13600, () => { if (state === "thinking") speaker = "silence: the thinking sound faded out over 1 s after 10 s without answer audio"; });
 		later(20900, () => enter("speaking"));
 		later(23500, () => outcome("ok", 500));
 	},
@@ -709,8 +852,7 @@ const RUNS = {
 	notunderstood() {
 		newRun();
 		startListening(0);
-		later(850, () => { userSpeaking = true; });
-		later(2200, () => { userSpeaking = false; });
+		speech(850, 2200);
 		endOfSpeech(3200);
 		later(4300, () => outcome("not-understood", 2500));
 	},
@@ -719,18 +861,55 @@ const RUNS = {
 		later(0, () => enter("announcing"));
 		later(5000, () => outcome("ok", 500));
 	},
+	interrupt() {
+		newRun();
+		startListening(0);
+		later(850, () => { userSpeaking = true; });
+		later(2300, () => {
+			setMicrophone(null);
+			facts.outcome = "interrupted";
+			facts.ended_at = Math.round(performance.now());
+			enter("announcing");
+			note("An announcement stopped the run (interrupted): the pose morphs to the announcement's, with no error.");
+		});
+		later(7000, () => outcome("ok", 500));
+	},
 	timer() {
 		newRun();
 		later(0, () => enter("timer"));
 		later(3000, () => outcome("ok", 2000));
 	},
+	listentimer() {
+		newRun();
+		later(0, () => enter("timer"));
+		later(1200, () => { newRun(); note("A Listen press during the timer stops the chime with the wake sound and starts a run."); });
+		startListening(1200);
+		speech(2050, 3600);
+		endOfSpeech(4600);
+		later(4900, () => hear("heard_1"));
+		later(5200, () => enter("speaking"));
+		later(7400, () => outcome("ok", 500));
+	},
+	mutedtimer() {
+		newRun();
+		later(0, () => enter("timer"));
+		later(1200, () => { facts.muted = true; refuse("refused:muted", 2500); });
+		later(3000, () => outcome("ok", 2000));
+	},
 	unreachable() { later(0, () => refuse("refused:no-session", 3000)); },
-	micoff() { later(0, () => refuse("refused:off", 2500)); },
-	busy() { later(0, () => refuse("refused:busy", 2500)); },
-	busytimer() {
-		RUNS.timer();
-		later(1200, () => refuse("refused:busy", 2500));
-	}
+	muted() { later(0, () => { facts.muted = true; setMicrophone(idleMicrophone()); refuse("refused:muted", 2500); }); },
+	off() { later(0, () => { facts.mode = "off"; setMicrophone(idleMicrophone()); refuse("refused:off", 2500); }); },
+	muterun() {
+		newRun();
+		startListening(0);
+		later(850, () => { userSpeaking = true; });
+		later(2200, () => {
+			facts.muted = true;
+			outcome("muted", 2500);
+			note("Muted during the run: the microphone closes at once, the run ends as muted, no tone.");
+		});
+	},
+	busy() { later(0, () => refuse("refused:busy", 2500)); }
 };
 
 function nod() {
@@ -765,7 +944,11 @@ function stopByTap() {
 function note(text) { logText = text; }
 
 screenEl.addEventListener("pointerdown", e => {
-	if (state === "hidden") return;
+	if (state === "hidden") {
+		if (sleepNow !== "none") { applySleep("none"); note("A touch woke the panel."); }
+		else if (darkTimer) { clearTimeout(darkTimer); darkTimer = null; note("A touch: the normal idle timer runs again."); }
+		return;
+	}
 	e.preventDefault();
 	stopByTap();
 });
@@ -775,9 +958,19 @@ document.getElementById("listenTile").addEventListener("click", () => {
 	RUNS.conversation();
 	note("Listen pressed on the dashboard; a tap in the next " + TAP_GUARD + " ms would be ignored.");
 });
-document.querySelectorAll("[data-run]").forEach(b => b.addEventListener("click", () => {
+function resetFacts() {
 	clearTimers();
 	if (state !== "hidden") hideNow();
+	wokeFrom = null;
+	facts.mode = opts.haWake ? "wake-word" : "button";
+	facts.muted = false;
+	facts.refused = null;
+	fillerPlayedLast = false;
+	speaker = "–";
+	applySleep(opts.sleep);
+}
+document.querySelectorAll("[data-run]").forEach(b => b.addEventListener("click", () => {
+	resetFacts();
 	setMicrophone(idleMicrophone());
 	facts.phase = "idle";
 	userSpeaking = false;
@@ -785,13 +978,20 @@ document.querySelectorAll("[data-run]").forEach(b => b.addEventListener("click",
 	note("");
 	RUNS[b.dataset.run]();
 }));
-const HOLD_OUTCOME = { error: "no-speech", unreachable: "refused:no-session", micoff: "refused:off", busy: "refused:busy" };
+const HOLD_OUTCOME = { error: "no-speech", unreachable: "refused:no-session", micoff: "refused:muted", voiceoff: "refused:off", busy: "refused:busy" };
+function loopFiller() {
+	fillerWord(900);
+	thinkTimers.push(setTimeout(loopFiller, 3400));
+}
 document.querySelectorAll("[data-state]").forEach(b => b.addEventListener("click", () => {
-	clearTimers();
 	const s = b.dataset.state;
 	note("");
-	if (s === "exit") { if (state !== "hidden") enter("exit"); return; }
+	if (s === "exit") { clearTimers(); if (state !== "hidden") enter("exit"); return; }
+	if (state === "hidden" || s === "hidden") resetFacts();
+	else clearTimers();
 	if (s === "hidden") { setMicrophone(idleMicrophone()); enter("hidden"); return; }
+	if (s === "micoff") facts.muted = true;
+	if (s === "voiceoff") facts.mode = "off";
 	newRun(s === "followup");
 	shownEnd = HOLD_OUTCOME[s] ?? null;
 	if (shownEnd && shownEnd.startsWith("refused:")) facts.refused = shownEnd;
@@ -803,7 +1003,14 @@ document.querySelectorAll("[data-state]").forEach(b => b.addEventListener("click
 		hear("heard_1");
 		note("The recognised words show for 3 s; the chip says “One moment” after 4 s (after 1.5 s with reduced motion) and “Still working on it” after 15 s.");
 	}
+	if (s === "thinkingaloud") {
+		enter("thinking");
+		hear("heard_long");
+		thinkTimers.push(setTimeout(loopFiller, 900));
+		return;
+	}
 	enter(s);
+	if (OUTCOME[shownEnd] && !SILENT.has(shownEnd)) sound("error tone", 600);
 }));
 function markButtons() {
 	document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("active", b.dataset.state === (state === "leaving" ? "exit" : state)));
@@ -814,7 +1021,10 @@ function bindCheck(id, key, fn) {
 }
 bindCheck("night", "night");
 bindCheck("reduced", "reduced");
-bindCheck("displayOff", "displayOff", () => { clearTimeout(darkTimer); dash.classList.toggle("off", opts.displayOff); });
+document.querySelectorAll("input[name=sleep]").forEach(r => r.addEventListener("change", e => {
+	opts.sleep = e.target.value;
+	if (state === "hidden") applySleep(opts.sleep);
+}));
 bindCheck("haWake", "haWake", () => {
 	facts.mode = opts.haWake ? "wake-word" : "button";
 	if (facts.microphone !== "speech") setMicrophone(idleMicrophone());
@@ -840,36 +1050,38 @@ function speechEnvelope(peakDb, floorDb) {
 	let next = 0, words = [];
 	return now => {
 		while (now > next) {
-			const syllables = 2 + Math.floor(Math.random() * 3);
+			const syllables = 2 + Math.floor(rand() * 3);
 			let t0 = Math.max(next, now - 400);
 			for (let i = 0; i < syllables; i++) {
-				const len = 160 + Math.random() * 90;
-				words.push({ t0, len, a: 0.55 + Math.random() * 0.45 });
-				t0 += len + 20 + Math.random() * 40;
+				const len = 160 + rand() * 90;
+				words.push({ t0, len, a: 0.55 + rand() * 0.45 });
+				t0 += len + 20 + rand() * 40;
 			}
-			next = t0 + 120 + Math.random() * 260;
+			next = t0 + 120 + rand() * 260;
 		}
 		words = words.filter(w => w.t0 + w.len > now - 50);
 		let a = 0;
 		for (const w of words) {
 			const p = (now - w.t0) / w.len;
-			if (p >= 0 && p <= 1) a = Math.max(a, w.a * Math.sin(Math.PI * p) * (0.85 + Math.random() * 0.15));
+			if (p >= 0 && p <= 1) a = Math.max(a, w.a * Math.sin(Math.PI * p) * (0.85 + rand() * 0.15));
 		}
-		const floor = floorDb + (Math.random() - 0.5) * 4;
+		const floor = floorDb + (rand() - 0.5) * 4;
 		return a > 0.001 ? powerSum(floor, peakDb + 20 * Math.log10(a)) : floor;
 	};
 }
 const ROOM_DB = -52;
 const userVoice = speechEnvelope(-18, ROOM_DB);
 const answerVoice = speechEnvelope(-12, -75);
+const fillerVoice = speechEnvelope(-12, -75);
 const level = { inRaw: null, outRaw: null, inF: 0, outF: 0, inE: { x: 0, v: 0 }, outE: { x: 0, v: 0 }, lastBlock: 0, outQ: [], outNext: 0 };
 function sliderWire() { return Math.round(slider.value / 100 * 255); }
 function sampleLevels(now) {
-	if (answerPlaying && (state === "speaking" || state === "announcing")) {
+	const answering = answerPlaying && (state === "speaking" || state === "announcing");
+	const saying = filler && state === "thinking" && now < filler.end + 64;
+	if (answering || saying) {
 		if (!level.outQ.length) level.outNext = now;
 		while (level.outNext <= now + LEVEL.lead + 32) {
-			const raw = opts.src === "speech" ? toWire(answerVoice(level.outNext)) : opts.src === "slider" ? sliderWire() : 0;
-			level.outQ.push({ at: level.outNext, raw });
+			level.outQ.push({ at: level.outNext, raw: outSource(level.outNext, answering) });
 			level.outNext += 32;
 		}
 		level.outQ = level.outQ.filter(b => b.at > now - 64);
@@ -880,11 +1092,16 @@ function sampleLevels(now) {
 	if (now - level.lastBlock < 32) return;
 	level.lastBlock = now;
 	if (facts.microphone === "speech" && (state === "listening" || state === "followup")) {
-		const db = opts.src === "speech" ? (userSpeaking ? userVoice(now) : ROOM_DB + (Math.random() - 0.5) * 4) : ROOM_DB;
+		const db = opts.src === "speech" ? (userSpeaking ? userVoice(now) : ROOM_DB + (rand() - 0.5) * 4) : ROOM_DB;
 		level.inRaw = opts.src === "slider" ? sliderWire() : toWire(db);
 	} else {
 		level.inRaw = null;
 	}
+}
+function outSource(at, answering) {
+	const voice = answering ? answerVoice : at >= filler.start && at < filler.end ? fillerVoice : null;
+	if (!voice) return null;
+	return opts.src === "speech" ? toWire(voice(at)) : opts.src === "slider" ? sliderWire() : 0;
 }
 function outAt(t) {
 	let raw = null;
@@ -911,7 +1128,7 @@ function moving(now) {
 let blinkAt = 0, blinkStart = -1, blinkArmed = false;
 function blinkFactor(now, enabled) {
 	if (!enabled) blinkArmed = false;
-	else if (!blinkArmed) { blinkArmed = true; blinkAt = now + 2000 + Math.random() * 2500; }
+	else if (!blinkArmed) { blinkArmed = true; blinkAt = now + 2000 + rand() * 2500; }
 	if (enabled && blinkStart < 0 && now >= blinkAt) {
 		if (moving(now)) blinkAt = now + 300;
 		else blinkStart = now;
@@ -921,11 +1138,20 @@ function blinkFactor(now, enabled) {
 		if (e < 70) return 1 - (1 - 0.08) * EASE.exit(e / 70);
 		if (e < 180) return 0.08 + (1 - 0.08) * EASE.enter((e - 70) / 110);
 		blinkStart = -1;
-		blinkAt = now + 3500 + Math.random() * 2500;
+		blinkAt = now + 3500 + rand() * 2500;
 	}
 	return 1;
 }
 
+function saccadeTarget(t) {
+	let at = 0, to = SACCADE.dx;
+	for (let i = 0; ; i++) {
+		const hold = SACCADE.holds[i % SACCADE.holds.length];
+		if (t < at + SACCADE.dart + hold) return to;
+		at += SACCADE.dart + hold;
+		to = -to;
+	}
+}
 function saccade(t) {
 	if (t <= 0) return 0;
 	let at = 0, from = 0, to = SACCADE.dx;
@@ -940,7 +1166,7 @@ function saccade(t) {
 }
 function gazeX(now, side) {
 	const t = now - since.thinking - SACCADE.first;
-	const lead = saccade(t), trail = saccade(t - SACCADE.lag);
+	const lead = sacDir * saccade(t), trail = sacDir * saccade(t - SACCADE.lag);
 	return side * (lead - trail) >= 0 ? lead : trail;
 }
 
@@ -989,6 +1215,7 @@ function frame(now) {
 	updateChip(now);
 	updateWords(now);
 	document.getElementById("badge").classList.toggle("show", facts.microphone === "wake");
+	screenEl.classList.toggle("night", opts.night);
 	updateReadout();
 	if (opts.fps === "30") { frameToggle = !frameToggle; if (frameToggle) return; }
 	draw(now);
@@ -1045,12 +1272,13 @@ function draw(now) {
 	const bobAmt = value("bob", now);
 	const levelH = value("levelH", now);
 	const scale = value("scale", now);
-	const gy = value("gy", now) - (full ? 10.5 * outE * bobAmt : 0);
+	const fillerBob = value("fillerBob", now);
+	const gy = value("gy", now) - (full ? 10.5 * outE * bobAmt + FILLER.bob * outE * fillerBob : 0);
 	let heightGain = 1, widthGain = 1;
 	if (full) {
 		const breath = BREATH.amount * levelH * (1 - inE) * Math.sin((now - since.listening) / BREATH.period * 2 * Math.PI);
-		heightGain = 1 + 0.12 * inE * levelH + 0.15 * outE * bobAmt + breath;
-		widthGain = 1 - 0.05 * inE * levelH - 0.06 * outE * bobAmt;
+		heightGain = 1 + 0.12 * inE * levelH + 0.15 * outE * bobAmt + FILLER.height * outE * fillerBob + breath;
+		widthGain = 1 - 0.05 * inE * levelH - 0.06 * outE * bobAmt - FILLER.width * outE * fillerBob;
 	} else if (night && live) {
 		heightGain = 1 + 0.03 * (inE * levelH + outE * bobAmt);
 	}
@@ -1066,9 +1294,10 @@ function draw(now) {
 	const mid = mix(COLOR.eyeMid, COLOR.greyMid, grey);
 	const bottom = mix(COLOR.eyeBottom, COLOR.greyBottom, grey);
 
+	const hold = value("hold", now);
 	for (const side of [-1, 1]) {
 		const h = Math.max(9, EYE_H * scale * stretch * (squint - side * asym) * heightGain);
-		const x = CX + side * EYE_DX * scale + value("gx", now) + (glance > 0.001 ? glance * gazeX(now, side) : 0) + sway;
+		const x = CX + side * EYE_DX * scale + value("gx", now) + (glance > 0.001 ? glance * gazeX(now, side) : 0) + hold * fillerFrozen[(side + 1) / 2] + sway;
 		const y = CY + gy;
 		ctx.save();
 		ctx.translate(x, y);
@@ -1102,11 +1331,14 @@ function updateReadout() {
 	document.getElementById("barOut").style.width = (level.outF * 100).toFixed(0) + "%";
 	document.getElementById("valIn").textContent = level.inRaw === null ? "–" : level.inRaw;
 	document.getElementById("valOut").textContent = level.outRaw === null ? "–" : level.outRaw;
+	const { refused, ...voice } = facts;
 	const shown = {
-		voice: facts,
+		voice,
+		voice_refused: refused,
 		voice_heard: heard && now < wordsUntil ? { run: facts.run, text: t(heard) } : null,
-		display: { dark_room: opts.night, reduce_motion: opts.reduced },
-		voice_level: { in: level.inRaw, out: level.outRaw }
+		display: { sleep: sleepNow, dark_room: opts.night, reduce_motion: opts.reduced },
+		voice_level: { in: level.inRaw, out: level.outRaw },
+		speaker
 	};
 	document.getElementById("facts").textContent = Object.entries(shown).map(([k, v]) => k + ": " + JSON.stringify(v)).join("\n");
 	document.getElementById("log").textContent = logText;
@@ -1130,6 +1362,34 @@ window.addEventListener("resize", fit);
 fit();
 markButtons();
 requestAnimationFrame(frame);
+
+function applyQuery() {
+	const check = (id, on) => { const el = document.getElementById(id); el.checked = on; el.dispatchEvent(new Event("change")); };
+	const radio = (name, v) => {
+		const el = document.querySelector("input[name=" + name + "][value='" + v + "']");
+		if (el) { el.checked = true; el.dispatchEvent(new Event("change")); }
+	};
+	if (query.get("night") === "1") check("night", true);
+	if (query.get("reduced") === "1") check("reduced", true);
+	if (query.get("lang") === "cs") check("czech", true);
+	if (query.get("badge") === "1") check("haWake", true);
+	if (query.get("fps")) radio("fps", query.get("fps"));
+	if (query.get("sleep")) radio("sleep", query.get("sleep"));
+	if (query.get("level")) radio("src", query.get("level"));
+	const run = document.querySelector("[data-run='" + query.get("run") + "']");
+	const hold = document.querySelector("[data-state='" + query.get("state") + "']");
+	queryAt = performance.now();
+	if (run) run.click();
+	else if (hold) hold.click();
+}
+let queryAt = null;
+window.voiceProto = {
+	facts: () => ({ voice: { ...facts }, display: { sleep: sleepNow, dark_room: opts.night, reduce_motion: opts.reduced }, speaker, state }),
+	run: name => document.querySelector("[data-run='" + name + "']").click(),
+	hold: name => document.querySelector("[data-state='" + name + "']").click(),
+	elapsed: () => queryAt === null ? -1 : performance.now() - queryAt
+};
+Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]).then(applyQuery);
 </script>
 </body>
 </html>
