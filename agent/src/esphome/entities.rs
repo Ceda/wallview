@@ -1603,7 +1603,7 @@ mod tests {
         let network = sensors.iter().find(|sensor| sensor.object_id == "zigbee_network").unwrap();
         assert_eq!((network.key, network.name.as_str()), (ZIGBEE_NETWORK, "Zigbee network"));
         assert_eq!([ZIGBEE_NETWORK, JOIN_ZIGBEE_NETWORK, LEAVE_ZIGBEE_NETWORK], [74, 75, 76]);
-        assert!(ZIGBEE_NETWORK > WAKE_WORD_SENSITIVITY);
+        assert_eq!(ZIGBEE_NETWORK, WAKE_WORD_SENSITIVITY + 1);
     }
 
     #[test]

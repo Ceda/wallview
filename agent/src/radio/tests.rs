@@ -747,13 +747,12 @@ fn until(mut condition: impl FnMut() -> bool) -> bool {
 
 fn serve_router(radio: &Radio, mut chip: Chip) -> std::thread::JoinHandle<Chip> {
     let radio = radio.clone();
-    let handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         radio.set_router_up(true);
         super::router::serve(&radio, &mut chip).unwrap();
         radio.set_router_up(false);
         chip
-    });
-    handle
+    })
 }
 
 fn stop_router(radio: &Radio, handle: std::thread::JoinHandle<Chip>) -> Chip {
