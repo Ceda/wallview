@@ -5,12 +5,14 @@ use super::aec::fft::Fft;
 pub const FRAME: usize = 256;
 pub const HOP: usize = FRAME / 2;
 const BINS: usize = FRAME / 2 + 1;
+const SOURCES: usize = 2;
 const NOISE_RISE: f32 = 0.0005;
 const NOISE_FALL: f32 = 0.02;
 const NOISE_MARGIN: f32 = 3.0;
 const SMOOTHING: f32 = 0.98;
 const GAIN_FLOOR: f32 = 0.1;
-const POWER_FLOOR: f32 = 1e-30;
+const POWER_FLOOR: f32 = 1e-9;
+const SILENCE_POWER: f32 = POWER_FLOOR * BINS as f32;
 const INVERSE_SCALE: f32 = 1.0 / FRAME as f32;
 
 pub struct Suppressor {
@@ -18,9 +20,11 @@ pub struct Suppressor {
     window: Vec<f32>,
     input: Vec<f32>,
     fill: usize,
-    noise: Vec<f32>,
+    noise: [Vec<f32>; SOURCES],
+    started: [bool; SOURCES],
+    source: usize,
     gain: Vec<f32>,
-    started: bool,
+    fresh: bool,
     spectrum: Vec<Complex<f32>>,
     scratch: Vec<f32>,
     overlap: Vec<f32>,
@@ -35,9 +39,11 @@ impl Suppressor {
             window,
             input: vec![0.0; FRAME],
             fill: 0,
-            noise: vec![0.0; BINS],
+            noise: [vec![0.0; BINS], vec![0.0; BINS]],
+            started: [false; SOURCES],
+            source: 0,
             gain: vec![1.0; BINS],
-            started: false,
+            fresh: true,
             spectrum: vec![Complex::default(); BINS],
             scratch: vec![0.0; FRAME],
             overlap: vec![0.0; HOP],
@@ -47,10 +53,23 @@ impl Suppressor {
 
     pub fn reset(&mut self) {
         self.fill = 0;
-        self.started = false;
-        self.noise.fill(0.0);
+        self.started = [false; SOURCES];
+        self.source = 0;
+        for noise in &mut self.noise {
+            noise.fill(0.0);
+        }
         self.gain.fill(1.0);
         self.overlap.fill(0.0);
+        self.fresh = true;
+    }
+
+    pub fn select(&mut self, source: usize) {
+        self.source = source.min(SOURCES - 1);
+    }
+
+    #[cfg(test)]
+    pub fn source(&self) -> usize {
+        self.source
     }
 
     pub fn pending(&self) -> &[f32] {
@@ -74,23 +93,35 @@ impl Suppressor {
             *scratch = sample * window;
         }
         self.fft.forward(&self.scratch, &mut self.spectrum);
-        for ((bin, noise), gain) in self.spectrum.iter_mut().zip(&mut self.noise).zip(&mut self.gain) {
-            let power = bin.norm_sqr();
-            if !self.started {
-                *noise = power;
+        let source = self.source;
+        let silent = self.spectrum.iter().map(|bin| bin.norm_sqr()).sum::<f32>() < SILENCE_POWER;
+        let seeding = !self.started[source];
+        if !(silent && seeding) {
+            for ((bin, noise), gain) in self.spectrum.iter_mut().zip(&mut self.noise[source]).zip(&mut self.gain) {
+                let power = bin.norm_sqr();
+                if seeding {
+                    *noise = power.max(POWER_FLOOR);
+                } else if !silent {
+                    let rate = if power < NOISE_MARGIN * *noise { NOISE_FALL } else { NOISE_RISE };
+                    *noise = (*noise + rate * (power - *noise)).max(POWER_FLOOR);
+                }
+                let ratio = power / *noise;
+                let prior = SMOOTHING * *gain * *gain * ratio + (1.0 - SMOOTHING) * (ratio - 1.0).max(0.0);
+                *gain = (prior / (1.0 + prior)).max(GAIN_FLOOR);
+                *bin *= *gain;
             }
-            let rate = if power < NOISE_MARGIN * *noise { NOISE_FALL } else { NOISE_RISE };
-            *noise = (*noise + rate * (power - *noise)).max(POWER_FLOOR);
-            let ratio = power / *noise;
-            let prior = SMOOTHING * *gain * *gain * ratio + (1.0 - SMOOTHING) * (ratio - 1.0).max(0.0);
-            *gain = (prior / (1.0 + prior)).max(GAIN_FLOOR);
-            *bin *= *gain;
+            self.started[source] = true;
         }
-        self.started = true;
         self.fft.inverse(&self.spectrum, &mut self.scratch);
         for (index, output) in self.block.iter_mut().enumerate() {
             *output = self.overlap[index] + self.scratch[index] * self.window[index] * INVERSE_SCALE;
             self.overlap[index] = self.scratch[HOP + index] * self.window[HOP + index] * INVERSE_SCALE;
+        }
+        if self.fresh {
+            for ((output, &window), &sample) in self.block.iter_mut().zip(&self.window).zip(&self.input) {
+                *output += (1.0 - window * window) * sample;
+            }
+            self.fresh = false;
         }
     }
 }
@@ -99,20 +130,25 @@ impl Suppressor {
 mod tests {
     use super::*;
 
-    const GOLDEN_START: [f32; 16] = [0.0e+00, 2.465689e-08, -2.723675e-06, -4.896269e-06, -2.144534e-06, 4.185941e-06, 2.65647e-05, -3.291168e-05, -3.841218e-05, -2.60431e-05, 5.909577e-06, -4.5936e-05, -7.28775e-06, 1.839955e-05, -8.691387e-05, 1.526531e-04];
-    const GOLDEN_BURST: [f32; 64] = [-1.868385e-01, -1.81735e-01, -1.561353e-01, -1.519712e-01, -1.417371e-01, -1.282368e-01, -1.126157e-01, -1.080552e-01, -1.093887e-01, -8.950722e-02, -6.831889e-02, -6.651433e-02, -5.84206e-02, -4.73249e-02, -3.613382e-02, -3.129136e-02, 2.282267e-03, -1.070083e-03, 9.548604e-03, 1.22451e-02, 3.139983e-02, 3.330376e-02, 5.612357e-02, 7.098505e-02, 7.580538e-02, 9.125025e-02, 1.047725e-01, 1.202075e-01, 1.179088e-01, 1.389211e-01, 1.51585e-01, 1.555348e-01, 1.614381e-01, 1.818547e-01, 1.905159e-01, 1.842903e-01, -1.831715e-01, -1.923782e-01, -1.804198e-01, -1.67443e-01, -1.555206e-01, -1.473906e-01, -1.375005e-01, -1.132572e-01, -1.045057e-01, -1.100693e-01, -8.02209e-02, -6.704626e-02, -6.344384e-02, -5.416086e-02, -4.621957e-02, -3.71127e-02, -2.492905e-02, -1.171059e-02, -7.979576e-03, 8.373139e-03, 2.380186e-02, 2.902932e-02, 3.710124e-02, 6.119569e-02, 7.411336e-02, 7.564185e-02, 8.436607e-02, 1.083465e-01];
-    const GOLDEN_RELEASE: [f32; 64] = [-2.847979e-02, -2.111662e-02, -5.410472e-03, 4.104269e-03, 1.816485e-02, 2.357177e-02, 3.143591e-02, 5.27513e-02, 5.552318e-02, 6.911005e-02, 7.735e-02, 7.693177e-02, 7.427162e-03, 7.075863e-03, 7.402951e-03, 2.648169e-03, 4.537825e-03, 5.567357e-03, 7.911303e-03, 7.599677e-03, 1.947345e-02, 1.858071e-02, -2.72045e-02, -9.497749e-03, -9.825892e-03, 6.982745e-03, 4.344127e-03, 1.51444e-03, -3.88829e-03, 8.415848e-03, -7.217342e-03, 2.34071e-03, 4.918038e-03, 3.328603e-03, 9.778558e-03, 7.091336e-03, -7.098232e-03, 4.251788e-03, 1.703928e-03, -6.732026e-03, -1.024135e-02, 1.122617e-02, 4.854388e-03, -5.54998e-03, -1.293348e-03, -7.561705e-03, 1.682759e-03, -5.16375e-03, 3.927402e-03, -1.15567e-02, 6.980886e-03, -2.043553e-03, 5.163151e-03, -6.169485e-03, -5.935924e-03, -6.305503e-03, -5.752636e-03, -3.997518e-04, 5.906056e-04, 3.763772e-03, 5.271028e-03, 2.968197e-03, 9.856072e-03, -2.798562e-03];
-
+    const GOLDEN: &str = include_str!("../../tests/data/suppressor/golden.txt");
     const GOLDEN_TOLERANCE: f32 = 1e-6;
+    const GOLDEN_LENGTH: usize = 2048;
+
+    fn golden_source(index: usize) -> usize {
+        usize::from((900..1200).contains(&index))
+    }
 
     fn golden_input() -> Vec<f32> {
         let mut state = 12345u32;
-        (0..1536)
+        (0..GOLDEN_LENGTH)
             .map(|index| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let mut value = f64::from((state >> 16) as u16 as i16) / 32768.0 * 0.01;
                 if (640..1100).contains(&index) {
-                    value += 0.2 * f64::from(index % 37 - 18) / 18.0;
+                    value += 0.2 * f64::from(index as i32 % 37 - 18) / 18.0;
+                }
+                if !(300..1536).contains(&index) {
+                    value = 0.0;
                 }
                 value as f32
             })
@@ -137,18 +173,22 @@ mod tests {
         (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
     }
 
-    fn largest_error(output: &[f32], start: usize, expected: &[f32]) -> f32 {
-        expected.iter().enumerate().map(|(index, value)| (output[start + index] - value).abs()).fold(0.0, f32::max)
-    }
-
     #[test]
     fn matches_the_python_reference_on_a_golden_vector() {
-        let output = run_all(&mut Suppressor::new(), &golden_input());
-        assert_eq!(output.len(), (1536 - FRAME) / HOP * HOP + HOP);
-        for (start, expected) in [(0, &GOLDEN_START[..]), (704, &GOLDEN_BURST[..]), (1088, &GOLDEN_RELEASE[..])] {
-            let error = largest_error(&output, start, expected);
-            assert!(error < GOLDEN_TOLERANCE, "{start}: {error}");
+        let expected: Vec<f32> = GOLDEN.lines().map(|line| line.parse().unwrap()).collect();
+        let mut suppressor = Suppressor::new();
+        let mut output = Vec::new();
+        for (index, &sample) in golden_input().iter().enumerate() {
+            suppressor.select(golden_source(index));
+            if let Some(block) = suppressor.run(sample) {
+                output.extend_from_slice(block);
+            }
         }
+        assert_eq!(output.len(), expected.len());
+        assert_eq!(output.len(), (GOLDEN_LENGTH - FRAME) / HOP * HOP + HOP);
+        let error = output.iter().zip(&expected).map(|(value, wanted)| (value - wanted).abs()).fold(0.0, f32::max);
+        println!("largest error against the Python reference: {error:e}");
+        assert!(error < GOLDEN_TOLERANCE, "{error}");
     }
 
     #[test]
@@ -194,6 +234,67 @@ mod tests {
     }
 
     #[test]
+    fn digital_silence_leaves_the_noise_estimate_alone() {
+        let room = noise(24_000, 0.01, 7);
+        let mut control = room.clone();
+        control.extend(noise(8000, 0.01, 8));
+        let mut paused = room;
+        paused.extend(vec![0.0; 80_000]);
+        paused.extend(noise(8000, 0.01, 8));
+        let tail = |input: &[f32]| {
+            let output = run_all(&mut Suppressor::new(), input);
+            rms(&output[output.len() - 4000..]) / rms(&input[input.len() - 4000..])
+        };
+        let (kept, wanted) = (tail(&paused), tail(&control));
+        assert!((kept - wanted).abs() < 0.1 * wanted, "{kept} {wanted}");
+    }
+
+    #[test]
+    fn leading_silence_does_not_seed_the_noise_estimate() {
+        let room = noise(24_000, 0.01, 9);
+        let mut delayed = vec![0.0; 40_064];
+        delayed.extend(&room);
+        let tail = |input: &[f32]| {
+            let output = run_all(&mut Suppressor::new(), input);
+            rms(&output[output.len() - 4000..]) / rms(&input[input.len() - 4000..])
+        };
+        let (after_silence, plain) = (tail(&delayed), tail(&room));
+        assert!(after_silence < 1.5 * plain, "{after_silence} {plain}");
+    }
+
+    #[test]
+    fn a_source_keeps_its_own_noise_estimate() {
+        let quiet = noise(32_000, 0.01, 10);
+        let loud = noise(32_000, 0.4, 11);
+        let mut after = noise(1000, 0.01, 12);
+        let tone: Vec<f32> = (0..4000).map(|index| 0.008 * (index as f32 * 0.3).sin()).collect();
+        after.extend(tone.iter().zip(noise(4000, 0.01, 13)).map(|(tone, floor)| tone + floor));
+        let run = |separate: bool| {
+            let mut suppressor = Suppressor::new();
+            let mut output = Vec::new();
+            for (source, part) in [(0, &quiet), (1, &loud), (0, &after)] {
+                suppressor.select(if separate { source } else { 0 });
+                output.extend(run_all(&mut suppressor, part));
+            }
+            let start = output.len() - 2000;
+            rms(&output[start..]) / rms(&after[after.len() - 2000..])
+        };
+        let (separate, shared) = (run(true), run(false));
+        assert!(separate > 0.5 && separate > 1.5 * shared, "{separate} {shared}");
+    }
+
+    #[test]
+    fn the_first_samples_after_a_reset_are_not_faded_in() {
+        let input = noise(2000, 0.05, 13);
+        let mut suppressor = Suppressor::new();
+        run_all(&mut suppressor, &noise(5000, 0.3, 14));
+        suppressor.reset();
+        let output = run_all(&mut suppressor, &input);
+        assert!(output[..4].iter().zip(&input).all(|(value, sample)| (value - sample).abs() < 1e-3), "{:?}", &output[..4]);
+        assert!(rms(&output[..HOP]) > 0.5 * rms(&input[..HOP]));
+    }
+
+    #[test]
     #[ignore = "timing, run with --release"]
     fn costs_a_small_part_of_real_time() {
         let input = noise(16_000 * 60, 0.05, 6);
@@ -204,9 +305,9 @@ mod tests {
             frames += usize::from(suppressor.run(sample).is_some());
         }
         let elapsed = start.elapsed();
-        let per_frame = elapsed.as_secs_f64() / frames as f64;
+        let per_hop = elapsed.as_secs_f64() / frames as f64;
         let real_time = elapsed.as_secs_f64() / 60.0;
-        println!("{frames} frames, {:.2} us per frame, {:.3} % of real time", per_frame * 1e6, real_time * 100.0);
+        println!("{frames} hops, {:.2} us per hop, {:.3} % of real time", per_hop * 1e6, real_time * 100.0);
         assert!(real_time < 0.05);
     }
 
