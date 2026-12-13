@@ -153,7 +153,11 @@ fn strangers_in(proc: &Path, own: u32) -> Vec<Stranger> {
             if fs::read_to_string(directory.join("comm")).ok()?.trim_end() != NAME {
                 return None;
             }
-            let parent = parent_of(&fs::read_to_string(directory.join("status")).ok()?)?;
+            let status = fs::read_to_string(directory.join("status")).ok()?;
+            if status.lines().any(|line| line.strip_prefix("State:").is_some_and(|state| state.trim_start().starts_with('Z'))) {
+                return None;
+            }
+            let parent = parent_of(&status)?;
             let command = fs::read(directory.join("cmdline"))
                 .map(|bytes| {
                     let parts = bytes.split(|byte| *byte == 0).filter(|part| !part.is_empty());
@@ -333,7 +337,7 @@ mod tests {
         let directory = proc.join(pid.to_string());
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join("comm"), format!("{comm}\n")).unwrap();
-        fs::write(directory.join("status"), format!("Name:\t{comm}\nPPid:\t{parent}\nUid:\t0\t0\t0\t0\n")).unwrap();
+        fs::write(directory.join("status"), format!("Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t{parent}\nUid:\t0\t0\t0\t0\n")).unwrap();
         let mut cmdline = command.join("\0").into_bytes();
         cmdline.push(0);
         fs::write(directory.join("cmdline"), cmdline).unwrap();
@@ -360,6 +364,9 @@ mod tests {
         fake_process(&proc, 300, "sleep", 1, &["sleep", "9"]);
         fake_process(&proc, 400, "otbr-agent-x", 1, &["x"]);
         fs::create_dir_all(proc.join("self")).unwrap();
+        fake_process(&proc, 500, "otbr-agent", 1, &["otbr-agent"]);
+        let status = proc.join("500/status");
+        fs::write(&status, fs::read_to_string(&status).unwrap().replace("S (sleeping)", "Z (zombie)")).unwrap();
         let pids: Vec<u32> = strangers_in(&proc, 77).iter().map(|stranger| stranger.pid).collect();
         assert_eq!(pids, [200]);
         assert!(strangers_in(&proc.join("missing"), 77).is_empty());
