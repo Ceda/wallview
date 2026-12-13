@@ -47,12 +47,12 @@ def main():
     parser.add_argument("--reuse", action="store_true", help="score the canceller output already in --out instead of running it again")
     args = parser.parse_args()
     wake_command = room.command_from_env("WAKE_REPLAY")
-    aec_command = room.command_from_env("AEC_REPLAY")
+    aec_command = None if args.reuse else room.command_from_env("AEC_REPLAY")
     args.out.mkdir(parents=True, exist_ok=True)
 
     for block in args.blocks:
         name, start = block.split(":")
-        stem = str(args.out / f"aec_{name}_{args.preset}")
+        stem = str((args.out / f"aec_{name}_{args.preset}").resolve())
         if not args.reuse:
             run_canceller(aec_command, args, name, float(start), stem)
         info, streams = streams_of(args, name, stem)

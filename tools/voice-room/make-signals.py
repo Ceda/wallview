@@ -83,10 +83,10 @@ def sequence(out, name, clip_paths, distances, gain):
     write(out, name, parts, schedule)
 
 
-def commands(out, gain):
+def commands(out, gain, voice):
     parts, schedule, t = [beep(), np.zeros(RATE)], [], 1.25
     for text in COMMANDS:
-        piece = at(say(COMMAND_VOICE, text), room.DISTANCES["1m"] - gain)
+        piece = at(say(voice, text), room.DISTANCES["1m"] - gain)
         power = np.convolve(piece ** 2, np.ones(480) / 480, "same")
         active = np.nonzero(power > power.max() * 1e-4)[0]
         schedule.append({"kind": "command", "text": text, "start": t + active[0] / RATE, "end": t + active[-1] / RATE})
@@ -95,10 +95,10 @@ def commands(out, gain):
     write(out, "commands", parts, schedule)
 
 
-def babble(out, gain, texts, level_db=-55.0, seconds=420):
+def babble(out, gain, texts, voice_specs, level_db=-55.0, seconds=420):
     lines = [text for _, text in voices.read_texts(texts)]
     streams = []
-    for index, spec in enumerate(BABBLE_VOICES):
+    for index, spec in enumerate(voice_specs):
         chosen = lines[index::2] or lines
         speech = np.concatenate([np.concatenate([say(spec, text), np.zeros(int(0.4 * RATE))]) for text in chosen])
         speech = np.tile(speech, int(seconds * RATE / len(speech)) + 1)[: seconds * RATE]
@@ -118,6 +118,8 @@ def main():
     parser.add_argument("--clips", type=Path, default=Path("clips"), help="wake phrase clips p_*.wav, see make-wake-clips.py")
     parser.add_argument("--out", type=Path, default=Path("signals"))
     parser.add_argument("--texts", type=Path, default=Path(__file__).with_name("speech-texts.txt"))
+    parser.add_argument("--command-voice", default=COMMAND_VOICE, help="'Name locale' of the macOS voice that says the commands")
+    parser.add_argument("--babble-voices", nargs="+", default=BABBLE_VOICES, metavar="'Name locale'", help="macOS voices of the babble, one per speaker")
     parser.add_argument("--gain", type=float, help="microphone dB minus digital dB, from calib.py")
     parser.add_argument("--bed", type=Path, help="audio to loop as a TV-like background (bed.wav), set to --bed-level at the microphone")
     parser.add_argument("--bed-level", type=float, default=-50.5, help="active RMS of the bed at the microphone in dBFS")
@@ -131,8 +133,8 @@ def main():
     sequence(args.out, "seq_music", clip_paths, ["0.3m", "1m", "3m"], args.gain)
     sequence(args.out, "seq_full", clip_paths, ["0.3m", "1m", "3m", "5m"], args.gain)
     sequence(args.out, "seq_noise", clip_paths, ["1m", "3m", "5m"], args.gain)
-    commands(args.out, args.gain)
-    babble(args.out, args.gain, args.texts)
+    commands(args.out, args.gain, args.command_voice)
+    babble(args.out, args.gain, args.texts, args.babble_voices)
     if args.bed:
         bed(args.out, args.gain, args.bed, args.bed_level)
 

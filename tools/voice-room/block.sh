@@ -36,13 +36,33 @@ seconds=$2
 delay=$3
 shift 3
 
+for file in ${loop:+"$loop"} "$@"; do
+	[ -f "$signals_dir/$file" ] || { echo "no such signal: $signals_dir/$file" >&2; exit 2; }
+done
+
 panel() {
-	ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o IPQoS=none "$WALLVIEW_PANEL" "$@"
+	exec ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o IPQoS=none "$WALLVIEW_PANEL" "$@"
 }
 
 now() {
 	python3 -c 'import time; print(time.time())'
 }
+
+rec=""
+rec_pro=""
+play_pid=""
+loop_pid=""
+
+cleanup() {
+	trap - INT TERM EXIT
+	for pid in "$play_pid" "$loop_pid" "$rec" "$rec_pro"; do
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null
+	done
+	wait 2>/dev/null
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 mkdir -p "$rec_dir"
 now > "$rec_dir/$name.t0"
@@ -50,16 +70,24 @@ now > "$rec_dir/$name.t0"
 
 panel "arecord -q -D hw:CARD=PDM,DEV=0 -t raw -f S32_LE -r 16000 -c 4 -F 32000 -B 256000 -d $seconds" > "$rec_dir/$name.pdm.raw" 2> "$rec_dir/$name.pdm.err" &
 rec=$!
+echo "$rec" > "$rec_dir/$name.rec.pid"
 if [ -n "$pro" ]; then
 	panel "arecord -q -D hw:CARD=Pro,DEV=0 -t raw -f S16_LE -r 48000 -c 2 -d $seconds" > "$rec_dir/$name.pro.raw" 2> "$rec_dir/$name.pro.err" &
 	rec_pro=$!
+	echo "$rec_pro" > "$rec_dir/$name.rec-pro.pid"
 fi
 
 sleep "$delay"
 
-loop_pid=""
 if [ -n "$loop" ]; then
-	( while :; do afplay "$signals_dir/$loop"; done ) &
+	(
+		trap 'kill $child 2>/dev/null; exit' TERM
+		while :; do
+			afplay "$signals_dir/$loop" &
+			child=$!
+			wait $child
+		done
+	) &
 	loop_pid=$!
 	echo "$loop_pid" > "$rec_dir/$name.loop.pid"
 	sleep "$loop_lead"
@@ -69,15 +97,23 @@ for file in "$@"; do
 	now >> "$rec_dir/$name.play"
 	echo "$file" >> "$rec_dir/$name.play"
 	afplay "$signals_dir/$file" &
-	echo $! > "$rec_dir/$name.afplay.pid"
-	wait $!
+	play_pid=$!
+	echo "$play_pid" > "$rec_dir/$name.afplay.pid"
+	wait "$play_pid"
+	play_pid=""
 done
 
-wait "$rec"
-[ -n "$pro" ] && wait "$rec_pro"
 if [ -n "$loop_pid" ]; then
-	pkill -P "$loop_pid" afplay
-	kill "$loop_pid"
+	kill "$loop_pid" 2>/dev/null
+	wait "$loop_pid" 2>/dev/null
+	loop_pid=""
+fi
+
+wait "$rec"
+rec=""
+if [ -n "$rec_pro" ]; then
+	wait "$rec_pro"
+	rec_pro=""
 fi
 ls -l "$rec_dir/$name".*.raw | awk '{print $5, $9}'
 cat "$rec_dir/$name".*.err 2>/dev/null | head -3
