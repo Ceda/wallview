@@ -20,6 +20,7 @@ pub const VOICE_FORMAT: Format = Format { rate: SAMPLE_RATE, channels: 1 };
 
 const CAPTURE_DEVICE: &str = "hw:CARD=PDM,DEV=0";
 const PLAYBACK_DEVICE: &str = "plughw:CARD=Pro,DEV=0";
+const PLAYBACK_START_MICROSECONDS: &str = "100000";
 const REAP_POLL: Duration = Duration::from_millis(20);
 const FULL_SCALE: f64 = 32_768.0;
 const LEVEL_BINS: usize = 120;
@@ -404,7 +405,7 @@ pub struct Playback {
 impl Playback {
     pub fn start(speaker: Claim, format: Format, tap: Option<File>, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let mut child = Command::new("aplay")
-            .args(["-q", "-D", PLAYBACK_DEVICE, "-t", "raw", "-f", "S16_LE", "-r", &format.rate.to_string(), "-c", &format.channels.to_string()])
+            .args(["-q", "-D", PLAYBACK_DEVICE, "-t", "raw", "-f", "S16_LE", "-r", &format.rate.to_string(), "-c", &format.channels.to_string(), "-R", PLAYBACK_START_MICROSECONDS])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
