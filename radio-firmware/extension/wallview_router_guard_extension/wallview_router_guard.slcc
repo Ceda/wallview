@@ -12,8 +12,8 @@ requires:
   - name: zigbee_pro_stack
   - name: bootloader_interface
   - name: iostream
-  - name: sleeptimer
-  - name: zigbee_app_framework_common
+  - name: udelay
+  - name: zigbee_system_common
 template_contribution:
   - name: zigbee_af_callback
     value:
