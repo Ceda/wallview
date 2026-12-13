@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::audio::{LevelSummary, CHUNK_SAMPLES, SAMPLE_RATE};
+use super::fillers::Skip;
 use super::microphone::{CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES};
 use super::prelude::Report;
 
@@ -32,6 +33,7 @@ pub enum Stage {
     Cue,
     SpeechEnd,
     Thinking,
+    Filler,
     SttEnd,
     IntentEnd,
     TtsStart,
@@ -41,11 +43,12 @@ pub enum Stage {
     RunEnd,
 }
 
-const STAGES: [(Stage, &str); 11] = [
+const STAGES: [(Stage, &str); 12] = [
     (Stage::RunStart, "run_start"),
     (Stage::Cue, "cue"),
     (Stage::SpeechEnd, "speech_end"),
     (Stage::Thinking, "thinking"),
+    (Stage::Filler, "filler"),
     (Stage::SttEnd, "stt_end"),
     (Stage::IntentEnd, "intent_end"),
     (Stage::TtsStart, "tts_start"),
@@ -214,12 +217,21 @@ impl Run {
         self.record.as_ref().map(|record| record.directory.join(format!("{}.stream.raw", self.id)))
     }
 
+    pub fn set_filler_skip(&mut self, reason: Skip) {
+        if let Some(report) = &self.prelude {
+            report.lock().unwrap().filler_skip = Some(reason);
+        }
+    }
+
     fn settle(&mut self) {
         if let Some(written) = self.first_audio.as_ref().and_then(|first| first.get().copied()) {
             self.mark(Stage::FirstAudio, written);
         }
         if let Some(written) = self.prelude.as_ref().and_then(|report| report.lock().unwrap().first_write) {
             self.mark(Stage::Thinking, written);
+        }
+        if let Some(written) = self.prelude.as_ref().and_then(|report| report.lock().unwrap().filler_written) {
+            self.mark(Stage::Filler, written);
         }
     }
 
@@ -236,7 +248,7 @@ impl Run {
     }
 
     fn stages(&self) -> impl Iterator<Item = &(Stage, &'static str)> + '_ {
-        STAGES.iter().filter(|(stage, _)| *stage != Stage::Thinking || self.marks[index(*stage)].is_some())
+        STAGES.iter().filter(|(stage, _)| !matches!(stage, Stage::Thinking | Stage::Filler) || self.marks[index(*stage)].is_some())
     }
 
     pub fn timing_line(&self) -> String {
@@ -497,6 +509,33 @@ mod tests {
         assert_eq!(record["prelude"]["answer_delay_ms"], 17);
         assert_eq!(record["prelude"]["underruns"], 0);
         assert!(record["prelude"]["ended"].is_null());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_filler_is_timed_and_a_missing_one_gives_its_reason() {
+        let directory = scratch("filler");
+        let origin = Instant::now();
+        let run = |report: Report| {
+            let mut run = Run::start(Trigger::Button, origin, Some(directory.clone()));
+            run.watch_prelude(Arc::new(Mutex::new(report)));
+            run.set_filler_skip(Skip::NoSet);
+            let id = run.id();
+            let line = run.finish();
+            let record: Value = serde_json::from_str(&fs::read_to_string(directory.join(format!("{id}.json"))).unwrap()).unwrap();
+            (line, record)
+        };
+        let (line, record) = run(Report {
+            first_write: Some(origin + Duration::from_millis(2350)),
+            filler: Some(("Moment.".into(), "0123456789abcdef".into())),
+            filler_written: Some(origin + Duration::from_millis(3100)),
+            ..Report::default()
+        });
+        assert!(line.contains(" thinking=2350 filler=3100 stt_end=- "), "{line}");
+        assert_eq!((&record["timing_ms"]["filler"], &record["prelude"]["filler"]), (&json!(3100), &json!("Moment.")));
+        let (line, record) = run(Report::default());
+        assert!(!line.contains("filler"), "{line}");
+        assert_eq!(record["prelude"]["filler_skip"], "no_set");
         fs::remove_dir_all(directory).unwrap();
     }
 

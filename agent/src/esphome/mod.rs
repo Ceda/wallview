@@ -29,6 +29,7 @@ use crate::incidents::{self, Incidents, Message as IncidentMessage, ReplayClaim,
 use crate::tokens::ApiLink;
 use crate::update::outcome::Outcome as UpdateResult;
 use crate::voice;
+use crate::voice::filler_store;
 
 use frame::Connection;
 pub use frame::Sender;
@@ -45,6 +46,7 @@ const ADVERTISEMENT_BATCH: usize = 16;
 const PROXY_PASSIVE_SCAN: u32 = 1;
 const PROXY_RAW_ADVERTISEMENTS: u32 = 1 << 5;
 const SIGN_IN_REQUESTED_EVENT: &str = "esphome.wallview_sign_in_requested";
+const VOICE_FILLERS_WANTED_EVENT: &str = "esphome.wallview_voice_fillers_wanted";
 const UPDATE_RESULT_EVENT: &str = "esphome.wallview_update_result";
 const TIME_REQUEST_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const TIME_REQUEST_RETRY: Duration = Duration::from_secs(30);
@@ -266,6 +268,7 @@ pub fn serve(device: Device, keys: KeyStore, services: Services) {
 struct Subscriptions {
     states: bool,
     actions: bool,
+    fillers_wanted_sent: bool,
     advertisements: Option<Subscription>,
     voice: Option<voice::Session>,
     next_time_request: Option<Instant>,
@@ -319,6 +322,7 @@ fn handle_client(
     let mut session = incidents.session(peer, Instant::now());
     let result = serve_client(connection, &sender, device, keys, key_session, advertisement, services, &mut session, link);
     device.tokens.api_closed(link.id);
+    device.voice.fillers().closed(link.id);
     sender.close();
     let timed_out = sender.write_timed_out()
         || match &result {
@@ -484,6 +488,9 @@ fn serve_client(
                     },
                 )?;
             }
+        }
+        if subscriptions.actions && !std::mem::replace(&mut subscriptions.fillers_wanted_sent, true) {
+            send_message(sender, message_type::HOMEASSISTANT_ACTION_REQUEST, HomeassistantActionRequest { service: VOICE_FILLERS_WANTED_EVENT.into(), is_event: true, ..Default::default() })?;
         }
         let resend = subscriptions.actions && std::mem::take(&mut subscriptions.resend_result);
         if resend || (subscriptions.actions && result_checked != Some(device.update.changes())) {
@@ -750,6 +757,38 @@ fn run_diagnostics(context: &ClientContext, request: &ExecuteServiceRequest, sub
     Ok(())
 }
 
+fn voice_fillers(context: &ClientContext, request: &ExecuteServiceRequest) -> io::Result<()> {
+    let (sender, call_id, with_data) = (context.sender.clone(), request.call_id, request.return_response);
+    if !sender.keyed() {
+        return match call_id {
+            0 => Ok(()),
+            _ => refuse(&sender, call_id, "the filler words need a connection with the panel's API key"),
+        };
+    }
+    let reply: filler_store::Reply = Box::new(move |result| {
+        if let Err(error) = &result {
+            crate::log_notice!("voice: filler words refused: {error}");
+        }
+        if call_id == 0 {
+            return;
+        }
+        let response = service_response(call_id, result.map(|data| if with_data { data } else { Vec::new() }));
+        if let Err(error) = send_message(&sender, message_type::EXECUTE_SERVICE_RESPONSE, response) {
+            crate::log_notice!("voice: filler word answer not sent, closing the connection: {error}");
+            sender.close();
+        }
+    });
+    let text = |index: usize| request.args.get(index).map_or("", |argument| argument.string.as_str());
+    let number = |index: usize| request.args.get(index).map_or(-1, |argument| argument.int);
+    let fillers = context.device.voice.fillers();
+    match request.key {
+        entities::VOICE_FILLERS_USE => fillers.use_keys(context.link.id, text(0), text(1), request.args.get(2).is_some_and(|argument| argument.bool), reply),
+        entities::VOICE_FILLERS_PUT => fillers.put(filler_store::parse_put(text(0), number(1), number(2), text(3), text(4), text(5)), reply),
+        _ => fillers.commit(filler_store::parse_commit(text(0), number(1), text(2), text(3)), reply),
+    }
+    Ok(())
+}
+
 fn start_replay(sender: &Sender, incidents: &Incidents, claimed: ReplayClaim) {
     let (sender, incidents) = (sender.clone(), incidents.clone());
     thread::spawn(move || {
@@ -799,6 +838,7 @@ fn execute_service(context: &ClientContext, data: &[u8], subscriptions: &mut Sub
     };
     match request.key {
         entities::DIAGNOSTICS => run_diagnostics(context, &request, subscriptions),
+        entities::VOICE_FILLERS_USE | entities::VOICE_FILLERS_PUT | entities::VOICE_FILLERS_COMMIT => voice_fillers(context, &request),
         entities::REPLAY_INCIDENTS => replay_incidents(context, &request, subscriptions, session),
         _ => {
             entities::handle_service(context.device, &request, context.link);

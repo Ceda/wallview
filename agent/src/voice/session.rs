@@ -21,6 +21,7 @@ use crate::sound::SPEAKER_HOLD_OFF;
 
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
+use super::fillers::{FillerRun, Skip};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
@@ -51,6 +52,7 @@ const EVENT_STT_VAD_START: i32 = 11;
 const EVENT_STT_VAD_END: i32 = 12;
 const EVENT_TTS_STREAM_START: i32 = 98;
 const EVENT_TTS_STREAM_END: i32 = 99;
+const EVENT_INTENT_PROGRESS: i32 = 100;
 const TIMER_FINISHED: i32 = 3;
 
 enum Inbound {
@@ -336,6 +338,8 @@ struct Worker {
     pending_wake: Option<PendingWake>,
     counted_run: Option<CountedRun>,
     conversation_wake_word: String,
+    second_voice: bool,
+    filler: FillerRun,
     levels: Levels,
     speech: SpeechDetector,
     levels_stage: Option<&'static str>,
@@ -389,6 +393,8 @@ impl Worker {
             pending_wake: None,
             counted_run: None,
             conversation_wake_word: String::new(),
+            second_voice: false,
+            filler: FillerRun::default(),
             levels: Levels::new(),
             speech: SpeechDetector::new(),
             levels_stage: None,
@@ -482,6 +488,7 @@ impl Worker {
             actions.extend(self.pipeline.tick(now, mode));
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
+            self.play_due_filler(now);
             if !self.device.voice.thinking_sound() {
                 self.fade_prelude(Ended::SwitchedOff);
             }
@@ -559,11 +566,16 @@ impl Worker {
 
     fn begin_run(&mut self, trigger: Trigger, origin: Instant) {
         self.finish_run();
+        let previous = std::mem::take(&mut self.filler);
+        if trigger == Trigger::Continue && previous.played {
+            self.filler.block();
+        }
         self.run = Some(Run::start(trigger, origin, measure::test_directory()));
     }
 
     fn finish_run(&mut self) {
-        if let Some(run) = self.run.take() {
+        if let Some(mut run) = self.run.take() {
+            run.set_filler_skip(self.filler.skip_reason());
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
@@ -577,7 +589,29 @@ impl Worker {
         }
     }
 
+    fn play_due_filler(&mut self, now: Instant) {
+        if self.run.is_none() {
+            return;
+        }
+        let Some(request) = self.filler.take_due(now).map(str::to_string) else {
+            return;
+        };
+        let voice = &self.device.voice;
+        if !voice.filler_words() || !voice.thinking_sound() {
+            return self.filler.skip(Skip::Off);
+        }
+        let Some(playback) = self.playback.as_ref().filter(|playback| playback.preluding()) else {
+            return self.filler.skip(Skip::Blocked);
+        };
+        let Some(pick) = voice.fillers().pick(self.second_voice, &request) else {
+            return self.filler.skip(Skip::NoSet);
+        };
+        playback.play_filler(pick.text, pick.key, pick.samples);
+        self.filler.played = true;
+    }
+
     fn fail_run(&mut self, code: &str) {
+        self.filler.block();
         if let Some(run) = &mut self.run {
             run.fail(code);
         }
@@ -595,6 +629,9 @@ impl Worker {
         };
         let run_id = run.id();
         let mut spoken = false;
+        if matches!(response.event_type, EVENT_ERROR | EVENT_RUN_END | EVENT_INTENT_END | EVENT_INTENT_PROGRESS | EVENT_TTS_START | EVENT_TTS_END) {
+            self.filler.block();
+        }
         match response.event_type {
             EVENT_ERROR => run.fail(&event_value(response, "code")),
             EVENT_RUN_START => run.mark(Stage::RunStart, now),
@@ -602,6 +639,7 @@ impl Worker {
                 run.mark(Stage::SttEnd, now);
                 let text = event_value(response, "text");
                 spoken = !text.trim().is_empty();
+                self.filler.stt_ended(now, text.clone());
                 run.set_stt_text(text);
             }
             EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),
@@ -793,6 +831,7 @@ impl Worker {
             message_type::VOICE_ASSISTANT_AUDIO => {
                 if let (Ok(audio), Some(playback), true) = (VoiceAssistantAudio::decode(data), &self.playback, self.playback_answer) {
                     if !audio.data.is_empty() {
+                        self.filler.block();
                         self.last_answer_audio = now;
                         self.playing_until = self.playing_until.max(now) + audio::duration(audio.data.len());
                         playback.write(audio.data);
@@ -1192,11 +1231,13 @@ impl Worker {
                         (Some(wake), _) => {
                             self.conversation_wake_word = wake.phrase.clone();
                             wake_word_phrase = wake.phrase;
+                            self.second_voice = self.device.voice.wake_words().get(1) == Some(&wake.id);
                             woken_by = Some(wake.id);
                             (Trigger::PanelWakeWord, wake.heard)
                         }
                         (None, Some(press)) => {
                             self.conversation_wake_word.clear();
+                            self.second_voice = false;
                             (Trigger::Button, press)
                         }
                         (None, None) => {
@@ -1211,10 +1252,12 @@ impl Worker {
                     self.counted_run = CountedRun::begin(woken_by, self.run.as_ref().map(Run::id), self.listener.as_ref());
                 } else {
                     self.finish_run();
+                    self.second_voice = false;
                 }
                 self.request(true, flags, conversation_id, wake_word_phrase)
             }
             Action::Stop => {
+                self.filler.block();
                 self.pending_cue = false;
                 self.cue_after_chime = false;
                 self.fade_prelude(Ended::RunEnd);
@@ -1285,6 +1328,7 @@ impl Worker {
                 Ok(())
             }
             Action::AnswerFinished => {
+                self.filler.block();
                 self.fade_prelude(Ended::RunEnd);
                 let finished = VoiceAssistantAnnounceFinished { success: true };
                 self.sender.send(message_type::VOICE_ASSISTANT_ANNOUNCE_FINISHED, &finished.encode_to_vec())
