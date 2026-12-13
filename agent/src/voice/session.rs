@@ -127,7 +127,9 @@ impl Inbox {
                 }
             }
             Inbound::Microphone(..) => {
-                self.queued.microphone.fetch_sub(1, Ordering::SeqCst);
+                if self.queued.microphone.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.queued.microphone_dropped.store(false, Ordering::SeqCst);
+                }
             }
             Inbound::MicrophoneEnded(_) | Inbound::PlaybackFinished(..) => {}
         }
@@ -1537,6 +1539,7 @@ mod tests {
         for message in &received {
             inbox.taken(message);
         }
+        assert!(!inbox.queued.microphone_dropped.load(Ordering::SeqCst));
         assert!(inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
         assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
         drop(messages);

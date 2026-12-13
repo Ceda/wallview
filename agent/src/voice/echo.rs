@@ -20,7 +20,7 @@ const DECIMATOR_HZ: f64 = 7600.0;
 const DECIMATOR_BETA: f64 = 7.0;
 const ALIGNMENT_MARGIN: usize = 256;
 const FIFO_LIMIT: usize = 4096;
-const LINEAR_QUEUE_LIMIT: usize = 1750;
+pub const LINEAR_QUEUE_LIMIT: usize = 1000;
 const LINEAR_QUEUE_HOLD: usize = 16_000;
 const NOTICE_INTERVAL_SAMPLES: u64 = 60 * 16_000;
 const REFERENCE_LIMIT: usize = 2 * (FIFO_LIMIT + ALIGNMENT_MARGIN);
@@ -130,10 +130,10 @@ pub fn read_reference(mut stdout: impl Read, mut conditioner: ReferenceCondition
     loopback.lock().unwrap().ended = true;
 }
 
-pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, print: bool) -> std::io::Result<JoinHandle<()>> {
+pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, print: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name(name.into()).spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if print {
+            if print.load(Ordering::SeqCst) {
                 eprintln!("{line}");
             }
             if line.contains("overrun") {
@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_only_path_realigns_after_one_second_above_1750_queued_samples_and_a_suppressing_path_at_4096() {
+    fn a_linear_only_path_realigns_after_one_second_above_the_wake_entry_lag_and_a_suppressing_path_at_4096() {
         let run = |linear_only: bool, pushes: usize| {
             let loopback = SharedLoopback::default();
             let mut path = if linear_only { EchoPath::linear_only(loopback.clone(), Vec::new()) } else { EchoPath::new(Preset::Balanced, loopback.clone(), Vec::new()) };
@@ -442,8 +442,53 @@ mod tests {
             path.resyncs()
         };
         assert_eq!(run(true, 12), 0);
-        assert_eq!(run(true, 40), 1);
+        assert_eq!(run(true, 33), 0);
+        assert_eq!(run(true, 34), 1);
         assert_eq!(run(false, 12), 1);
+    }
+
+    fn supplied(supply: impl Fn(usize) -> usize, pushes: usize) -> Vec<(usize, usize)> {
+        let loopback = SharedLoopback::default();
+        let mut path = EchoPath::linear_only(loopback.clone(), Vec::new());
+        feed(&loopback, 1);
+        let (mut above, mut realigned) = (0, Vec::new());
+        for push in 0..pushes {
+            above = if path.queued() > LINEAR_QUEUE_LIMIT { above + 1 } else { 0 };
+            let before = path.resyncs();
+            path.push(&[0.0; 512]);
+            if path.resyncs() != before {
+                realigned.push((push, above));
+            }
+            if supply(push) > 0 {
+                feed(&loopback, supply(push));
+            }
+        }
+        realigned
+    }
+
+    #[test]
+    fn a_lag_parked_between_the_entry_and_the_old_limit_is_realigned_after_one_second() {
+        let parked = |push: usize| if push == 0 { 0 } else { 512 };
+        assert_eq!(supplied(parked, 33), vec![]);
+        assert_eq!(supplied(parked, 120), vec![(33, 32)]);
+    }
+
+    #[test]
+    fn a_dip_below_the_threshold_restarts_the_count_of_the_second() {
+        let dipping = |push: usize| match push {
+            0 | 21 => 0,
+            20 => 1024,
+            _ => 512,
+        };
+        let realigned = supplied(dipping, 120);
+        assert_eq!(realigned.len(), 1, "{realigned:?}");
+        assert_eq!(realigned[0].1, 32);
+        assert!(realigned[0].0 > 50, "{realigned:?}");
+    }
+
+    #[test]
+    fn the_realign_threshold_of_the_wake_only_path_is_the_wake_feed_entry_lag() {
+        assert_eq!(LINEAR_QUEUE_LIMIT, 1000);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use super::aec::Preset;
-use super::echo::{Echo, EchoPath, SharedLoopback};
+use super::echo::{self, Echo, EchoPath, SharedLoopback};
 use crate::media::{Biquad, Limiter};
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -21,7 +21,7 @@ const FULL_SCALE: f64 = 32_768.0;
 pub const WAKE_GAIN_DB: i32 = 24;
 const WAKE_HOLD_SAMPLES: usize = SAMPLE_RATE as usize;
 const WAKE_LAG_LIMIT: usize = SAMPLE_RATE as usize / 8;
-const WAKE_LAG_ENTER: usize = WAKE_LAG_LIMIT / 2;
+const WAKE_LAG_ENTER: usize = echo::LINEAR_QUEUE_LIMIT;
 const WAKE_REPORT_SAMPLES: usize = 60 * SAMPLE_RATE as usize;
 const WAKE_FADE_SAMPLES: usize = 128;
 
@@ -94,6 +94,13 @@ impl WakeFeed {
         self.linear_end = self.end();
         self.lagging = true;
         self.release();
+        self.forget();
+    }
+
+    fn forget(&mut self) {
+        self.deaf = 0;
+        self.lost = 0;
+        self.since_report = 0;
     }
 
     fn trim(&mut self) {
@@ -464,6 +471,7 @@ impl Conditioner {
         if let Some(feed) = &mut self.wake_feed {
             if ended {
                 feed.release();
+                feed.forget();
             }
             let (arrived, active) = match &linear {
                 Some((start, samples, active)) => (Some((*start, samples.as_slice())), *active && !ended),
@@ -471,7 +479,7 @@ impl Conditioner {
             };
             let heard = feed.advance(arrived, active);
             if let Some((deaf, lost)) = feed.take_report() {
-                crate::log_notice!("voice: while the speaker played, the wake word heard the plain microphone for {:.1} s of the last minute because the echo canceller lagged by more than 125 ms ({lost} times)", deaf as f64 / f64::from(SAMPLE_RATE));
+                crate::log_notice!("voice: while the speaker played, the wake word heard the plain microphone for {:.1} s of the last minute because the echo canceller's output lagged by more than 125 ms and had not come back under 62 ms ({lost} times)", deaf as f64 / f64::from(SAMPLE_RATE));
             }
             self.emit_wake(heard);
         }
@@ -899,6 +907,28 @@ mod tests {
     }
 
     #[test]
+    fn the_wake_feed_entry_lag_is_the_realign_threshold_of_the_wake_only_canceller() {
+        assert_eq!(WAKE_LAG_ENTER, echo::LINEAR_QUEUE_LIMIT);
+    }
+
+    #[test]
+    fn the_wake_feed_forgets_the_deaf_time_when_the_loopback_is_gone() {
+        let mut feed = WakeFeed::new();
+        let mut linear_end = 0u64;
+        for push in 0..64u64 {
+            feed_plain(&mut feed, push * 512..(push + 1) * 512);
+            let end = ((push + 1) * 512).saturating_sub(WAKE_LAG_LIMIT as u64 + 300) / 128 * 128;
+            let linear = marked(linear_end..end, 0.5);
+            step(&mut feed, Some((linear_end, &linear)), true);
+            linear_end = end;
+        }
+        assert!(feed.deaf > 0);
+        feed.forget();
+        assert_eq!((feed.deaf, feed.lost, feed.since_report), (0, 0, 0));
+        assert_eq!(feed.take_report(), None);
+    }
+
+    #[test]
     fn the_wake_feed_counts_the_time_it_hears_the_plain_microphone_while_the_reference_plays() {
         let mut feed = WakeFeed::new();
         let mut linear_end = 0u64;
@@ -912,7 +942,8 @@ mod tests {
             reports.extend(feed.take_report());
         }
         assert_eq!(reports.len(), 2);
-        assert!(reports.iter().all(|&(deaf, lost)| deaf > WAKE_REPORT_SAMPLES - 4096 && lost <= 1));
+        assert!(reports.iter().all(|&(deaf, _)| deaf > WAKE_REPORT_SAMPLES - 4096));
+        assert_eq!(reports.iter().map(|&(_, lost)| lost).collect::<Vec<_>>(), [1, 0]);
         let mut quiet = WakeFeed::new();
         for push in 0..(WAKE_REPORT_SAMPLES / 512 + 1) as u64 {
             feed_plain(&mut quiet, push * 512..(push + 1) * 512);
