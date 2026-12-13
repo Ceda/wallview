@@ -64,7 +64,11 @@ pub fn guard_in(text: &str) -> Option<String> {
 }
 
 pub fn note_guard(line: &str) -> bool {
-    let mut last = LAST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    note_guard_after(&LAST_GUARD, line)
+}
+
+fn note_guard_after(last: &Mutex<String>, line: &str) -> bool {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if *last == line {
         return false;
     }
@@ -99,9 +103,9 @@ impl Status {
         match code {
             0x00 => Some(Status::NoNetwork),
             0x01 => Some(Status::Joining),
-            0x02 => Some(Status::Joined),
+            0x02 | 0x04 | 0x05 => Some(Status::Joined),
             0x03 => Some(Status::NoParent),
-            0x04 => Some(Status::Leaving),
+            0x06 => Some(Status::Leaving),
             _ => None,
         }
     }
@@ -451,8 +455,10 @@ mod tests {
         assert_eq!(text(0x01), "Joining…");
         assert_eq!(text(0x02), "Joined: channel 11, PAN 0x0001, node 0x0002");
         assert_eq!(text(0x03), "Joined: channel 11, PAN 0x0001, node 0x0002, no parent");
-        assert_eq!(text(0x04), "Leaving…");
-        assert_eq!(text(0x05), "");
+        assert_eq!(text(0x04), "Joined: channel 11, PAN 0x0001, node 0x0002");
+        assert_eq!(text(0x05), "Joined: channel 11, PAN 0x0001, node 0x0002");
+        assert_eq!(text(0x06), "Leaving…");
+        assert_eq!(text(0x07), "");
         let network = network_after(&["chan [11]", "network state [02]", "network state [00]"]);
         assert!(!network.joined() && network.known());
         assert_eq!(Network::default().text(), "");
@@ -485,9 +491,10 @@ mod tests {
         let line = "wallview-guard family=80 swcapa0=00000002 swcapa1=00000001 boots=42";
         assert_eq!(guard_in(&format!("zigbee_router>{line}")), Some(line.into()));
         assert_eq!(guard_in("nothing here"), None);
-        assert!(note_guard(line));
-        assert!(!note_guard(line));
-        assert!(note_guard("wallview-guard family=80 swcapa0=00000002 swcapa1=00000001 boots=43"));
+        let last = Mutex::new(String::new());
+        assert!(note_guard_after(&last, line));
+        assert!(!note_guard_after(&last, line));
+        assert!(note_guard_after(&last, "wallview-guard family=80 swcapa0=00000002 swcapa1=00000001 boots=43"));
     }
 
     #[test]

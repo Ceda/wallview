@@ -936,6 +936,7 @@ fn a_leave_that_does_not_complete_is_reported() {
     radio.leave_network();
     assert!(until(|| radio.state().last_error.contains("still on its network")), "{}", radio.state().last_error);
     assert_eq!(radio.state().leave_failure, "");
+    assert!(!radio.state().last_error.contains("mode was not changed"), "{}", radio.state().last_error);
     assert!(until(|| radio.zigbee_network().starts_with("Joined")));
     stop_router(&radio, handle);
 
@@ -999,25 +1000,17 @@ fn off_without_a_running_router_firmware_needs_no_leave() {
 fn a_flash_from_a_router_leaves_its_network_first() {
     let radio = router_radio();
     let router = Running::Router("9.1.1.2 GA".into());
-    for job in [super::Job::Switch(Mode::ZigbeeCoordinator), super::Job::Switch(Mode::Thread), super::Job::Update, super::Job::Resume(Firmware::ZigbeeNcp, Mode::ZigbeeCoordinator)] {
-        let mut chip = router_chip();
-        chip.join_network();
-        assert_eq!(radio.leave_before_flash(&mut chip, &router, job), Ok(()), "{job:?}");
-        assert!(!chip.network_joined(), "{job:?}");
-        assert!(!chip.commands.iter().any(|command| command.contains("reset")), "{:?}", chip.commands);
-    }
-    for job in [super::Job::Switch(Mode::ZigbeeRouter), super::Job::Resume(Firmware::ZigbeeRouter, Mode::ZigbeeRouter)] {
-        let mut chip = router_chip();
-        chip.join_network();
-        assert_eq!(radio.leave_before_flash(&mut chip, &router, job), Ok(()));
-        assert!(chip.network_joined(), "{job:?}");
-    }
     let mut chip = router_chip();
     chip.join_network();
-    assert_eq!(radio.leave_before_flash(&mut chip, &Running::Ezsp(ncp_info(None)), super::Job::Update), Ok(()));
+    assert_eq!(radio.leave_before_flash(&mut chip, &router), Ok(()));
+    assert!(!chip.network_joined());
+    assert!(!chip.commands.iter().any(|command| command.contains("reset")), "{:?}", chip.commands);
+    let mut chip = router_chip();
+    chip.join_network();
+    assert_eq!(radio.leave_before_flash(&mut chip, &Running::Ezsp(ncp_info(None))), Ok(()));
     assert!(chip.network_joined());
     let mut unjoined = router_chip();
-    assert_eq!(radio.leave_before_flash(&mut unjoined, &router, super::Job::Switch(Mode::ZigbeeCoordinator)), Ok(()));
+    assert_eq!(radio.leave_before_flash(&mut unjoined, &router), Ok(()));
     assert!(!unjoined.commands.contains(&"network leave".to_string()));
 }
 
@@ -1033,7 +1026,7 @@ fn a_flash_from_a_router_is_refused_when_the_leave_does_not_complete() {
             1 => chip.faults.leave_refused = true,
             _ => chip.faults.info_silent = true,
         }
-        let error = radio.leave_before_flash(&mut chip, &router, super::Job::Switch(Mode::ZigbeeCoordinator)).unwrap_err();
+        let error = radio.leave_before_flash(&mut chip, &router).unwrap_err();
         assert!(error.contains("did not leave its network") && error.contains("firmware was not changed"), "{fault}: {error}");
         assert!(until(|| radio.status().contains("firmware was not changed")), "{}", radio.status());
         assert!(chip.network_joined() || fault == 2);

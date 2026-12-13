@@ -783,7 +783,8 @@ impl Radio {
                 }
             }
             Err(reason) => {
-                let message = format!("The Zigbee router did not leave its network ({reason}), so the radio mode was not changed.");
+                let outcome = if then.is_some() { ", so the radio mode was not changed" } else { "" };
+                let message = format!("The Zigbee router did not leave its network ({reason}){outcome}.");
                 crate::log_warning!("radio: {message}");
                 let mut state = self.state();
                 if then.is_some() {
@@ -796,13 +797,8 @@ impl Radio {
         }
     }
 
-    fn leave_before_flash(&self, link: &mut dyn link::Link, running: &Running, job: Job) -> Result<(), String> {
-        let flashes_away = match job {
-            Job::Switch(mode) => mode.needs() != Some(Firmware::ZigbeeRouter),
-            Job::Resume(firmware, _) => firmware != Firmware::ZigbeeRouter,
-            Job::Update => true,
-        };
-        if running.firmware() != Some(Firmware::ZigbeeRouter) || !flashes_away {
+    fn leave_before_flash(&self, link: &mut dyn link::Link, running: &Running) -> Result<(), String> {
+        if running.firmware() != Some(Firmware::ZigbeeRouter) {
             return Ok(());
         }
         self.state().leave_failure.clear();
@@ -1040,7 +1036,6 @@ impl Radio {
             let hint = radio.state().running.as_ref().and_then(Running::firmware);
             let running = flasher::probe(&mut serial, hint).map_err(|error| format!("radio UART: {error}"))?;
             radio.set_running(Some(running.clone()));
-            radio.leave_before_flash(&mut serial, &running, job)?;
             match job {
                 Job::Switch(mode) => {
                     let firmware = mode.needs().ok_or("this mode needs no radio firmware")?;
@@ -1100,6 +1095,7 @@ impl Radio {
             .and_then(|firmware| self.image(firmware))
             .or_else(|| self.image(Firmware::ZigbeeNcp))
             .and_then(|fallback| Radio::payload(fallback).ok());
+        self.leave_before_flash(serial, running)?;
         self.state().guard_line.clear();
         self.record_flash(image.firmware, mode)?;
         crate::log_notice!("radio: installing {} ({}) over {}", target.name, image.sha256, running.describe());
