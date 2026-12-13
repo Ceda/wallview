@@ -1,6 +1,7 @@
 mod aec;
 mod announce;
 mod audio;
+mod custom;
 mod echo;
 mod listener;
 mod measure;
@@ -257,13 +258,8 @@ fn format_settings(settings: &Settings) -> String {
     )
 }
 
-fn prepare_restored_sounds(set: SoundSet) {
-    if set == SoundSet::Classic {
-        return;
-    }
-    if let Err(error) = thread::Builder::new().name("voice-sounds".into()).spawn(move || sounds::prepare(set)) {
-        crate::log_warning!("voice: cannot render the sound set, the Classic sounds play: {error}");
-    }
+pub fn sound_set_labels() -> Vec<String> {
+    SoundSet::listed(sounds::custom_valid()).into_iter().map(|set| set.label().to_string()).collect()
 }
 
 fn parse_mute(read: io::Result<String>) -> bool {
@@ -314,8 +310,22 @@ pub struct Voice {
 
 impl Voice {
     pub fn load() -> Self {
+        let voice = Voice::open();
+        voice.follow_sounds();
+        voice
+    }
+
+    fn follow_sounds(&self) {
+        let voice = self.clone();
+        let restored = self.stored_sound_set();
+        let spawned = thread::Builder::new().name("voice-sounds".into()).spawn(move || sounds::follow_custom_directory(restored, move || voice.stored_sound_set() == SoundSet::Custom));
+        if let Err(error) = spawned {
+            crate::log_warning!("voice: cannot prepare the sound sets, the Classic sounds play: {error}");
+        }
+    }
+
+    fn open() -> Self {
         let settings = fs::read_to_string(SETTINGS_FILE).map_or_else(|_| Settings::default(), |text| parse_settings(&text));
-        prepare_restored_sounds(settings.sound_set);
         if !storage::ready() {
             crate::log_notice!("voice: the microphone counts as muted until storage is ready");
             let voice = Voice::new(settings, true, MuteFile::Unread);
@@ -508,12 +518,20 @@ impl Voice {
         self.shared.settings.lock().unwrap().wake_sensitivity
     }
 
-    pub fn sound_set(&self) -> SoundSet {
+    fn stored_sound_set(&self) -> SoundSet {
         self.shared.settings.lock().unwrap().sound_set
+    }
+
+    pub fn sound_set(&self) -> SoundSet {
+        self.stored_sound_set().resolved(sounds::custom_valid())
     }
 
     pub fn choose_sound_set(&self, set: SoundSet) {
         sounds::prepare(set);
+        if set == SoundSet::Custom && !sounds::custom_valid() {
+            crate::log_notice!("voice: the Custom sound set was not chosen, it has no valid files");
+            return;
+        }
         self.update(|settings| settings.sound_set = set);
         self.shared.previews.fetch_add(1, Ordering::SeqCst);
     }
@@ -907,6 +925,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_custom_set_without_files_reads_as_classic_and_stays_stored() {
+        let voice = Voice::new(Settings { sound_set: SoundSet::Custom, ..Settings::default() }, false, MuteFile::Read);
+        assert_eq!(voice.stored_sound_set(), SoundSet::Custom);
+        assert_eq!(voice.sound_set(), SoundSet::Classic);
+        assert!(format_settings(&voice.shared.settings.lock().unwrap()).contains("\nsound-set=custom\n"));
+        assert!(!sound_set_labels().contains(&"Custom".to_string()));
+    }
+
+    #[test]
+    fn choosing_custom_without_files_changes_nothing() {
+        let voice = Voice::new(Settings { sound_set: SoundSet::Wood, ..Settings::default() }, false, MuteFile::Read);
+        let previews = voice.preview_requests();
+        voice.choose_sound_set(SoundSet::Custom);
+        assert_eq!(voice.sound_set(), SoundSet::Wood);
+        assert_eq!(voice.preview_requests(), previews);
+    }
+
+    #[test]
     fn unsaved_settings_show_in_the_status_after_the_mute() {
         let voice = Voice::unmuted();
         voice.shared.settings_unsaved.store(true, Ordering::SeqCst);
@@ -942,6 +978,8 @@ mod tests {
             assert_eq!(parse_settings(&format_settings(&settings)).sound_set, set);
             assert_eq!(parse_settings(&format!("sound-set={}\n", set.as_str())).sound_set, set);
         }
+        assert_eq!(parse_settings("sound-set=custom\n").sound_set, SoundSet::Custom);
+        assert!(format_settings(&Settings { sound_set: SoundSet::Custom, ..Settings::default() }).contains("\nsound-set=custom\n"));
     }
 
     #[test]
