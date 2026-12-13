@@ -135,6 +135,7 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 				<button class="run" data-run="timer">Timer</button>
 				<button class="run" data-run="listentimer">Listen during a timer</button>
 				<button class="run" data-run="mutedtimer">Muted press during a timer</button>
+				<button class="run" data-run="refusewoken">Refusal after a run that woke the panel</button>
 				<button class="run" data-run="unreachable">HA unreachable</button>
 				<button class="run" data-run="muted">Microphone muted</button>
 				<button class="run" data-run="off">Voice off</button>
@@ -247,7 +248,7 @@ const EYE_SPRING = { w: 20, z: 0.9 };
 const SACCADE = { first: 250, dart: 160, holds: [900, 800, 1000, 850], dx: 21, lag: 16 };
 const BREATH = { amount: 0.02, period: 3600 };
 const BAND = { rest: 0.45, listening: 0.6, speaking: 0.3 };
-const FILLER = { at: 400, rise: -10.5, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
+const FILLER = { at: 400, event: 20, rise: -10.5, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
 
 const query = new URLSearchParams(location.search);
 let seed = (parseInt(query.get("seed") ?? "1", 10) >>> 0) || 1;
@@ -364,6 +365,9 @@ let fillerPlayedLast = false;
 let fillerBlocked = false;
 let sacDir = 1;
 let thinkingAt = 0;
+let pendingReturn = null;
+let returnDue = null;
+let refusing = false;
 let heard = null;
 let state = "hidden";
 let shownAt = 0;
@@ -391,6 +395,7 @@ const SLEEP_NAME = { clock: "the clock", black: "black", off: "display off" };
 function applySleep(s) {
 	clearTimeout(darkTimer);
 	darkTimer = null;
+	pendingReturn = null;
 	sleepNow = s;
 	dash.classList.toggle("off", s === "black" || s === "off");
 	sleepClock.classList.toggle("show", s === "clock");
@@ -467,8 +472,15 @@ function showOverlay(opening) {
 	const fromLeave = state === "leaving";
 	if (fromLeave) Object.keys(params).forEach(n => jump(n, value(n, now)));
 	else {
-		wokeFrom = sleepNow === "none" ? null : sleepNow;
-		startedDark = wokeFrom === "black" || wokeFrom === "off";
+		startedDark = sleepNow === "black" || sleepNow === "off";
+		if (refusing && pendingReturn && darkTimer) {
+			wokeFrom = pendingReturn.back;
+			returnDue = pendingReturn.due;
+		} else {
+			wokeFrom = sleepNow === "none" ? null : sleepNow;
+			returnDue = null;
+		}
+		pendingReturn = null;
 		clearTimeout(darkTimer);
 		sleepNow = "none";
 		screenEl.classList.remove("clock-dim");
@@ -683,7 +695,10 @@ function leave() {
 		if (!wokeFrom) return;
 		const back = wokeFrom;
 		wokeFrom = null;
-		const left = 10000 - (performance.now() - (facts.ended_at ?? performance.now()));
+		const due = returnDue ?? (facts.ended_at ?? performance.now()) + 10000;
+		returnDue = null;
+		const left = due - performance.now();
+		pendingReturn = { back, due };
 		darkTimer = setTimeout(() => {
 			if (state !== "hidden") return;
 			applySleep(back);
@@ -722,13 +737,18 @@ function refuse(o, hold) {
 		return;
 	}
 	if (state !== "hidden" && state !== "leaving") {
-		if (!SILENT.has(o) && state !== "timer") sound("error tone", 600);
+		if (!SILENT.has(o)) {
+			if (state === "timer") later(Math.max(0, since.timer + 3100 - performance.now()), () => sound("error tone, after the chime", 600));
+			else sound("error tone", 600);
+		}
 		refusal = { chip: chipSpec(o2[1], o2[2], o2[3]), until: performance.now() + 2000 };
 		wordsUntil = 0;
 		note("Refused while a run shows (" + o + "): only the chip changes for 2 s; the run's pose, outcome and microphone stay.");
 		return;
 	}
+	refusing = true;
 	showEnd(o, hold);
+	refusing = false;
 }
 function outcome(o, hold) {
 	facts.outcome = o;
@@ -782,7 +802,7 @@ function fillerWord(dur) {
 	const g = motionMode() === "full" ? value("glance", now) : 0;
 	fillerFrozen = [gazeX(now, -1) * g, gazeX(now, 1) * g];
 	if (el > 0) sacDir = -Math.sign(saccadeTarget(el)) * sacDir;
-	filler = { start: now + LEVEL.lead, end: now + LEVEL.lead + dur };
+	filler = { start: now + FILLER.event, end: now + FILLER.event + dur };
 	fillerPlayedLast = true;
 	speaker = "filler word; the thinking sound ducks to silence in 80 ms";
 	jump("glance", 0);
@@ -792,7 +812,7 @@ function fillerWord(dur) {
 	set("squint", FILLER.squint, 200);
 	set("asym", 0, 200);
 	set("fillerBob", 1, 160);
-	thinkTimers.push(setTimeout(() => { if (state === "thinking") speaker = "silence after the filler word"; }, LEVEL.lead + dur));
+	thinkTimers.push(setTimeout(() => { if (state === "thinking") speaker = "silence after the filler word"; }, FILLER.event + dur));
 	thinkTimers.push(setTimeout(() => {
 		if (state !== "thinking") return;
 		speaker = "thinking sound, back over 200 ms";
@@ -802,10 +822,10 @@ function fillerWord(dur) {
 		set("fillerBob", 0, 200);
 		since.thinking = performance.now();
 		jump("glance", 1);
-	}, LEVEL.lead + dur + FILLER.quiet));
+	}, FILLER.event + dur + FILLER.quiet));
 	note("Filler word " + FILLER.at + " ms after STT_END: the eyes centre and nod along with it, then go back to thinking.");
 }
-function fillerAfter(sttEnd, dur) { later(sttEnd + FILLER.at - LEVEL.lead, () => fillerWord(dur)); }
+function fillerAfter(sttEnd, dur) { later(sttEnd + FILLER.at - FILLER.event, () => fillerWord(dur)); }
 
 const RUNS = {
 	conversation() {
@@ -911,6 +931,11 @@ const RUNS = {
 		later(5200, () => enter("speaking"));
 		later(7400, () => outcome("ok", 500));
 	},
+	refusewoken() {
+		applySleep("black");
+		RUNS.conversation();
+		later(9500, () => { facts.muted = true; refuse("refused:muted", 2500); note("A press refused in the 10 s after a run that woke the panel: it shows, and the return to black still counts from the run's end."); });
+	},
 	mutedtimer() {
 		newRun();
 		later(0, () => enter("timer"));
@@ -967,7 +992,7 @@ function note(text) { logText = text; }
 screenEl.addEventListener("pointerdown", e => {
 	if (state === "hidden") {
 		if (sleepNow !== "none") { applySleep("none"); note("A touch woke the panel."); }
-		else if (darkTimer) { clearTimeout(darkTimer); darkTimer = null; note("A touch: the normal idle timer runs again."); }
+		else if (darkTimer) { clearTimeout(darkTimer); darkTimer = null; pendingReturn = null; note("A touch: the normal idle timer runs again."); }
 		return;
 	}
 	e.preventDefault();
