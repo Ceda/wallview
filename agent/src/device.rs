@@ -341,8 +341,13 @@ impl Device {
     }
 
     pub fn illuminance(&self) -> Option<f64> {
+        self.illuminance_reading().map(|(lux, _)| lux)
+    }
+
+    pub fn illuminance_reading(&self) -> Option<(f64, f64)> {
         let sensor = self.light_sensor.as_ref()?;
-        Some(read_number(sensor.join("in_illuminance_raw"))? * self.illuminance_step()?)
+        let step = self.illuminance_step()?;
+        Some((read_number(sensor.join("in_illuminance_raw"))? * step, step))
     }
 
     pub fn illuminance_step(&self) -> Option<f64> {
