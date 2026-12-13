@@ -30,7 +30,7 @@ while True:
     frames = bytearray()
     for _ in range(512):
         sample = int((2075 + amplitude * math.sin(2 * math.pi * 1000 * n / 16000)) * 65536)
-        frames += struct.pack("<4i", 0, 0, sample, 0)
+        frames += struct.pack("<4i", 0, 0, sample, sample)
         n += 1
     try:
         out.write(frames)
