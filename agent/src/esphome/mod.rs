@@ -782,7 +782,10 @@ fn voice_fillers(context: &ClientContext, request: &ExecuteServiceRequest) -> io
     let number = |index: usize| request.args.get(index).map_or(-1, |argument| argument.int);
     let fillers = context.device.voice.fillers();
     match request.key {
-        entities::VOICE_FILLERS_USE => fillers.use_keys(context.link.id, text(0), text(1), request.args.get(2).is_some_and(|argument| argument.bool), reply),
+        entities::VOICE_FILLERS_USE => fillers.use_keys(
+            filler_store::Keys { link: context.link.id, key: text(0).into(), key_2: text(1).into(), wake_word: text(3).into(), wake_word_2: text(4).into(), questions: request.args.get(2).is_some_and(|argument| argument.bool) },
+            reply,
+        ),
         entities::VOICE_FILLERS_PUT => fillers.put(filler_store::parse_put(text(0), number(1), number(2), text(3), text(4), text(5)), reply),
         _ => fillers.commit(filler_store::parse_commit(text(0), number(1), text(2), text(3)), reply),
     }

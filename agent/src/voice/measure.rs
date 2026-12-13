@@ -223,6 +223,10 @@ impl Run {
         }
     }
 
+    pub fn filler_written(&self) -> bool {
+        self.prelude.as_ref().is_some_and(|report| report.lock().unwrap().filler_written.is_some())
+    }
+
     fn settle(&mut self) {
         if let Some(written) = self.first_audio.as_ref().and_then(|first| first.get().copied()) {
             self.mark(Stage::FirstAudio, written);
@@ -520,21 +524,23 @@ mod tests {
             let mut run = Run::start(Trigger::Button, origin, Some(directory.clone()));
             run.watch_prelude(Arc::new(Mutex::new(report)));
             run.set_filler_skip(Skip::NoSet);
+            let written = run.filler_written();
             let id = run.id();
             let line = run.finish();
             let record: Value = serde_json::from_str(&fs::read_to_string(directory.join(format!("{id}.json"))).unwrap()).unwrap();
-            (line, record)
+            (line, record, written)
         };
-        let (line, record) = run(Report {
+        let (line, record, written) = run(Report {
             first_write: Some(origin + Duration::from_millis(2350)),
             filler: Some(("Moment.".into(), "0123456789abcdef".into())),
             filler_written: Some(origin + Duration::from_millis(3100)),
             ..Report::default()
         });
+        assert!(written);
         assert!(line.contains(" thinking=2350 filler=3100 stt_end=- "), "{line}");
         assert_eq!((&record["timing_ms"]["filler"], &record["prelude"]["filler"]), (&json!(3100), &json!("Moment.")));
-        let (line, record) = run(Report::default());
-        assert!(!line.contains("filler"), "{line}");
+        let (line, record, written) = run(Report::default());
+        assert!(!written && !line.contains("filler"), "{line}");
         assert_eq!(record["prelude"]["filler_skip"], "no_set");
         fs::remove_dir_all(directory).unwrap();
     }

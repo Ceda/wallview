@@ -369,7 +369,7 @@ fn voice_filler_services() -> Vec<Encoded> {
     use ServiceArgType::{Bool, Int, String as Text};
     let status = SupportsResponseType::SupportsResponseStatus;
     [
-        ("voice_fillers_use", VOICE_FILLERS_USE, &[("key", Text), ("key_2", Text), ("questions", Bool)][..], SupportsResponseType::SupportsResponseOnly),
+        ("voice_fillers_use", VOICE_FILLERS_USE, &[("key", Text), ("key_2", Text), ("questions", Bool), ("wake_word", Text), ("wake_word_2", Text)][..], SupportsResponseType::SupportsResponseOnly),
         ("voice_fillers_put", VOICE_FILLERS_PUT, &[("key", Text), ("index", Int), ("count", Int), ("pool", Text), ("text", Text), ("audio", Text)][..], status),
         ("voice_fillers_commit", VOICE_FILLERS_COMMIT, &[("key", Text), ("count", Int), ("language", Text), ("rule", Text)][..], status),
     ]
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(
             shape,
             [
-                format!("voice_fillers_use(key:3,key_2:3,questions:0) {only}"),
+                format!("voice_fillers_use(key:3,key_2:3,questions:0,wake_word:3,wake_word_2:3) {only}"),
                 format!("voice_fillers_put(key:3,index:1,count:1,pool:3,text:3,audio:3) {status}"),
                 format!("voice_fillers_commit(key:3,count:1,language:3,rule:3) {status}"),
             ]

@@ -88,7 +88,7 @@ class Panel:
         return response
 
     async def use(self, key):
-        response = await self.call("voice_fillers_use", {"key": key, "key_2": key, "questions": True})
+        response = await self.call("voice_fillers_use", {"key": key, "key_2": key, "questions": True, "wake_word": "Okay Nabu", "wake_word_2": ""})
         return json.loads(response.response_data) if response.success else None
 
     async def push(self, key):
@@ -159,7 +159,7 @@ async def pushed(panel):
         "the three actions are listed with their arguments",
         shapes
         == {
-            "voice_fillers_use": (SupportsResponseType.ONLY, ["key", "key_2", "questions"]),
+            "voice_fillers_use": (SupportsResponseType.ONLY, ["key", "key_2", "questions", "wake_word", "wake_word_2"]),
             "voice_fillers_put": (SupportsResponseType.STATUS, ["key", "index", "count", "pool", "text", "audio"]),
             "voice_fillers_commit": (SupportsResponseType.STATUS, ["key", "count", "language", "rule"]),
         },
@@ -168,7 +168,7 @@ async def pushed(panel):
     check("the panel asks for filler words once", len(wanted) == 1 and wanted[0].is_event)
 
     answer = await panel.use(FIRST_KEY)
-    check("no set is held at first", answer == {"protocol": 1, "held": [], "active": "", "max_files": 24, "max_file_bytes": 32000, "max_set_bytes": 524288})
+    check("no set is held at first", answer == {"protocol": 1, "held": [], "active": "", "max_files": 24, "min_file_bytes": 6400, "max_file_bytes": 32000, "max_set_bytes": 524288})
     _, record, filler, answered = await panel.run(SLOW)
     check("without a set only the thinking sound plays", outcome(record) == (None, "no_set") and filler == 0 and answered > 10)
 
@@ -199,6 +199,8 @@ async def pushed(panel):
     await asyncio.sleep(0.3)
     _, record, filler, _ = await panel.run(SLOW)
     check("switched off, no filler plays", outcome(record) == (None, "off") and filler == 0)
+    _, record, filler, _ = await panel.run(LOCAL)
+    check("switched off, a local answer reports the same", outcome(record) == (None, "off") and filler == 0)
     panel.api.switch_command(panel.entities["filler_words"].key, True)
     await asyncio.sleep(0.3)
 
@@ -219,7 +221,7 @@ async def restarted(panel):
 async def unkeyed(panel):
     audio = base64.b64encode(tone(FILLER_TONE, 0.5)).decode()
     calls = {
-        "voice_fillers_use": {"key": FIRST_KEY, "key_2": FIRST_KEY, "questions": True},
+        "voice_fillers_use": {"key": FIRST_KEY, "key_2": FIRST_KEY, "questions": True, "wake_word": "", "wake_word_2": ""},
         "voice_fillers_put": {"key": OTHER_KEY, "index": 0, "count": 1, "pool": "any", "text": ANY[0], "audio": audio},
         "voice_fillers_commit": {"key": OTHER_KEY, "count": 1, "language": "en", "rule": json.dumps(RULE)},
     }

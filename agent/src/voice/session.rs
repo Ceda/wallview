@@ -338,7 +338,7 @@ struct Worker {
     pending_wake: Option<PendingWake>,
     counted_run: Option<CountedRun>,
     conversation_wake_word: String,
-    second_voice: bool,
+    run_wake_word: String,
     filler: FillerRun,
     levels: Levels,
     speech: SpeechDetector,
@@ -393,7 +393,7 @@ impl Worker {
             pending_wake: None,
             counted_run: None,
             conversation_wake_word: String::new(),
-            second_voice: false,
+            run_wake_word: String::new(),
             filler: FillerRun::default(),
             levels: Levels::new(),
             speech: SpeechDetector::new(),
@@ -576,6 +576,7 @@ impl Worker {
     fn finish_run(&mut self) {
         if let Some(mut run) = self.run.take() {
             run.set_filler_skip(self.filler.skip_reason());
+            self.filler.played = run.filler_written();
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
@@ -603,7 +604,7 @@ impl Worker {
         let Some(playback) = self.playback.as_ref().filter(|playback| playback.preluding()) else {
             return self.filler.skip(Skip::Blocked);
         };
-        let Some(pick) = voice.fillers().pick(self.second_voice, &request) else {
+        let Some(pick) = voice.fillers().pick(&self.run_wake_word, &request) else {
             return self.filler.skip(Skip::NoSet);
         };
         playback.play_filler(pick.text, pick.key, pick.samples);
@@ -1231,13 +1232,11 @@ impl Worker {
                         (Some(wake), _) => {
                             self.conversation_wake_word = wake.phrase.clone();
                             wake_word_phrase = wake.phrase;
-                            self.second_voice = self.device.voice.wake_words().get(1) == Some(&wake.id);
                             woken_by = Some(wake.id);
                             (Trigger::PanelWakeWord, wake.heard)
                         }
                         (None, Some(press)) => {
                             self.conversation_wake_word.clear();
-                            self.second_voice = false;
                             (Trigger::Button, press)
                         }
                         (None, None) => {
@@ -1252,8 +1251,8 @@ impl Worker {
                     self.counted_run = CountedRun::begin(woken_by, self.run.as_ref().map(Run::id), self.listener.as_ref());
                 } else {
                     self.finish_run();
-                    self.second_voice = false;
                 }
+                self.run_wake_word.clone_from(&wake_word_phrase);
                 self.request(true, flags, conversation_id, wake_word_phrase)
             }
             Action::Stop => {
@@ -1269,6 +1268,9 @@ impl Worker {
                 self.sender.send(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec())
             }
             Action::Thinking => {
+                if !self.device.voice.filler_words() {
+                    self.filler.skip(Skip::Off);
+                }
                 self.start_prelude();
                 Ok(())
             }

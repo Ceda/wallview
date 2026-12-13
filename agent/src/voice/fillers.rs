@@ -86,7 +86,7 @@ pub fn filler_due(stt_end: Instant) -> Instant {
     stt_end + DUE_AFTER_STT_END
 }
 
-fn word(raw: &str) -> String {
+pub fn word(raw: &str) -> String {
     raw.replace('’', "'").trim_matches(|character: char| !character.is_alphabetic() || character == APOSTROPHE).to_lowercase()
 }
 
