@@ -237,7 +237,7 @@ impl Run {
                 "rms_dbfs": levels.rms_dbfs,
                 "peak_dbfs": levels.peak_dbfs,
                 "floor_dbfs": levels.floor_dbfs,
-                "clipped": levels.clipped,
+                "limited": levels.limited,
                 "gain_db": [levels.gain_db.0, levels.gain_db.1],
             })
         });
@@ -378,7 +378,7 @@ mod tests {
             rms_dbfs: -30.0,
             peak_dbfs: -6.0,
             floor_dbfs: f64::NEG_INFINITY,
-            clipped: 0,
+            limited: 0,
             gain_db: (12, 12),
         }
     }

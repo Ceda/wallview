@@ -12,7 +12,7 @@ use super::aec::Preset;
 use super::echo::{self, EchoPath, Reference, ReferenceConditioner, SharedLoopback};
 use super::measure::{self, InjectedInput};
 use super::microphone::{high_pass, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
-use crate::media::{Claim, Format, Speaker, Tuning};
+use crate::media::{Claim, Format, Speaker, Tuning, CEILING_DBFS};
 
 pub use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
 
@@ -34,7 +34,7 @@ pub struct Levels {
     counted: usize,
     squares: f64,
     peak: u32,
-    clipped: usize,
+    limited: usize,
     blocks: [usize; LEVEL_BINS],
     gain_db: Option<(i32, i32)>,
 }
@@ -46,8 +46,12 @@ pub struct LevelSummary {
     pub rms_dbfs: f64,
     pub peak_dbfs: f64,
     pub floor_dbfs: f64,
-    pub clipped: usize,
+    pub limited: usize,
     pub gain_db: (i32, i32),
+}
+
+fn limiter_ceiling() -> u16 {
+    (10f64.powf(CEILING_DBFS / 20.0) * FULL_SCALE).floor() as u16
 }
 
 fn dbfs(value: f64) -> f64 {
@@ -56,7 +60,7 @@ fn dbfs(value: f64) -> f64 {
 
 impl Levels {
     pub fn new() -> Self {
-        Levels { streamed: 0, counted: 0, squares: 0.0, peak: 0, clipped: 0, blocks: [0; LEVEL_BINS], gain_db: None }
+        Levels { streamed: 0, counted: 0, squares: 0.0, peak: 0, limited: 0, blocks: [0; LEVEL_BINS], gain_db: None }
     }
 
     fn stream(&mut self, block: &[u8], gain_db: i32) {
@@ -78,7 +82,8 @@ impl Levels {
         self.counted += samples.len();
         self.squares += squares;
         self.peak = samples.iter().map(|sample| sample.unsigned_abs() as u32).fold(self.peak, u32::max);
-        self.clipped += samples.iter().filter(|&&sample| sample == i16::MAX || sample == i16::MIN).count();
+        let ceiling = limiter_ceiling();
+        self.limited += samples.iter().filter(|&&sample| sample.unsigned_abs() >= ceiling).count();
         let level = dbfs((squares / samples.len() as f64).sqrt());
         let bin = ((level - LEVEL_BOTTOM_DB).floor().max(0.0) as usize).min(LEVEL_BINS - 1);
         self.blocks[bin] += 1;
@@ -95,7 +100,7 @@ impl Levels {
             rms_dbfs: f64::NEG_INFINITY,
             peak_dbfs: f64::NEG_INFINITY,
             floor_dbfs: f64::NEG_INFINITY,
-            clipped: self.clipped,
+            limited: self.limited,
             gain_db: self.gain_db.unwrap_or_default(),
         };
         if self.counted > 0 {
@@ -119,7 +124,7 @@ impl std::fmt::Display for LevelSummary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(formatter, "{:.1} s, counted {:.1} s", self.streamed.as_secs_f64(), self.counted.as_secs_f64())?;
         if self.counted > Duration::ZERO {
-            write!(formatter, ", rms {:.1} dBFS, peak {:.1} dBFS, floor {:.0} dBFS, clipped {}", self.rms_dbfs, self.peak_dbfs, self.floor_dbfs, self.clipped)?;
+            write!(formatter, ", rms {:.1} dBFS, peak {:.1} dBFS, floor {:.0} dBFS, limited {}", self.rms_dbfs, self.peak_dbfs, self.floor_dbfs, self.limited)?;
         }
         match self.gain_db {
             (low, high) if low == high => write!(formatter, ", gain {low} dB"),
@@ -584,18 +589,18 @@ mod tests {
         assert!((summary.rms_dbfs + 23.01).abs() < 0.05, "{}", summary.rms_dbfs);
         assert!((summary.peak_dbfs + 20.0).abs() < 0.05, "{}", summary.peak_dbfs);
         assert_eq!(summary.floor_dbfs, -24.0);
-        assert_eq!(summary.clipped, 0);
+        assert_eq!(summary.limited, 0);
         assert_eq!(summary.gain_db, (18, 18));
         assert_eq!(summary.streamed, Duration::from_secs(1));
         assert_eq!(summary.counted, Duration::from_secs(1));
     }
 
     #[test]
-    fn counts_samples_at_either_rail_as_clipped() {
+    fn counts_samples_at_the_limiter_ceiling_as_limited() {
         let mut levels = Levels::new();
-        levels.add(&block([i16::MAX, i16::MIN, 100, i16::MAX, -32_767]), 0);
+        levels.add(&block([29_204, -29_205, 29_203, i16::MAX, i16::MIN, 100]), 0);
         let summary = levels.finish().unwrap();
-        assert_eq!(summary.clipped, 3);
+        assert_eq!(summary.limited, 4);
         assert_eq!(summary.peak_dbfs, 0.0);
     }
 
@@ -728,7 +733,7 @@ mod tests {
         levels.add(&block(vec![0; SAMPLE_RATE as usize / 2]), 24);
         let summary = levels.finish().unwrap();
         assert_eq!(summary.counted, Duration::ZERO);
-        assert_eq!(summary.clipped, 0);
+        assert_eq!(summary.limited, 0);
         assert_eq!(summary.to_string(), "0.5 s, counted 0.0 s, gain 24 dB");
     }
 
@@ -740,10 +745,10 @@ mod tests {
             rms_dbfs: -32.14,
             peak_dbfs: -8.36,
             floor_dbfs: -58.0,
-            clipped: 2,
+            limited: 2,
             gain_db: (24, 24),
         };
-        assert_eq!(summary.to_string(), "4.2 s, counted 3.1 s, rms -32.1 dBFS, peak -8.4 dBFS, floor -58 dBFS, clipped 2, gain 24 dB");
+        assert_eq!(summary.to_string(), "4.2 s, counted 3.1 s, rms -32.1 dBFS, peak -8.4 dBFS, floor -58 dBFS, limited 2, gain 24 dB");
     }
 
     #[test]
