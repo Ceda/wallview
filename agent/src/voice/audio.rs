@@ -539,6 +539,13 @@ impl Playback {
         self.samples.is_some() && self.prelude.as_ref().is_some_and(|shared| shared.take())
     }
 
+    pub fn play_filler(&self, text: String, key: String, samples: Arc<[i16]>) {
+        if let Some(shared) = self.prelude.as_ref().filter(|shared| !shared.taken()) {
+            shared.report.lock().unwrap().filler = Some((text, key));
+            self.send(Feed::Filler(samples));
+        }
+    }
+
     pub fn record_answer(&self, tap: Option<File>) {
         if let Some(shared) = &self.prelude {
             *shared.answer_tap.lock().unwrap() = tap;
