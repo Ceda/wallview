@@ -25,6 +25,7 @@ unshare -mnpf sh -eu -c "
 ip link set lo up
 ip link add wlan0 type dummy
 ip link set wlan0 up
+ip addr add 192.0.2.2/24 dev wlan0
 mount --make-rprivate /
 mount -t sysfs sysfs /sys
 mount -t proc proc /proc
