@@ -22,6 +22,7 @@ IMAGES = os.path.join(WORK, "radio")
 SERIAL = os.path.join(WORK, "radio-tty")
 AGENT_LOG = os.path.join(WORK, "agent.log")
 EMPTY_IMAGES = os.path.join(WORK, "no-radio-images")
+FALLBACK_IMAGES = os.path.join(WORK, "radio-with-fallback")
 TOOLS = os.path.join(WORK, "bin")
 BOOT_LOG = os.path.join(WORK, "wallview-boot.log")
 REBOOT_LOG = os.path.join(WORK, "reboot.log")
@@ -29,8 +30,10 @@ NO_REBOOT = "/run/wallview/no-reboot"
 DO_NOT_POWER_OFF = "Do not restart or power off the panel."
 MODE_FILE = "/data/wallview/radio-mode"
 FLASH_FILE = "/data/wallview/radio-flash"
+THREAD_PREVIEW_FILE = "/data/wallview/radio-thread-preview"
 FLOW_CONTROL_FILE = "/data/wallview/radio-flow-control"
 ZERO = base64.b64encode(bytes(32)).decode()
+GUARD_LINE = "wallview-guard family=80 swcapa0=00000002 swcapa1=00000000"
 MENU = b"\r\nGecko Bootloader v1.12.00\r\n1. upload gbl\r\n2. run\r\n3. ebl info\r\nBL > "
 RCP_VERSION = "SL-OPENTHREAD/2.4.4.0_GitHub-7074a43e4; EFR32; Oct 21 2024 14:40:57"
 NCP_VERSION = "9.1.1.2"
@@ -149,11 +152,13 @@ def build_image(metadata):
 
 
 class Chip:
-    def __init__(self, image):
+    def __init__(self, image, rcp_image):
         self.master, self.slave = os.openpty()
         tty.setraw(self.slave)
         os.symlink(os.ttyname(self.slave), SERIAL)
         self.image = image
+        self.rcp_image = rcp_image
+        self.rejects = None
         self.state = "rcp"
         self.application = "rcp"
         self.flashed = None
@@ -215,6 +220,9 @@ class Chip:
             self.partial_started = True
             self.state = "dead"
             return
+        if self.application == self.rejects:
+            self.emit(GUARD_LINE.encode() + b"\r\n" + MENU)
+            return
         self.state = self.application
         self.ash = Decoder(ash_valid)
         self.hdlc = Decoder(hdlc_valid)
@@ -244,9 +252,13 @@ class Chip:
             received = bytes(self.receiving)
             self.receiving = None
             self.emit(b"\x06")
-            tail = received[len(self.image):]
-            if received[: len(self.image)] == self.image and tail == b"\xff" * len(tail):
-                self.application = "ncp"
+            application = None
+            for name, image in (("ncp", self.image), ("rcp", self.rcp_image)):
+                tail = received[len(image):]
+                if received[: len(image)] == image and tail == b"\xff" * len(tail):
+                    application = name
+            if application:
+                self.application = application
                 self.flashed = received
                 self.emit(b"\r\nSerial upload complete\r\n" + MENU)
             else:
@@ -405,7 +417,16 @@ esac
         file.write(image)
     with open(os.path.join(IMAGES, "SHA256SUMS"), "w") as file:
         file.write(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
-    return image
+    rcp_image = build_image({"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200})
+    os.makedirs(FALLBACK_IMAGES)
+    with open(os.path.join(FALLBACK_IMAGES, name), "wb") as file:
+        file.write(image)
+    with open(os.path.join(FALLBACK_IMAGES, "skyconnect_openthread_rcp_test.gbl"), "wb") as file:
+        file.write(rcp_image)
+    with open(os.path.join(FALLBACK_IMAGES, "SHA256SUMS"), "w") as file:
+        file.write(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
+        file.write(f"{hashlib.sha256(rcp_image).hexdigest()}  skyconnect_openthread_rcp_test.gbl\n")
+    return image, rcp_image
 
 
 async def bridge_answers():
@@ -516,6 +537,28 @@ async def run(chip, image):
     await api.disconnect()
 
 
+async def fall_back(chip):
+    api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
+    await api.connect(login=True)
+    entities, _ = await api.list_entities_services()
+    home_assistant = HomeAssistant(api, entities)
+    await home_assistant.until("the probe finds the OpenThread RCP", lambda: RCP_VERSION in (home_assistant.value("radio_running_firmware") or ""), 20)
+    api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
+    await home_assistant.until("selecting the coordinator marks it pending", lambda: (home_assistant.value("radio_status") or "").startswith("Press Apply radio mode"))
+    api.button_command(home_assistant.keys["apply_radio_mode"])
+    await home_assistant.until("a new image that starts into the bootloader is replaced by the previous firmware", lambda: "started into the bootloader" in (home_assistant.value("radio_last_error") or "") and RCP_VERSION in (home_assistant.value("radio_running_firmware") or ""), 120)
+    await home_assistant.until("the status returns to Ready", lambda: home_assistant.value("radio_status") == "Ready", 10)
+    last_error = home_assistant.value("radio_last_error") or ""
+    check("the error names the guard line and the firmware that runs again", GUARD_LINE in last_error and "OpenThread RCP" in last_error, last_error)
+    check("the agent log carries the guard line", GUARD_LINE in log_since(0))
+    check("the target was uploaded once and the fallback once", chip.uploads == 2, chip.uploads)
+    check("the fallback image is the one that runs", chip.flashed is not None and chip.flashed.rstrip(b"\xff") == chip.rcp_image.rstrip(b"\xff"))
+    check("the previous mode is kept", read(MODE_FILE) == "off" and home_assistant.value("radio_mode") == "Off", (read(MODE_FILE), home_assistant.value("radio_mode")))
+    check("the flash marker is removed after the fallback", not os.path.exists(FLASH_FILE))
+    check("no partial image was started by the fallback", not chip.partial_started)
+    await api.disconnect()
+
+
 def read_until(connection, wanted, seconds):
     received = b""
     deadline = time.monotonic() + seconds
@@ -552,6 +595,28 @@ async def recovery_connection():
         except OSError:
             await asyncio.sleep(0.2)
     return None
+
+
+async def resume_off_marker(chip, log_start):
+    deadline = time.monotonic() + 120
+    while "waiting for Apply radio mode" not in log_since(log_start) and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+    check("the agent leaves the silent radio alone and waits for Apply", "waiting for Apply radio mode" in log_since(log_start))
+    check("nothing was uploaded while the radio was silent", chip.uploads == 0, chip.uploads)
+    chip.state = "bootloader"
+    api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
+    await api.connect(login=True)
+    entities, _ = await api.list_entities_services()
+    home_assistant = HomeAssistant(api, entities)
+    api.button_command(home_assistant.keys["apply_radio_mode"])
+    await home_assistant.until("Apply installs the firmware the marker names", lambda: RCP_VERSION in (home_assistant.value("radio_running_firmware") or "") and home_assistant.value("radio_status") == "Ready", 120)
+    check("the marked image was uploaded once", chip.uploads == 1, chip.uploads)
+    check("the marked image is the one that runs", chip.flashed is not None and chip.flashed.rstrip(b"\xff") == chip.rcp_image.rstrip(b"\xff"))
+    check("the stored mode stays off", read(MODE_FILE) == "off" and home_assistant.value("radio_mode") == "Off", (read(MODE_FILE), home_assistant.value("radio_mode")))
+    check("the flash marker is removed", not os.path.exists(FLASH_FILE))
+    check("the last error is empty", (home_assistant.value("radio_last_error") or "") == "", home_assistant.value("radio_last_error"))
+    check("no partial image was started", not chip.partial_started)
+    await api.disconnect()
 
 
 async def recover(chip, log_start):
@@ -644,10 +709,10 @@ def stop_agent(agent):
 
 
 def main():
-    image = prepare()
+    image, rcp_image = prepare()
     status, output = radio_check("now")
     check("radio-check takes no argument", status == 2 and "usage" in output, (status, output))
-    chip = Chip(image)
+    chip = Chip(image, rcp_image)
     agent = start_agent(IMAGES)
     try:
         asyncio.run(run(chip, image))
@@ -666,6 +731,35 @@ def main():
     agent = start_agent(EMPTY_IMAGES)
     try:
         asyncio.run(recover(chip, log_start))
+    finally:
+        stop_agent(agent)
+    chip.state = "rcp"
+    chip.application = "rcp"
+    chip.rejects = "ncp"
+    chip.uploads = 0
+    chip.flashed = None
+    with open(MODE_FILE, "w") as file:
+        file.write("off\n")
+    agent = start_agent(FALLBACK_IMAGES)
+    try:
+        asyncio.run(fall_back(chip))
+    finally:
+        stop_agent(agent)
+    chip.state = "dead"
+    chip.application = "rcp"
+    chip.rejects = None
+    chip.uploads = 0
+    chip.flashed = None
+    with open(MODE_FILE, "w") as file:
+        file.write("off\n")
+    with open(FLASH_FILE, "w") as file:
+        file.write("openthread_rcp off\n")
+    with open(THREAD_PREVIEW_FILE, "w"):
+        pass
+    log_start = os.path.getsize(AGENT_LOG)
+    agent = start_agent(FALLBACK_IMAGES)
+    try:
+        asyncio.run(resume_off_marker(chip, log_start))
     finally:
         stop_agent(agent)
     sys.exit(0 if results and all(results) else 1)

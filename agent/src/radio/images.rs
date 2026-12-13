@@ -18,7 +18,7 @@ pub enum Firmware {
 }
 
 impl Firmware {
-    fn from_metadata(name: &str) -> Option<Firmware> {
+    pub fn from_metadata(name: &str) -> Option<Firmware> {
         match name {
             "zigbee_ncp" => Some(Firmware::ZigbeeNcp),
             "zigbee_router" => Some(Firmware::ZigbeeRouter),

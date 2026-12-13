@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::bootloader::{upload, Upload, UploadEvent, UploadWatch, BLOCK};
-use super::flasher::{install, probe, Outcome, Payload, Running};
+use super::flasher::{install, probe, Outcome, Payload, Running, Step};
 use super::gbl::tests::image;
 use super::images::{Firmware, Image};
-use super::simulator::{Chip, Flash, RCP_VERSION};
+use super::simulator::{Chip, Flash, GUARD_LINE, RCP_VERSION};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
 use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, stored_mode, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
@@ -29,7 +29,27 @@ fn ncp_info(flow_control: Option<FlowControl>) -> Info {
 fn run(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> Outcome {
     let running = probe(chip, None).unwrap();
     let fallback = fallback.map(payload);
-    install(chip, &payload(target), fallback.as_ref(), &running, &mut |_| {}).unwrap()
+    install(chip, &payload(target), fallback.as_ref(), &running, &mut |_| Ok(()), &mut |_| {}).unwrap()
+}
+
+fn run_recording(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> (Outcome, Vec<Firmware>, Vec<String>) {
+    let running = probe(chip, None).unwrap();
+    let fallback = fallback.map(payload);
+    let mut markers = Vec::new();
+    let mut guards = Vec::new();
+    let outcome = {
+        let mut before = |payload: &Payload| {
+            markers.push(payload.firmware);
+            Ok(())
+        };
+        let mut progress = |step: Step| {
+            if let Step::Guard(line) = step {
+                guards.push(line.to_string());
+            }
+        };
+        install(chip, &payload(target), fallback.as_ref(), &running, &mut before, &mut progress).unwrap()
+    };
+    (outcome, markers, guards)
 }
 
 #[test]
@@ -118,6 +138,175 @@ fn two_failed_uploads_fall_back_to_the_previous_firmware() {
     assert_eq!(chip.application(), Some(Firmware::ZigbeeNcp));
     assert_eq!(chip.uploads, 3);
     assert!(!chip.partial_started);
+}
+
+#[test]
+fn an_image_that_starts_into_the_bootloader_goes_straight_to_the_fallback() {
+    for previous in [Firmware::ZigbeeNcp, Firmware::OpenThreadRcp] {
+        let mut chip = Chip::running(previous);
+        chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+        let (outcome, markers, guards) = run_recording(&mut chip, Firmware::ZigbeeRouter, Some(previous));
+        match &outcome {
+            Outcome::FellBack { running, error } => {
+                assert_eq!(running.firmware(), Some(previous));
+                assert!(error.contains("Zigbee router started into the bootloader"), "{error}");
+                assert!(error.contains(GUARD_LINE), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(chip.application(), Some(previous));
+        assert_eq!(chip.uploads, 2);
+        assert_eq!(markers, vec![previous]);
+        assert_eq!(guards, vec![GUARD_LINE.to_string()]);
+    }
+}
+
+#[test]
+fn a_restart_between_the_rejected_image_and_the_fallback_finishes_the_fallback() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let running = probe(&mut chip, None).unwrap();
+    let mut rewritten = Vec::new();
+    let outcome = install(
+        &mut chip,
+        &payload(Firmware::ZigbeeRouter),
+        Some(&payload(Firmware::ZigbeeNcp)),
+        &running,
+        &mut |payload| {
+            rewritten.push(payload.firmware);
+            Err("the agent stopped".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), .. }), "{outcome:?}");
+    assert_eq!(rewritten, vec![Firmware::ZigbeeNcp]);
+    assert_eq!(chip.uploads, 1);
+    assert!(chip.in_menu());
+    let after_restart = probe(&mut chip, Some(Firmware::ZigbeeNcp)).unwrap();
+    assert!(matches!(after_restart, Running::Bootloader(_)));
+    let outcome = install(&mut chip, &payload(Firmware::ZigbeeNcp), Some(&payload(Firmware::ZigbeeNcp)), &after_restart, &mut |_| Ok(()), &mut |_| {}).unwrap();
+    assert!(matches!(outcome, Outcome::Installed(ref running) if running.firmware() == Some(Firmware::ZigbeeNcp)), "{outcome:?}");
+    assert_eq!(chip.uploads, 2);
+}
+
+#[test]
+fn a_rejected_image_without_a_fallback_is_not_retried_and_leaves_the_radio_in_the_bootloader() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let outcome = run(&mut chip, Firmware::ZigbeeRouter, None);
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), ref error } if error.contains(GUARD_LINE)), "{outcome:?}");
+    assert_eq!(chip.uploads, 1);
+    assert!(chip.in_menu());
+}
+
+#[test]
+fn a_fallback_equal_to_the_rejected_image_is_not_installed() {
+    let mut chip = Chip::running(Firmware::ZigbeeRouter);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let outcome = run(&mut chip, Firmware::ZigbeeRouter, Some(Firmware::ZigbeeRouter));
+    assert!(matches!(outcome, Outcome::Rejected { .. }), "{outcome:?}");
+    assert_eq!(chip.uploads, 1);
+}
+
+#[test]
+fn a_complete_upload_without_a_menu_afterwards_is_tried_again() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.menu_lost_after_uploads = 1;
+    let outcome = run(&mut chip, Firmware::OpenThreadRcp, None);
+    assert!(matches!(outcome, Outcome::Installed(_)), "{outcome:?}");
+    assert_eq!(chip.uploads, 2);
+}
+
+#[test]
+fn a_long_guard_line_is_cut() {
+    let line = format!("{GUARD_LINE} {}", "x".repeat(300));
+    let output = format!("noise\r\n{line}\r\n");
+    assert_eq!(super::flasher::guard_line(output.as_bytes()).unwrap().chars().count(), 120);
+}
+
+#[test]
+fn a_fallback_marker_with_mode_off_is_finished_by_apply() {
+    let radio = radio(Mode::Off, &[Firmware::OpenThreadRcp]);
+    {
+        let mut state = radio.state();
+        state.marker = Some(Mode::Off);
+        state.marker_firmware = Some(Firmware::OpenThreadRcp);
+        state.running = Some(Running::Bootloader("1.12.00".into()));
+        state.last_error = "fallback failed".into();
+    }
+    assert!(radio.status().contains("Thread (OpenThread RCP)"), "{}", radio.status());
+    assert!(radio.can_recover(radio.state().marker_firmware));
+    radio.apply();
+    assert_eq!(radio.state().job, Some(super::Job::Resume(Firmware::OpenThreadRcp, Mode::Off)));
+}
+
+#[test]
+fn a_rejected_fallback_is_final() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.cut_uploads = 2;
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let (outcome, markers, _) = run_recording(&mut chip, Firmware::OpenThreadRcp, Some(Firmware::ZigbeeRouter));
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), .. }), "{outcome:?}");
+    assert_eq!(chip.uploads, 3);
+    assert_eq!(markers, vec![Firmware::ZigbeeRouter]);
+    assert!(chip.in_menu());
+    assert!(!chip.partial_started);
+}
+
+#[test]
+fn apply_with_an_off_marker_and_a_pending_mode_switches_to_the_pending_mode() {
+    let radio = radio(Mode::Off, &[Firmware::ZigbeeNcp]);
+    {
+        let mut state = radio.state();
+        state.marker = Some(Mode::Off);
+        state.marker_firmware = Some(Firmware::ZigbeeNcp);
+        state.running = Some(Running::Bootloader("1.12.00".into()));
+        state.pending = Some((Mode::ZigbeeCoordinator, Instant::now()));
+    }
+    radio.apply();
+    assert_eq!(radio.state().job, Some(super::Job::Switch(Mode::ZigbeeCoordinator)));
+}
+
+#[test]
+fn apply_with_an_off_marker_and_a_connected_host_queues_nothing() {
+    let radio = radio(Mode::Off, &[Firmware::OpenThreadRcp]);
+    {
+        let mut state = radio.state();
+        state.marker = Some(Mode::Off);
+        state.marker_firmware = Some(Firmware::OpenThreadRcp);
+        state.running = Some(Running::Bootloader("1.12.00".into()));
+    }
+    radio.set_client(true);
+    radio.apply();
+    assert_eq!(radio.state().job, None);
+    assert_eq!(radio.state().last_error, super::HOST_CONNECTED);
+}
+
+#[test]
+fn the_recovery_bridge_follows_the_off_markers_firmware() {
+    let state = |last_error: &str| State {
+        running: Some(Running::Bootloader("1.12.00".into())),
+        marker: Some(Mode::Off),
+        marker_firmware: Some(Firmware::ZigbeeNcp),
+        last_error: last_error.into(),
+        ..Default::default()
+    };
+    assert_eq!(radio(Mode::Off, &[Firmware::ZigbeeNcp]).bridge_kind(&state("")), None);
+    assert_eq!(radio(Mode::Off, &[]).bridge_kind(&state("")), Some(BridgeKind::Recovery));
+    assert_eq!(radio(Mode::Off, &[Firmware::ZigbeeNcp]).bridge_kind(&state("block 3 of 9 was not acknowledged")), Some(BridgeKind::Recovery));
+}
+
+#[test]
+fn the_last_guard_line_is_kept_for_the_status() {
+    let radio = radio(Mode::ZigbeeCoordinator, &[]);
+    radio.report(Step::Guard(GUARD_LINE));
+    radio.set_running(Some(Running::Bootloader("1.12.00".into())));
+    assert!(radio.status().contains(GUARD_LINE), "{}", radio.status());
+    radio.set_running(Some(Running::Silent));
+    assert!(!radio.state().guard_line.is_empty());
+    radio.set_running(Some(Running::Spinel(RCP_VERSION.into())));
+    assert!(radio.state().guard_line.is_empty());
 }
 
 #[test]
@@ -257,7 +446,7 @@ fn the_update_is_never_offered_for_the_image_that_runs() {
 fn the_bridge_opens_for_a_hand_flash_only_when_the_agent_cannot_recover_the_radio() {
     let bootloader = Some(Running::Bootloader("1.12.00".into()));
     let ncp = Some(Running::Ezsp(ncp_info(Some(FlowControl::Hardware))));
-    let state = |running: &Option<Running>, marker: Option<Mode>| State { running: running.clone(), marker, ..Default::default() };
+    let state = |running: &Option<Running>, marker: Option<Mode>| State { running: running.clone(), marker, marker_firmware: marker.and_then(Mode::needs), ..Default::default() };
     for mode in Mode::ALL {
         let bare = radio(mode, &[]);
         assert_eq!(bare.bridge_kind(&state(&bootloader, None)), Some(BridgeKind::Recovery), "{mode:?}");
@@ -298,14 +487,14 @@ fn the_border_router_runs_only_in_thread_mode_on_a_running_rcp_and_never_beside_
         assert_eq!(thread.service(&state(running)), None, "{running:?}");
     }
     assert_eq!(thread.service(&state(&bootloader)), Some(Service::Bridge(BridgeKind::Recovery)));
-    let marked = State { marker: Some(Mode::Thread), ..state(&bootloader) };
+    let marked = State { marker: Some(Mode::Thread), marker_firmware: Some(Firmware::OpenThreadRcp), ..state(&bootloader) };
     assert_eq!(thread.service(&marked), None);
     for blocked in [
         State { busy: true, ..state(&rcp) },
         State { job: Some(super::Job::Switch(Mode::ZigbeeCoordinator)), ..state(&rcp) },
         State { job: Some(super::Job::Update), ..state(&rcp) },
         State { reprobe: true, ..state(&rcp) },
-        State { marker: Some(Mode::Thread), ..state(&rcp) },
+        State { marker: Some(Mode::Thread), marker_firmware: Some(Firmware::OpenThreadRcp), ..state(&rcp) },
     ] {
         assert_eq!(thread.service(&blocked), None);
     }
@@ -329,14 +518,14 @@ fn thread_is_offered_only_through_the_preview_file_until_it_is_proven_on_the_pan
 fn a_closed_thread_gate_turns_an_unfinished_rcp_flash_into_no_job_and_never_stores_thread() {
     let images = [Firmware::OpenThreadRcp, Firmware::ZigbeeNcp];
     let gated = gated_radio(Mode::Off, &images);
-    *gated.state.lock().unwrap() = State { marker: Some(Mode::Thread), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
+    *gated.state.lock().unwrap() = State { marker: Some(Mode::Thread), marker_firmware: Some(Firmware::OpenThreadRcp), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
     gated.apply();
     assert!(gated.state.lock().unwrap().job.is_none());
     assert_eq!(gated.status(), "A radio flash did not finish: choose Zigbee coordinator and press Apply radio mode.");
     gated.store_mode(Mode::Thread);
     assert_eq!(gated.mode(), Mode::Off);
     let open = radio(Mode::Off, &images);
-    *open.state.lock().unwrap() = State { marker: Some(Mode::Thread), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
+    *open.state.lock().unwrap() = State { marker: Some(Mode::Thread), marker_firmware: Some(Firmware::OpenThreadRcp), running: Some(Running::Bootloader("1.12.00".into())), ..Default::default() };
     open.apply();
     assert_eq!(open.state.lock().unwrap().job, Some(super::Job::Switch(Mode::Thread)));
 }
