@@ -333,6 +333,9 @@ impl Radio {
         for problem in problems {
             crate::log_warning!("radio image: {problem}");
         }
+        for pin in images::test_pins() {
+            crate::log_warning!("radio image: test pin {pin}");
+        }
         Radio {
             mode: Arc::new(Mutex::new(mode)),
             store: Arc::new(Mutex::new(())),
@@ -547,7 +550,12 @@ impl Radio {
     }
 
     pub fn running(&self) -> String {
-        self.state().running.as_ref().map(Running::describe).unwrap_or_else(|| "Unknown".into())
+        let running = self.state().running.as_ref().map(Running::describe).unwrap_or_else(|| "Unknown".into());
+        if images::carries_test_pins() {
+            format!("{running} (test pins)")
+        } else {
+            running
+        }
     }
 
     pub fn client_connected(&self) -> bool {

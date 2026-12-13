@@ -22,9 +22,9 @@ import zlib
 from aioesphomeapi import APIClient
 
 AGENT = sys.argv[1]
-OTBR = sys.argv[2]
-RCP = sys.argv[3]
-WORK = sys.argv[4]
+OTBR = sys.argv[2] if len(sys.argv) > 2 else ""
+RCP = sys.argv[3] if len(sys.argv) > 3 else ""
+WORK = sys.argv[4] if len(sys.argv) > 4 else ""
 IMAGES = os.path.join(WORK, "radio")
 SERIAL = os.path.join(WORK, "radio-tty")
 AGENT_LOG = os.path.join(WORK, "agent.log")
@@ -78,6 +78,16 @@ def write_tool(name, body):
     os.chmod(path, 0o755)
 
 
+def test_images():
+    return [
+        (name, build_image(metadata))
+        for name, metadata in [
+            ("nspanel_pro_zigbee_ncp_test.gbl", {"metadata_version": 1, "fw_type": "zigbee_ncp", "ezsp_version": "9.1.1.2", "baudrate": 115200}),
+            ("nspanel_pro_openthread_rcp_test.gbl", {"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200}),
+        ]
+    ]
+
+
 def prepare():
     os.makedirs(TOOLS)
     write_tool("wallview-boot", f"""echo "$*" >> {BOOT_LOG}
@@ -90,11 +100,7 @@ esac
     write_tool("wallview-log", "exit 0\n")
     os.makedirs(IMAGES)
     sums = []
-    for name, metadata in [
-        ("nspanel_pro_zigbee_ncp_test.gbl", {"metadata_version": 1, "fw_type": "zigbee_ncp", "ezsp_version": "9.1.1.2", "baudrate": 115200}),
-        ("nspanel_pro_openthread_rcp_test.gbl", {"metadata_version": 1, "fw_type": "openthread_rcp", "ot_rcp_version": "SL-OPENTHREAD/3.1.1.0", "baudrate": 115200}),
-    ]:
-        image = build_image(metadata)
+    for name, image in test_images():
         with open(os.path.join(IMAGES, name), "wb") as file:
             file.write(image)
         sums.append(f"{hashlib.sha256(image).hexdigest()}  {name}\n")
@@ -424,6 +430,9 @@ async def fourth_run(agent):
 
 
 def main():
+    if sys.argv[1:] == ["--pins"]:
+        print(" ".join(f"{hashlib.sha256(image).hexdigest()}:{name}" for name, image in test_images()))
+        return
     prepare()
     rcp = SimulatedRcp()
     try:
