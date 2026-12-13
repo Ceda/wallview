@@ -239,7 +239,7 @@ With **Thinking sound** on, the panel plays the thinking loop of the chosen **So
 
 ### Filler words (#367)
 
-When an answer is slow, the panel says one short phrase ("One moment.") over the thinking sound. The panel has no phrases and no voice of its own: the WallView integration generates them with the text-to-speech of the panel's Assist pipeline and pushes them to the agent. Without the integration the agent never plays one. The agent side is described here; the integration side is a later step.
+When an answer is slow, the panel says one short phrase ("One moment.") over the thinking sound. The panel has no phrases and no voice of its own: the WallView integration generates them with the text-to-speech of the panel's Assist pipeline and pushes them to the agent. Without the integration the agent never plays one. The agent side is described here; the integration side is in [Home Assistant: Filler words](home-assistant.md#filler-words).
 
 - **When.** Due 400 ms after `STT_END`, at most once per run. Nothing plays if `INTENT_END`, `INTENT_PROGRESS` (event 100), `TTS_START`, `TTS_END`, the first answer audio, an error, the run's end or a stop came first, so a quick local answer gets none. A follow-up run gets none when the run before it played one. It also needs **Filler words** and **Thinking sound** on, a thinking sound stream that is running, and a set for the run's key.
 - **Sound.** The thinking sound ducks to silence in 80 ms under the phrase, stays silent for 150 ms after it and returns over 200 ms. An answer that arrives during the phrase fades it out in 25 ms like the thinking sound.
