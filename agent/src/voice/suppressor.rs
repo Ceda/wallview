@@ -8,6 +8,7 @@ const BINS: usize = FRAME / 2 + 1;
 const SOURCES: usize = 2;
 const PLAIN: usize = 0;
 const WARM_UP: usize = 16;
+const SNAPSHOT_EVERY: usize = 8;
 const NOISE_RISE: f32 = 0.0005;
 const NOISE_FALL: f32 = 0.02;
 const NOISE_MARGIN: f32 = 3.0;
@@ -16,6 +17,28 @@ const GAIN_FLOOR: f32 = 0.1;
 const POWER_FLOOR: f32 = 1e-9;
 const SILENCE_POWER: f32 = POWER_FLOOR * BINS as f32;
 const INVERSE_SCALE: f32 = 1.0 / FRAME as f32;
+
+#[derive(Clone)]
+struct Estimate {
+    noise: Vec<f32>,
+    learned: usize,
+}
+
+impl Estimate {
+    fn new() -> Self {
+        Estimate { noise: vec![0.0; BINS], learned: 0 }
+    }
+
+    fn keep(&mut self, noise: &[f32], learned: usize) {
+        self.noise.copy_from_slice(noise);
+        self.learned = learned;
+    }
+
+    fn clear(&mut self) {
+        self.noise.fill(0.0);
+        self.learned = 0;
+    }
+}
 
 pub struct Suppressor {
     fft: Fft<f32>,
@@ -27,6 +50,10 @@ pub struct Suppressor {
     source: usize,
     since_switch: usize,
     playing: bool,
+    was_playing: bool,
+    newer: Estimate,
+    older: Estimate,
+    since_snapshot: usize,
     gain: Vec<f32>,
     fresh: bool,
     spectrum: Vec<Complex<f32>>,
@@ -48,6 +75,10 @@ impl Suppressor {
             source: PLAIN,
             since_switch: 0,
             playing: false,
+            was_playing: false,
+            newer: Estimate::new(),
+            older: Estimate::new(),
+            since_snapshot: 0,
             gain: vec![1.0; BINS],
             fresh: true,
             spectrum: vec![Complex::default(); BINS],
@@ -62,6 +93,10 @@ impl Suppressor {
         self.learned = [0; SOURCES];
         self.source = PLAIN;
         self.since_switch = 0;
+        self.was_playing = false;
+        self.since_snapshot = 0;
+        self.newer.clear();
+        self.older.clear();
         for noise in &mut self.noise {
             noise.fill(0.0);
         }
@@ -87,6 +122,16 @@ impl Suppressor {
         self.source
     }
 
+    #[cfg(test)]
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    #[cfg(test)]
+    pub fn estimate(&self, source: usize) -> &[f32] {
+        &self.noise[source]
+    }
+
     pub fn pending(&self) -> &[f32] {
         &self.input[..self.fill]
     }
@@ -110,6 +155,13 @@ impl Suppressor {
         }
         self.fft.forward(&self.scratch, &mut self.spectrum);
         let source = self.source;
+        if self.playing && !self.was_playing {
+            self.noise[PLAIN].copy_from_slice(&self.older.noise);
+            self.learned[PLAIN] = self.older.learned;
+            self.newer.keep(&self.older.noise, self.older.learned);
+            self.since_snapshot = 0;
+        }
+        self.was_playing = self.playing;
         let silent = self.spectrum.iter().map(|bin| bin.norm_sqr()).sum::<f32>() < SILENCE_POWER;
         let learning = !silent && self.since_switch >= FRAME && !(self.playing && source == PLAIN);
         let learned = self.learned[source];
@@ -134,6 +186,14 @@ impl Suppressor {
             }
             self.learned[source] = (learned + usize::from(learning)).min(WARM_UP);
         }
+        if learning && source == PLAIN {
+            self.since_snapshot += 1;
+            if self.since_snapshot == SNAPSHOT_EVERY {
+                self.older.keep(&self.newer.noise, self.newer.learned);
+                self.newer.keep(&self.noise[PLAIN], self.learned[PLAIN]);
+                self.since_snapshot = 0;
+            }
+        }
         self.fft.inverse(&self.spectrum, &mut self.scratch);
         for (index, output) in self.block.iter_mut().enumerate() {
             *output = self.overlap[index] + self.scratch[index] * self.window[index] * INVERSE_SCALE;
@@ -154,10 +214,24 @@ mod tests {
 
     const GOLDEN: &str = include_str!("../../tests/data/suppressor/golden.txt");
     const GOLDEN_TOLERANCE: f32 = 1e-6;
-    const GOLDEN_LENGTH: usize = 2048;
+    const GOLDEN_LENGTH: usize = 10_240;
+    const GOLDEN_LEADING_SILENCE: usize = 300;
+    const GOLDEN_TRAILING_SILENCE: usize = 9800;
+    const GOLDEN_BURSTS: [(usize, usize, usize); 2] = [(2900, 3300, 37), (5800, 6300, 37)];
+    const GOLDEN_MUSIC: (usize, usize, usize) = (8500, 9400, 53);
+    const GOLDEN_SECOND_SOURCE: std::ops::Range<usize> = 3600..6400;
+    const GOLDEN_PLAYBACK: std::ops::Range<usize> = 8600..9600;
 
     fn golden_source(index: usize) -> usize {
-        usize::from((900..1200).contains(&index))
+        usize::from(GOLDEN_SECOND_SOURCE.contains(&index))
+    }
+
+    fn golden_playing(index: usize) -> bool {
+        GOLDEN_PLAYBACK.contains(&index)
+    }
+
+    fn sawtooth(index: usize, period: usize) -> f64 {
+        ((index % period) as f64 - (period / 2) as f64) / (period / 2) as f64
     }
 
     fn golden_input() -> Vec<f32> {
@@ -166,10 +240,15 @@ mod tests {
             .map(|index| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let mut value = f64::from((state >> 16) as u16 as i16) / 32768.0 * 0.01;
-                if (640..1100).contains(&index) {
-                    value += 0.2 * f64::from(index as i32 % 37 - 18) / 18.0;
+                for (begin, end, period) in GOLDEN_BURSTS {
+                    if (begin..end).contains(&index) {
+                        value += 0.2 * sawtooth(index, period);
+                    }
                 }
-                if !(300..1536).contains(&index) {
+                if (GOLDEN_MUSIC.0..GOLDEN_MUSIC.1).contains(&index) {
+                    value += 0.3 * sawtooth(index, GOLDEN_MUSIC.2);
+                }
+                if !(GOLDEN_LEADING_SILENCE..GOLDEN_TRAILING_SILENCE).contains(&index) {
                     value = 0.0;
                 }
                 value as f32
@@ -202,6 +281,7 @@ mod tests {
         let mut output = Vec::new();
         for (index, &sample) in golden_input().iter().enumerate() {
             suppressor.select(golden_source(index));
+            suppressor.playback(golden_playing(index));
             if let Some(block) = suppressor.run(sample) {
                 output.extend_from_slice(block);
             }

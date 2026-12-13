@@ -1661,21 +1661,54 @@ mod tests {
         assert_eq!(sources, [0, 1, 0]);
     }
 
-    #[test]
-    fn the_wake_path_tells_the_suppressor_when_the_speaker_played_and_for_half_a_second_after() {
+    fn suppressor_view(reference_late_by: Option<usize>) -> Vec<(bool, f32)> {
         let scene = scene(PERIODS, PLAYING);
         let loopback = SharedLoopback::default();
         let mut conditioner = linear_wake(&loopback).suppressing(Some(Suppression::new(AtomicBool::new(true))));
         let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
-        let mut holding = Vec::new();
-        for (reference_bytes, microphone_bytes) in scene.reference.iter().zip(&scene.microphone) {
-            echo::deliver(&mut reference, reference_bytes, &loopback);
-            conditioner.push(microphone_bytes, 12);
-            holding.push(conditioner.playback > 0);
+        let mut view = Vec::new();
+        for (period, microphone_bytes) in scene.microphone.iter().enumerate() {
+            match reference_late_by {
+                None => {
+                    echo::deliver(&mut reference, &scene.reference[period], &loopback);
+                    conditioner.push(microphone_bytes, 12);
+                }
+                Some(late) => {
+                    conditioner.push(microphone_bytes, 12);
+                    if let Some(earlier) = period.checked_sub(late) {
+                        echo::deliver(&mut reference, &scene.reference[earlier], &loopback);
+                    }
+                }
+            }
+            let suppressor = &conditioner.suppression.as_ref().unwrap().1;
+            view.push((suppressor.playing(), suppressor.estimate(0).iter().sum()));
         }
-        assert!(holding[..PLAYING.start].iter().all(|&held| !held));
-        assert!(holding[PLAYING.start + 4..PLAYING.end].iter().all(|&held| held));
-        assert!(holding[PLAYING.end + 20..].iter().all(|&held| !held));
+        view
+    }
+
+    const REFERENCE_TIMINGS: [Option<usize>; 5] = [None, Some(0), Some(1), Some(2), Some(3)];
+
+    #[test]
+    fn the_suppressor_is_told_while_the_speaker_plays_and_for_half_a_second_after() {
+        for late in REFERENCE_TIMINGS {
+            let view = suppressor_view(late);
+            let first = view.iter().position(|&(playing, _)| playing).unwrap();
+            assert!(first <= PLAYING.start + 1 + late.map_or(0, |reads| reads + 1), "{late:?} {first}");
+            assert!(view[..PLAYING.start].iter().all(|&(playing, _)| !playing));
+            assert!(view[first..PLAYING.end + 14].iter().all(|&(playing, _)| playing));
+            assert!(view[PLAYING.end + 20 + late.unwrap_or(0)..].iter().all(|&(playing, _)| !playing));
+        }
+    }
+
+    #[test]
+    fn the_plain_estimate_does_not_keep_what_it_learned_in_the_reads_before_the_flag() {
+        for late in REFERENCE_TIMINGS {
+            let view = suppressor_view(late);
+            let before = view[PLAYING.start - 1].1;
+            let flagged = view.iter().position(|&(playing, _)| playing).unwrap();
+            let worst = view[flagged..PLAYING.end + 14].iter().map(|&(_, total)| total).fold(0.0, f32::max);
+            assert!(worst < 1.5 * before, "{late:?} {worst} {before}");
+        }
     }
 
     #[test]

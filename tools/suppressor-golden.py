@@ -9,6 +9,7 @@ BINS = FRAME // 2 + 1
 SOURCES = 2
 PLAIN = 0
 WARM_UP = 16
+SNAPSHOT_EVERY = 8
 NOISE_RISE = 0.0005
 NOISE_FALL = 0.02
 NOISE_MARGIN = 3.0
@@ -17,11 +18,13 @@ GAIN_FLOOR = 0.1
 POWER_FLOOR = 1e-9
 SILENCE_POWER = POWER_FLOOR * BINS
 
-LENGTH = 2048
+LENGTH = 10240
 LEADING_SILENCE = 300
-BURST = (640, 1100)
-SECOND_SOURCE = (900, 1200)
-TRAILING_SILENCE = 1536
+TRAILING_SILENCE = 9800
+BURSTS = [(2900, 3300, 37), (5800, 6300, 37)]
+MUSIC = (8500, 9400, 53)
+SECOND_SOURCE = (3600, 6400)
+PLAYBACK = (8600, 9600)
 
 DEFAULT_OUTPUT = pathlib.Path(__file__).resolve().parent.parent / "agent" / "tests" / "data" / "suppressor" / "golden.txt"
 
@@ -33,8 +36,11 @@ def golden_input():
         state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
         high = (state >> 16) & 0xFFFF
         value = (high - 65536 if high >= 32768 else high) / 32768.0 * 0.01
-        if BURST[0] <= index < BURST[1]:
-            value += 0.2 * ((index % 37) - 18) / 18.0
+        for begin, end, period in BURSTS:
+            if begin <= index < end:
+                value += 0.2 * ((index % period) - period // 2) / (period // 2)
+        if MUSIC[0] <= index < MUSIC[1]:
+            value += 0.3 * ((index % MUSIC[2]) - MUSIC[2] // 2) / (MUSIC[2] // 2)
         if index < LEADING_SILENCE or index >= TRAILING_SILENCE:
             value = 0.0
         values.append(float(np.float32(value)))
@@ -46,13 +52,17 @@ def source_at(index):
 
 
 def playing_at(index):
-    return False
+    return PLAYBACK[0] <= index < PLAYBACK[1]
 
 
 def suppress(x):
     window = np.sqrt(np.hanning(FRAME + 1)[:FRAME])
     noise = [np.zeros(BINS) for _ in range(SOURCES)]
     learned = [0] * SOURCES
+    newer = (np.zeros(BINS), 0)
+    older = (np.zeros(BINS), 0)
+    since_snapshot = 0
+    was_playing = False
     gain = np.ones(BINS)
     overlap = np.zeros(HOP)
     blocks = []
@@ -61,9 +71,16 @@ def suppress(x):
         frame = x[start:start + FRAME]
         spectrum = np.fft.rfft(frame * window)
         power = np.abs(spectrum) ** 2
+        playing = playing_at(start + FRAME - 1)
+        if playing and not was_playing:
+            noise[PLAIN] = older[0].copy()
+            learned[PLAIN] = older[1]
+            newer = (older[0].copy(), older[1])
+            since_snapshot = 0
+        was_playing = playing
         silent = power.sum() < SILENCE_POWER
         pure = all(source_at(index) == source for index in range(start, start + FRAME))
-        learning = not silent and pure and not (playing_at(start + FRAME - 1) and source == PLAIN)
+        learning = not silent and pure and not (playing and source == PLAIN)
         if learning or learned[source] > 0:
             if learning:
                 if learned[source] == 0:
@@ -79,6 +96,12 @@ def suppress(x):
             prior = SMOOTHING * gain ** 2 * ratio + (1 - SMOOTHING) * np.maximum(ratio - 1, 0)
             gain = np.maximum(prior / (1 + prior), GAIN_FLOOR)
             spectrum = spectrum * gain
+        if learning and source == PLAIN:
+            since_snapshot += 1
+            if since_snapshot == SNAPSHOT_EVERY:
+                older = newer
+                newer = (noise[PLAIN].copy(), learned[PLAIN])
+                since_snapshot = 0
         restored = np.fft.irfft(spectrum, FRAME) * window
         block = overlap + restored[:HOP]
         overlap = restored[HOP:]
