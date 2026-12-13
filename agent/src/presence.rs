@@ -15,7 +15,7 @@ const LEAST_SENSITIVE_RISE: f64 = 1000.0;
 const RELEASE_FRACTION: f64 = 0.5;
 const BASELINE_FOLLOW: Duration = Duration::from_secs(10);
 const BASELINE_DROP: Duration = Duration::from_millis(500);
-const CONFIRM: Duration = Duration::from_millis(500);
+const CONFIRM: Duration = Duration::from_millis(480);
 pub const HOLD: Duration = Duration::from_secs(1);
 pub const STUCK: Duration = Duration::from_secs(600);
 const FAILURES_BEFORE_RESET: u32 = 10;
@@ -24,7 +24,8 @@ pub const INTEGRATION_TIMES: [&str; 7] = ["0.011840", "0.005920", "0.002960", "0
 pub const BASELINE_CEILING: f64 = 1600.0;
 const NOISE_MARGIN: f64 = 2.0;
 const SETTLE: Duration = Duration::from_secs(1);
-const CALIBRATION_SAMPLES: usize = 20;
+const CALIBRATION_SAMPLES: usize = 50;
+const CALIBRATION_TRIM_DIVISOR: usize = 10;
 const CALIBRATION_GAP: Duration = Duration::from_millis(100);
 const MINIMUM_CALIBRATION_SAMPLES: usize = 5;
 pub const MINIMUM_SENSITIVITY: u32 = 1;
@@ -54,15 +55,24 @@ pub fn calibrate(mut measure: impl FnMut(&'static str) -> Option<Vec<f64>>) -> O
         let Some(samples) = measure(integration_time).filter(|samples| samples.len() >= MINIMUM_CALIBRATION_SAMPLES) else {
             continue;
         };
-        let highest = samples.iter().cloned().fold(f64::MIN, f64::max);
-        let lowest = samples.iter().cloned().fold(f64::MAX, f64::min);
-        let calibration = Calibration { integration_time, baseline: highest, noise: highest - lowest };
-        if highest <= BASELINE_CEILING {
+        let calibration = Calibration { integration_time, baseline: highest(&samples), noise: noise(&samples) };
+        if calibration.baseline <= BASELINE_CEILING {
             return Some(calibration);
         }
         fallback = Some(calibration);
     }
     fallback
+}
+
+fn highest(samples: &[f64]) -> f64 {
+    samples.iter().cloned().fold(f64::MIN, f64::max)
+}
+
+fn noise(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let trim = sorted.len() / CALIBRATION_TRIM_DIVISOR;
+    sorted[sorted.len() - 1 - trim] - sorted[trim]
 }
 
 fn calibrate_sensor(device: &Device) -> f64 {
@@ -278,6 +288,17 @@ mod tests {
         });
         assert_eq!(calibration, Some(Calibration { integration_time: "0.002960", baseline: 1504.0, noise: 4.0 }));
         assert_eq!(tried, ["0.011840", "0.005920", "0.002960"]);
+    }
+
+    #[test]
+    fn calibration_noise_ignores_a_few_glitches() {
+        let mut samples: Vec<f64> = (0..CALIBRATION_SAMPLES).map(|index| 950.0 + (index % 4) as f64).collect();
+        samples[7] = 1300.0;
+        samples[19] = 1100.0;
+        samples[31] = 820.0;
+        let calibration = calibrate(|_| Some(samples.clone())).unwrap();
+        assert_eq!(calibration.noise, 3.0);
+        assert_eq!(calibration.baseline, 1300.0);
     }
 
     #[test]
