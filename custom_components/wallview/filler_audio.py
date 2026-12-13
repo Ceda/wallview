@@ -9,7 +9,7 @@ import wave
 TRIM_VERSION: Final = 1
 RATE: Final = 16000
 MIN_BYTES: Final = 6400
-MAX_BYTES: Final = 32000
+MAX_BYTES: Final = 48000
 FULL_SCALE: Final = 32768
 
 FRAME: Final = RATE // 100

@@ -31,6 +31,7 @@ from custom_components.wallview.filler_audio import (
 )
 from custom_components.wallview.fillers import (
     LANGUAGES,
+    TAG_MODELS,
     audio_tag,
     primary_subtag,
     spoken,
@@ -156,7 +157,7 @@ class FakePanel:
             "max_files": 24,
             "min_file_bytes": MIN_BYTES,
             "max_file_bytes": MAX_BYTES,
-            "max_set_bytes": 524288,
+            "max_set_bytes": 786432,
         }
         self.use_failures = 0
         self.put_failures = 0
@@ -212,13 +213,13 @@ class FakePanel:
         text = call.data["text"]
         self._check(1 <= len(text) <= 40 and text.isprintable(), "put: text")
         size = len(base64.b64decode(call.data["audio"], validate=True))
-        self._check(6400 <= size <= 32000 and size % 2 == 0, "put: audio")
+        self._check(6400 <= size <= 48000 and size % 2 == 0, "put: audio")
         if index == 0 or self.incoming_set != (key, count):
             self.incoming = {}
             self.incoming_set = (key, count)
         self.incoming[index] = size
         total = sum(self.incoming.values())
-        self._check(total <= 524288, "put: set size")
+        self._check(total <= 786432, "put: set size")
         self.puts.append(dict(call.data))
         if self.on_put is not None:
             self.on_put()
@@ -287,7 +288,6 @@ async def speech(hass: HomeAssistant, tmp_path: Path) -> AsyncGenerator[FakeTTS]
             tts_engine="tts.fake",
             tts_language="cs-CZ",
             tts_voice="vlasta",
-            stt_language="cs-CZ",
         )
         yield engine
         if engine.hang is not None:
@@ -670,7 +670,7 @@ async def test_rejected_phrases(
     wallview_entry: MockConfigEntry,
 ) -> None:
     """Test phrases that are too long or silent are left out."""
-    speech.audio["Moment."] = _wav(1.2)
+    speech.audio["Moment."] = _wav(1.6)
     speech.audio["Chvilku."] = _wav(amplitude=0)
     speech.audio["Podívám se na to."] = b"not a WAV"
     await _setup(hass, wallview_entry)
@@ -1280,6 +1280,49 @@ async def test_expressive_tag_with_a_tag_model(
 
 
 @pytest.mark.usefixtures("elevenlabs")
+async def test_tag_is_part_of_the_key(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test the same voice and model without the tag gives a new set."""
+    speech.model = "eleven_v4_turbo"
+    await _setup(hass, wallview_entry)
+    tagged = panel.commits[-1]["key"]
+
+    with patch.dict(TAG_MODELS, {"elevenlabs": frozenset()}):
+        hass.states.async_set("assist_satellite.panel", "listening")
+        hass.states.async_set("assist_satellite.panel", "idle")
+        await _settle(hass)
+
+    assert panel.commits[-1]["key"] != tagged
+    assert speech.spoken[len(CZECH) :] == list(CZECH)
+
+
+@pytest.mark.usefixtures("elevenlabs")
+async def test_regenerated_set_is_tagged(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test regenerating asks for the tagged phrases too."""
+    speech.model = "eleven_v4_turbo"
+    await _setup(hass, wallview_entry)
+    hass.data[DATA_TTS_MANAGER].mem_cache.clear()
+
+    await hass.services.async_call(
+        DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
+    )
+    await _settle(hass)
+
+    assert len(panel.commits) == 2
+    assert len(speech.spoken) == 2 * len(CZECH)
+    assert speech.spoken[-len(CZECH) :] == [f"[thoughtful] {text}" for text in CZECH]
+
+
+@pytest.mark.usefixtures("elevenlabs")
 async def test_no_tag_without_the_model_option(
     hass: HomeAssistant,
     speech: FakeTTS,
@@ -1366,6 +1409,11 @@ def test_peak_limit() -> None:
     assert max(_samples(prepare(_wav(amplitude=0.3)))) == int(0.3 * 32767)
 
 
+def test_longest_audio() -> None:
+    """Test a phrase of 1.5 s is still taken."""
+    assert len(prepare(_wav(1.45))) == MAX_BYTES == 48000
+
+
 @pytest.mark.parametrize(
     ("data", "reason"),
     [
@@ -1373,7 +1421,7 @@ def test_peak_limit() -> None:
         (_wav(rate=22050), "not 16 kHz mono 16-bit"),
         (_wav(amplitude=0), "silence"),
         (_wav(0.1), "s long"),
-        (_wav(1.2), "s long"),
+        (_wav(1.46), "1.51 s long"),
     ],
 )
 def test_rejected_audio(data: bytes, reason: str) -> None:
