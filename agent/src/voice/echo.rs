@@ -20,6 +20,9 @@ const DECIMATOR_HZ: f64 = 7600.0;
 const DECIMATOR_BETA: f64 = 7.0;
 const ALIGNMENT_MARGIN: usize = 256;
 const FIFO_LIMIT: usize = 4096;
+const LINEAR_QUEUE_LIMIT: usize = 1750;
+const LINEAR_QUEUE_HOLD: usize = 16_000;
+const NOTICE_INTERVAL_SAMPLES: u64 = 60 * 16_000;
 const REFERENCE_LIMIT: usize = 2 * (FIFO_LIMIT + ALIGNMENT_MARGIN);
 const FULL_SCALE: f64 = 32_768.0;
 const REFERENCE_AUDIBLE: f64 = 1e-7;
@@ -60,6 +63,12 @@ pub struct Loopback {
     received: bool,
     overflowed: bool,
     ended: bool,
+}
+
+impl Loopback {
+    pub fn received(&self) -> bool {
+        self.received
+    }
 }
 
 pub type SharedLoopback = Arc<Mutex<Loopback>>;
@@ -121,10 +130,12 @@ pub fn read_reference(mut stdout: impl Read, mut conditioner: ReferenceCondition
     loopback.lock().unwrap().ended = true;
 }
 
-pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
+pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, print: bool) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name(name.into()).spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("{line}");
+            if print {
+                eprintln!("{line}");
+            }
             if line.contains("overrun") {
                 overrun.store(true, Ordering::SeqCst);
             }
@@ -159,6 +170,10 @@ pub struct EchoPath {
     pushed: u64,
     suppressing: bool,
     audible: bool,
+    queue_limit: usize,
+    queue_hold: usize,
+    over: usize,
+    noticed: Option<u64>,
 }
 
 impl EchoPath {
@@ -188,6 +203,10 @@ impl EchoPath {
             pushed: 0,
             suppressing,
             audible: false,
+            queue_limit: if suppressing { FIFO_LIMIT } else { LINEAR_QUEUE_LIMIT },
+            queue_hold: if suppressing { 0 } else { LINEAR_QUEUE_HOLD },
+            over: 0,
+            noticed: None,
         }
     }
 
@@ -230,10 +249,14 @@ impl EchoPath {
             return Echo::Ended(output);
         }
         let overrun = self.overruns.iter().fold(false, |any, flag| flag.swap(false, Ordering::SeqCst) | any);
-        let overfull = shared.overflowed || shared.samples.len() > FIFO_LIMIT + ALIGNMENT_MARGIN || self.microphone.len() > FIFO_LIMIT;
+        self.over = if self.microphone.len() > self.queue_limit { self.over + samples.len() } else { 0 };
+        let overfull = shared.overflowed || shared.samples.len() > FIFO_LIMIT + ALIGNMENT_MARGIN || (self.microphone.len() > self.queue_limit && self.over >= self.queue_hold);
         if self.synced && (overrun || overfull) {
             self.resyncs += 1;
-            crate::log_notice!("voice: echo canceller streams realigned ({}, {} so far)", if overrun { "overrun" } else { "buffer limit" }, self.resyncs);
+            if self.noticed.is_none_or(|at| self.pushed >= at + NOTICE_INTERVAL_SAMPLES) {
+                self.noticed = Some(self.pushed);
+                crate::log_notice!("voice: echo canceller streams realigned ({}, {} so far, at most one notice a minute)", if overrun { "overrun" } else { "buffer limit" }, self.resyncs);
+            }
             self.flush(&mut output);
             output.extend_from_slice(samples);
             self.align(&mut shared);
@@ -405,6 +428,22 @@ mod tests {
         path.push(&[0.0; 512]);
         assert_eq!(path.resyncs, 2);
         assert!(loopback.lock().unwrap().samples.is_empty());
+    }
+
+    #[test]
+    fn a_linear_only_path_realigns_after_one_second_above_1750_queued_samples_and_a_suppressing_path_at_4096() {
+        let run = |linear_only: bool, pushes: usize| {
+            let loopback = SharedLoopback::default();
+            let mut path = if linear_only { EchoPath::linear_only(loopback.clone(), Vec::new()) } else { EchoPath::new(Preset::Balanced, loopback.clone(), Vec::new()) };
+            feed(&loopback, 1);
+            for _ in 0..pushes {
+                path.push(&[0.0; 512]);
+            }
+            path.resyncs()
+        };
+        assert_eq!(run(true, 12), 0);
+        assert_eq!(run(true, 40), 1);
+        assert_eq!(run(false, 12), 1);
     }
 
     #[test]

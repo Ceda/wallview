@@ -21,6 +21,8 @@ const FULL_SCALE: f64 = 32_768.0;
 pub const WAKE_GAIN_DB: i32 = 24;
 const WAKE_HOLD_SAMPLES: usize = SAMPLE_RATE as usize;
 const WAKE_LAG_LIMIT: usize = SAMPLE_RATE as usize / 8;
+const WAKE_LAG_ENTER: usize = WAKE_LAG_LIMIT / 2;
+const WAKE_REPORT_SAMPLES: usize = 60 * SAMPLE_RATE as usize;
 const WAKE_FADE_SAMPLES: usize = 128;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
@@ -60,11 +62,15 @@ struct WakeFeed {
     quiet: usize,
     fresh: usize,
     linear_end: u64,
+    lagging: bool,
+    deaf: usize,
+    lost: u32,
+    since_report: usize,
 }
 
 impl WakeFeed {
     fn new() -> Self {
-        WakeFeed { plain: VecDeque::new(), first: 0, cursor: 0, quiet: WAKE_HOLD_SAMPLES, fresh: 0, linear_end: 0 }
+        WakeFeed { plain: VecDeque::new(), first: 0, cursor: 0, quiet: WAKE_HOLD_SAMPLES, fresh: 0, linear_end: 0, lagging: true, deaf: 0, lost: 0, since_report: 0 }
     }
 
     fn hear(&mut self, sample: f32) {
@@ -86,6 +92,7 @@ impl WakeFeed {
 
     fn restart(&mut self) {
         self.linear_end = self.end();
+        self.lagging = true;
         self.release();
     }
 
@@ -106,13 +113,35 @@ impl WakeFeed {
         self.trim();
     }
 
+    fn take_report(&mut self) -> Option<(usize, u32)> {
+        if self.since_report < WAKE_REPORT_SAMPLES {
+            return None;
+        }
+        self.since_report = 0;
+        let report = (self.deaf > 0).then_some((self.deaf, self.lost));
+        self.deaf = 0;
+        self.lost = 0;
+        report
+    }
+
     fn advance(&mut self, linear: Option<(u64, &[f32])>, active: bool) -> Vec<Heard> {
         let mut output = Vec::new();
         if let Some((start, samples)) = linear {
             self.linear_end = start + samples.len() as u64;
         }
-        let behind = self.end().saturating_sub(self.linear_end) > WAKE_LAG_LIMIT as u64;
-        self.quiet = if active && !behind { 0 } else { self.quiet.saturating_add(self.fresh) };
+        let lag = self.end().saturating_sub(self.linear_end);
+        let was_lagging = self.lagging;
+        let threshold = if was_lagging { WAKE_LAG_ENTER } else { WAKE_LAG_LIMIT };
+        self.lagging = lag > threshold as u64;
+        if active && self.lagging {
+            self.deaf += self.fresh;
+            self.lost += u32::from(!was_lagging);
+        }
+        self.since_report += self.fresh;
+        if self.lagging {
+            self.release();
+        }
+        self.quiet = if active && !self.lagging { 0 } else { self.quiet.saturating_add(self.fresh) };
         self.fresh = 0;
         if self.plain_mode() {
             self.take_plain(self.end(), &mut output);
@@ -415,7 +444,9 @@ impl Conditioner {
                 match echo {
                     Echo::Samples(samples) => samples,
                     Echo::Ended(samples) => {
-                        crate::log_warning!("voice: the speaker loopback ended, echo cancellation off until the microphone reopens");
+                        if !self.reattachable {
+                            crate::log_warning!("voice: the speaker loopback ended, echo cancellation off until the microphone reopens");
+                        }
                         ended = true;
                         samples
                     }
@@ -439,6 +470,9 @@ impl Conditioner {
                 None => (None, false),
             };
             let heard = feed.advance(arrived, active);
+            if let Some((deaf, lost)) = feed.take_report() {
+                crate::log_notice!("voice: while the speaker played, the wake word heard the plain microphone for {:.1} s of the last minute because the echo canceller lagged by more than 125 ms ({lost} times)", deaf as f64 / f64::from(SAMPLE_RATE));
+            }
             self.emit_wake(heard);
         }
         self.wake.limiter.resync();
@@ -811,6 +845,83 @@ mod tests {
     }
 
     #[test]
+    fn the_wake_feed_does_not_flip_while_the_lag_hovers_around_the_limit() {
+        let mut feed = WakeFeed::new();
+        let mut heard = Vec::new();
+        let mut linear_end = 0u64;
+        let mut modes = Vec::new();
+        for push in 0..120u64 {
+            feed_plain(&mut feed, push * 512..(push + 1) * 512);
+            let lag = if push < 14 { 600 + 100 * push } else if push % 2 == 0 { WAKE_LAG_LIMIT as u64 - 100 } else { WAKE_LAG_LIMIT as u64 + 100 };
+            let end = (((push + 1) * 512).saturating_sub(lag) / 128 * 128).max(linear_end);
+            let linear = marked(linear_end..end, 0.5);
+            let before = heard.len();
+            heard.extend(step(&mut feed, Some((linear_end, &linear)), true));
+            modes.push(heard[before..].iter().any(|sample| sample.fract() == 0.5));
+            linear_end = end;
+            if push >= 15 {
+                assert_eq!(heard.len() as u64, (push + 1) * 512, "push {push}");
+            }
+        }
+        assert_eq!(feed.lost, 1);
+        assert_eq!(indices(&heard), (0..heard.len() as u64).collect::<Vec<_>>());
+        let flips = modes.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert!(flips <= 2, "{flips} {modes:?}");
+        assert!(modes[8..14].iter().all(|&linear| linear));
+        assert!(!modes[20..].iter().any(|&linear| linear));
+    }
+
+    #[test]
+    fn the_wake_feed_enters_the_linear_output_again_only_when_the_lag_is_half_the_limit() {
+        let mut feed = WakeFeed::new();
+        let mut linear_end = 0u64;
+        let mut read = |feed: &mut WakeFeed, push: u64, lag: Option<u64>| -> bool {
+            feed_plain(feed, push * 512..(push + 1) * 512);
+            let new_end = match lag {
+                Some(lag) => ((push + 1) * 512).saturating_sub(lag) / 128 * 128,
+                None => linear_end,
+            }
+            .max(linear_end);
+            let samples = marked(linear_end..new_end, 0.5);
+            let heard = step(feed, Some((linear_end, &samples)), true);
+            linear_end = new_end;
+            heard.iter().any(|sample| sample.fract() == 0.5)
+        };
+        assert!(read(&mut feed, 0, Some(300)));
+        assert!(read(&mut feed, 1, Some(300)));
+        for push in 2..7 {
+            read(&mut feed, push, None);
+        }
+        for push in 7..12 {
+            assert!(!read(&mut feed, push, Some(WAKE_LAG_LIMIT as u64 - 100)), "push {push}");
+        }
+        assert!((12..18).any(|push| read(&mut feed, push, Some(WAKE_LAG_ENTER as u64 - 200))));
+    }
+
+    #[test]
+    fn the_wake_feed_counts_the_time_it_hears_the_plain_microphone_while_the_reference_plays() {
+        let mut feed = WakeFeed::new();
+        let mut linear_end = 0u64;
+        let mut reports = Vec::new();
+        for push in 0..(2 * WAKE_REPORT_SAMPLES / 512) as u64 {
+            feed_plain(&mut feed, push * 512..(push + 1) * 512);
+            let end = ((push + 1) * 512).saturating_sub(WAKE_LAG_LIMIT as u64 + 300) / 128 * 128;
+            let linear = marked(linear_end..end, 0.5);
+            step(&mut feed, Some((linear_end, &linear)), true);
+            linear_end = end;
+            reports.extend(feed.take_report());
+        }
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|&(deaf, lost)| deaf > WAKE_REPORT_SAMPLES - 4096 && lost <= 1));
+        let mut quiet = WakeFeed::new();
+        for push in 0..(WAKE_REPORT_SAMPLES / 512 + 1) as u64 {
+            feed_plain(&mut quiet, push * 512..(push + 1) * 512);
+            step(&mut quiet, None, false);
+        }
+        assert_eq!(quiet.take_report(), None);
+    }
+
+    #[test]
     fn the_join_replaces_a_step_between_the_sources_with_a_raised_cosine_of_one_block() {
         for (first, second) in [(0.0f32, 1000.0f32), (1000.0, 0.0)] {
             let mut join = Join::new();
@@ -852,12 +963,16 @@ mod tests {
     const ECHO_DELAY: usize = 800;
 
     fn scene(periods: usize, playing: std::ops::Range<usize>) -> Scene {
+        scene_when(periods, |period| playing.contains(&period))
+    }
+
+    fn scene_when(periods: usize, playing: impl Fn(usize) -> bool) -> Scene {
         let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
         let mut probe = ReferenceConditioner::new(high_pass(), 0);
         let mut decimated: Vec<f32> = Vec::new();
         let (mut reference, mut microphone) = (Vec::new(), Vec::new());
         for period in 0..periods {
-            let amplitude = if playing.contains(&period) { 0.2 * 32767.0 } else { 0.0 };
+            let amplitude = if playing(period) { 0.2 * 32767.0 } else { 0.0 };
             let bytes: Vec<u8> = (0..REFERENCE_PERIOD_FRAMES)
                 .flat_map(|_| {
                     let value = (noise.next() * amplitude) as i16;
@@ -1072,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_that_stops_for_a_few_periods_makes_the_wake_path_give_up_and_come_back() {
+    fn a_reference_stalled_for_160_ms_makes_the_wake_path_give_up_and_come_back() {
         let scene = scene(PERIODS, PLAYING);
         let loopback = SharedLoopback::default();
         let mut conditioner = linear_wake(&loopback);
@@ -1101,18 +1216,22 @@ mod tests {
 
     #[test]
     fn an_overrun_in_the_middle_of_playback_loses_and_repeats_no_wake_sample() {
-        let scene = scene(PERIODS, PLAYING);
+        let overrun_at = PLAYING.start + 250;
+        let scene = scene_when(PERIODS, |period| PLAYING.contains(&period) && !(overrun_at + 5..overrun_at + 25).contains(&period));
         let loopback = SharedLoopback::default();
         let flag = Arc::new(AtomicBool::new(false));
         let mut conditioner = Conditioner::with_linear_wake(EchoPath::linear_only(loopback.clone(), vec![flag.clone()]));
         let overran = drive(&scene, |period, reference, reference_bytes, microphone_bytes| {
             echo::deliver(reference, reference_bytes, &loopback);
-            if period == PLAYING.start + 250 {
+            if period == overrun_at {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             conditioner.push(microphone_bytes, 12)
         });
         let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), 12);
+        assert_eq!(conditioner.echo.as_ref().unwrap().resyncs(), 1);
+        let late = |pushes: &[Vec<Chunk>]| wake_bytes(&pushes[PLAYING.end - 30..PLAYING.end]);
+        assert!(rms(&late(&overran)) < rms(&late(&plain)) / 4.0);
         assert_eq!(wake_samples_until(&overran, overran.len()), wake_samples_until(&plain, plain.len()));
         assert!(lag_after_each_push(&overran, &plain).iter().all(|&behind| behind <= WAKE_LAG_LIMIT + 2 * CHUNK_SAMPLES));
         assert_eq!(wake_bytes(&overran[PERIODS - 20..]), wake_bytes(&plain[PERIODS - 20..]));

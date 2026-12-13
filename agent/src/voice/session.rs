@@ -29,7 +29,7 @@ use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS
 
 const TICK: Duration = Duration::from_millis(50);
 const MICROPHONE_RETRY: Duration = Duration::from_secs(5);
-const MICROPHONE_QUEUE: usize = 64;
+const MICROPHONE_QUEUE: usize = 128;
 const API_QUEUE_BYTES: usize = 1 << 20;
 const SILENT_ANSWER: Duration = Duration::from_secs(60);
 const PLAYBACK_GRACE: Duration = Duration::from_secs(5);
@@ -62,6 +62,7 @@ struct Queued {
     microphone: AtomicUsize,
     api: AtomicUsize,
     dropping: AtomicBool,
+    microphone_dropped: AtomicBool,
     closed: Mutex<bool>,
 }
 
@@ -83,6 +84,9 @@ impl Inbox {
 
     fn microphone(&self, generation: u64, chunk: Chunk) -> bool {
         if !reserve(&self.queued.microphone, 1, MICROPHONE_QUEUE) {
+            if !self.queued.microphone_dropped.swap(true, Ordering::SeqCst) {
+                crate::log_notice!("voice: the session is not keeping up, dropping microphone chunks");
+            }
             return true;
         }
         let sent = self.messages.send(Inbound::Microphone(generation, chunk)).is_ok();
@@ -652,11 +656,11 @@ impl Worker {
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = if chunk_parts(&wake, &stream, false).0 { self.hear(now, &wake) } else { Vec::new() };
+                let actions = if carries_wake(&wake) { self.hear(now, &wake) } else { Vec::new() };
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
-                if chunk_parts(&wake, &stream, self.pipeline.streaming()).1 {
+                if carries_stream(&stream, self.pipeline.streaming()) {
                     let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound());
                     if self.playback.is_some() || cue_due {
                         stream.fill(0);
@@ -1215,8 +1219,12 @@ fn capture_injection(mode: Mode, run_wants_it: bool, listener: bool) -> Option<I
     }
 }
 
-fn chunk_parts(wake: &WakeChunk, stream: &[u8], streaming: bool) -> (bool, bool) {
-    (!wake.0.is_empty(), streaming && !stream.is_empty())
+fn carries_wake(wake: &WakeChunk) -> bool {
+    !wake.0.is_empty()
+}
+
+fn carries_stream(stream: &[u8], streaming: bool) -> bool {
+    streaming && !stream.is_empty()
 }
 
 fn listener_changed(capture_listening: bool, injected: bool, listener: bool, run_wants_it: bool) -> bool {
@@ -1489,15 +1497,11 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_with_only_a_wake_part_or_only_a_stream_part_does_only_that_work() {
+    fn a_chunk_is_handled_by_the_parts_it_carries() {
         let (wake, none) = (WakeChunk(vec![0; 1024]), WakeChunk(Vec::new()));
         let stream = vec![0u8; 1024];
-        assert_eq!(chunk_parts(&wake, &[], true), (true, false));
-        assert_eq!(chunk_parts(&none, &stream, true), (false, true));
-        assert_eq!(chunk_parts(&wake, &stream, true), (true, true));
-        assert_eq!(chunk_parts(&none, &[], true), (false, false));
-        assert_eq!(chunk_parts(&none, &stream, false), (false, false));
-        assert_eq!(chunk_parts(&wake, &stream, false), (true, false));
+        assert!(carries_wake(&wake) && !carries_wake(&none));
+        assert!(carries_stream(&stream, true) && !carries_stream(&[], true) && !carries_stream(&stream, false));
     }
 
     #[test]
@@ -1524,6 +1528,7 @@ mod tests {
         for _ in 0..MICROPHONE_QUEUE * 2 {
             assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
         }
+        assert!(inbox.queued.microphone_dropped.load(Ordering::SeqCst));
         inbox.post(Inbound::PlaybackFinished(1, true));
         let received: Vec<Inbound> = messages.try_iter().collect();
         let microphone = received.iter().filter(|message| matches!(message, Inbound::Microphone(..))).count();
