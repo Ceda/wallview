@@ -468,7 +468,7 @@ mod tests {
         let microphone: Vec<u8> = (0..count)
             .flat_map(|index| {
                 let value = if index == SETTLE_SAMPLES + 1000 { 8000i32 << 16 } else { 0 };
-                (0..CAPTURE_CHANNELS).flat_map(move |channel| (if channel == 2 { value } else { 0 }).to_le_bytes())
+                (0..CAPTURE_CHANNELS).flat_map(move |channel| (if channel >= 2 { value } else { 0 }).to_le_bytes())
             })
             .collect();
         let input = Input { microphone, references: Vec::new(), microphone_period: MICROPHONE_PERIOD, reference_period: REFERENCE_PERIOD };
