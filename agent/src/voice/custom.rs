@@ -215,21 +215,43 @@ fn arc(samples: Vec<i16>) -> Arc<[i16]> {
     samples.into()
 }
 
-pub fn read_set(directory: &Path, classic: &Sounds, classic_thinking: &Thinking) -> Result<Sounds, Rejection> {
+pub struct Files {
+    wake: Vec<i16>,
+    follow_up: Option<Vec<i16>>,
+    error: Option<Vec<i16>>,
+    chime: Option<Vec<i16>>,
+    start: Option<Vec<i16>>,
+    looped: Option<Vec<i16>>,
+}
+
+impl Files {
+    pub fn assemble(self, classic: &Sounds, classic_thinking: &Thinking) -> Sounds {
+        Sounds {
+            wake: arc(self.wake),
+            follow_up: self.follow_up.map_or_else(|| classic.follow_up.clone(), arc),
+            error: self.error.map_or_else(|| classic.error.clone(), arc),
+            chime: self.chime.map_or_else(|| classic.chime.clone(), arc),
+            tick: classic.tick.clone(),
+            thinking: Some(thinking(self.start, self.looped, classic_thinking)),
+        }
+    }
+}
+
+pub fn read_files(directory: &Path) -> Result<Files, Rejection> {
     let wake = read_slot(directory, Slot::Wake).map_err(Rejection::Invalid)?.ok_or_else(|| Rejection::Invalid("wake.wav is missing".into()))?;
-    let follow_up = read_slot(directory, Slot::FollowUp).map_err(Rejection::Invalid)?;
-    let error = read_slot(directory, Slot::Error).map_err(Rejection::Invalid)?;
-    let chime = read_slot(directory, Slot::Chime).map_err(Rejection::Invalid)?;
-    let start = read_slot(directory, Slot::ThinkingStart).map_err(Rejection::Invalid)?;
-    let looped = read_slot(directory, Slot::Thinking).map_err(Rejection::Invalid)?;
-    Ok(Sounds {
-        wake: arc(wake),
-        follow_up: follow_up.map_or_else(|| classic.follow_up.clone(), arc),
-        error: error.map_or_else(|| classic.error.clone(), arc),
-        chime: chime.map_or_else(|| classic.chime.clone(), arc),
-        tick: classic.tick.clone(),
-        thinking: Some(thinking(start, looped, classic_thinking)),
+    Ok(Files {
+        wake,
+        follow_up: read_slot(directory, Slot::FollowUp).map_err(Rejection::Invalid)?,
+        error: read_slot(directory, Slot::Error).map_err(Rejection::Invalid)?,
+        chime: read_slot(directory, Slot::Chime).map_err(Rejection::Invalid)?,
+        start: read_slot(directory, Slot::ThinkingStart).map_err(Rejection::Invalid)?,
+        looped: read_slot(directory, Slot::Thinking).map_err(Rejection::Invalid)?,
     })
+}
+
+#[cfg(test)]
+pub fn read_set(directory: &Path, classic: &Sounds, classic_thinking: &Thinking) -> Result<Sounds, Rejection> {
+    read_files(directory).map(|files| files.assemble(classic, classic_thinking))
 }
 
 fn thinking(start: Option<Vec<i16>>, looped: Option<Vec<i16>>, fallback: &Thinking) -> Thinking {
@@ -264,6 +286,7 @@ pub fn signature(directory: &Path) -> Signature {
 }
 
 struct State {
+    valid: bool,
     sounds: Option<Arc<Sounds>>,
     signature: Option<Signature>,
     reported: Option<String>,
@@ -272,6 +295,7 @@ struct State {
 pub struct Custom {
     directory: PathBuf,
     state: Mutex<State>,
+    gate: Mutex<()>,
     #[cfg(test)]
     loads: AtomicUsize,
 }
@@ -280,7 +304,8 @@ impl Custom {
     pub fn new(directory: PathBuf) -> Custom {
         Custom {
             directory,
-            state: Mutex::new(State { sounds: None, signature: None, reported: None }),
+            state: Mutex::new(State { valid: false, sounds: None, signature: None, reported: None }),
+            gate: Mutex::new(()),
             #[cfg(test)]
             loads: AtomicUsize::new(0),
         }
@@ -291,7 +316,7 @@ impl Custom {
     }
 
     pub fn valid(&self) -> bool {
-        self.state.lock().unwrap().sounds.is_some()
+        self.state.lock().unwrap().valid
     }
 
     pub fn changed(&self) -> bool {
@@ -300,24 +325,23 @@ impl Custom {
     }
 
     pub fn reload(&self, cache: &Cache, wanted: bool) -> bool {
+        let _gate = self.gate.lock().unwrap();
         let signature = signature(&self.directory);
-        let outcome = if self.directory.is_dir() {
-            let (classic, classic_thinking) = cache.fallbacks();
-            read_set(&self.directory, classic, classic_thinking)
-        } else {
-            Err(Rejection::NoDirectory)
-        };
+        let files = if self.directory.is_dir() { read_files(&self.directory) } else { Err(Rejection::NoDirectory) };
         #[cfg(test)]
         self.loads.fetch_add(1, Ordering::SeqCst);
-        let message = match &outcome {
+        let message = match &files {
             Ok(_) => None,
             Err(Rejection::NoDirectory) => wanted.then(|| Rejection::NoDirectory.to_string()),
             Err(rejection) => Some(rejection.to_string()),
         };
-        let valid = outcome.is_ok();
+        let valid = files.is_ok();
         let report = {
             let mut state = self.state.lock().unwrap();
-            state.sounds = outcome.ok().map(Arc::new);
+            state.valid = valid;
+            if !valid {
+                state.sounds = None;
+            }
             state.signature = Some(signature);
             if message != state.reported {
                 state.reported = message.clone();
@@ -328,6 +352,23 @@ impl Custom {
         };
         if let Some(reason) = report {
             crate::log_notice!("voice: the Custom sound set is not used, Classic plays: {reason}");
+        }
+        if let Ok(files) = files {
+            let (classic, classic_thinking) = cache.fallbacks();
+            let assembled = Arc::new(files.assemble(classic, classic_thinking));
+            let mut state = self.state.lock().unwrap();
+            if state.valid {
+                state.sounds = Some(assembled);
+            }
+        }
+        valid
+    }
+
+    pub fn refresh(&self, cache: &Cache, wanted: bool, on_change: impl FnOnce()) -> bool {
+        let was = self.valid();
+        let valid = self.reload(cache, wanted);
+        if valid != was {
+            on_change();
         }
         valid
     }
@@ -739,6 +780,82 @@ mod tests {
         assert_eq!(own[1..], classic[1..]);
         let preview = sounds::preview_in(&cache, &custom, SoundSet::Custom).unwrap();
         assert_eq!(preview[..own[0].len()], own[0][..]);
+    }
+
+    #[test]
+    fn a_change_of_validity_is_announced_once_per_change() {
+        let directory = Directory::new("refresh");
+        let (cache, custom) = state_with(&directory);
+        let notices = std::cell::Cell::new(0);
+        let refresh = |custom: &Custom| custom.refresh(&cache, false, || notices.set(notices.get() + 1));
+        assert!(!refresh(&custom));
+        assert_eq!(notices.get(), 0);
+        directory.put(Slot::Wake, &valid_for(Slot::Wake));
+        assert!(refresh(&custom));
+        assert_eq!(notices.get(), 1);
+        directory.put(Slot::Chime, &valid_for(Slot::Chime));
+        assert!(refresh(&custom));
+        assert_eq!(notices.get(), 1);
+        directory.write("chime.wav", b"bad");
+        assert!(!refresh(&custom));
+        assert_eq!(notices.get(), 2);
+        assert!(!refresh(&custom));
+        fs::remove_dir_all(&directory.0).unwrap();
+        assert!(!refresh(&custom));
+        assert_eq!(notices.get(), 2);
+    }
+
+    #[test]
+    fn a_valid_set_is_known_before_any_fallback_is_rendered() {
+        let directory = Directory::new("early");
+        directory.put(Slot::Wake, &valid_for(Slot::Wake));
+        assert!(read_files(&directory.0).is_ok());
+        directory.write("error.wav", b"bad");
+        assert!(read_files(&directory.0).is_err());
+    }
+
+    #[test]
+    fn a_classic_start_without_a_directory_renders_nothing() {
+        let directory = Directory::new("classic-start");
+        fs::remove_dir_all(&directory.0).unwrap();
+        let (cache, custom) = state_with(&directory);
+        let notices = std::cell::Cell::new(0);
+        sounds::start_in(&cache, &custom, SoundSet::Classic, &|| false, &|| notices.set(notices.get() + 1));
+        for set in SoundSet::ALL {
+            assert!(cache.get(set).is_none(), "{set:?} was rendered");
+        }
+        assert!(!custom.valid());
+        assert_eq!(notices.get(), 0);
+        assert_eq!(custom.loads(), 1);
+    }
+
+    #[test]
+    fn a_start_with_a_set_but_without_a_directory_renders_only_that_set() {
+        let directory = Directory::new("wood-start");
+        fs::remove_dir_all(&directory.0).unwrap();
+        let (cache, custom) = state_with(&directory);
+        sounds::start_in(&cache, &custom, SoundSet::Glass, &|| false, &|| {});
+        assert!(cache.get(SoundSet::Glass).is_some());
+        for set in [SoundSet::Wood, SoundSet::Air, SoundSet::Classic] {
+            assert!(cache.get(set).is_none(), "{set:?} was rendered");
+        }
+        let (cache, custom) = state_with(&directory);
+        sounds::start_in(&cache, &custom, SoundSet::Custom, &|| true, &|| {});
+        for set in SoundSet::BUILT_IN {
+            assert!(cache.get(set).is_none(), "{set:?} was rendered");
+        }
+    }
+
+    #[test]
+    fn a_start_with_a_valid_directory_loads_the_set_and_announces_it() {
+        let directory = Directory::new("valid-start");
+        directory.put(Slot::Wake, &valid_for(Slot::Wake));
+        let (cache, custom) = state_with(&directory);
+        let notices = std::cell::Cell::new(0);
+        sounds::start_in(&cache, &custom, SoundSet::Classic, &|| false, &|| notices.set(notices.get() + 1));
+        assert!(custom.valid());
+        assert!(custom.current().is_some());
+        assert_eq!(notices.get(), 1);
     }
 
     fn state_with(directory: &Directory) -> (Cache, Custom) {

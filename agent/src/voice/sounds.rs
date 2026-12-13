@@ -35,7 +35,7 @@ pub enum SoundSet {
 
 impl SoundSet {
     pub const ALL: [SoundSet; 5] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic, SoundSet::Custom];
-    const BUILT_IN: [SoundSet; 4] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic];
+    pub(super) const BUILT_IN: [SoundSet; 4] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic];
     pub const DEFAULT: SoundSet = SoundSet::Classic;
 
     pub fn listed(custom_valid: bool) -> Vec<SoundSet> {
@@ -129,7 +129,7 @@ impl Cache {
         Cache { cells: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()] }
     }
 
-    fn get(&self, set: SoundSet) -> Option<&Sounds> {
+    pub(super) fn get(&self, set: SoundSet) -> Option<&Sounds> {
         self.cells[set.cell()?].get()
     }
 
@@ -194,10 +194,14 @@ static CACHE: Cache = Cache::new();
 static CUSTOM: LazyLock<Custom> = LazyLock::new(|| Custom::new(PathBuf::from(custom::DIRECTORY)));
 
 pub fn prepare(set: SoundSet) {
+    prepare_in(&CACHE, &CUSTOM, set);
+}
+
+fn prepare_in(cache: &Cache, custom: &Custom, set: SoundSet) {
     if set == SoundSet::Custom {
-        CUSTOM.reload(&CACHE, true);
+        custom.reload(cache, true);
     } else {
-        CACHE.prepare(set);
+        cache.prepare(set);
     }
 }
 
@@ -205,16 +209,24 @@ pub fn custom_valid() -> bool {
     CUSTOM.valid()
 }
 
-pub fn follow_custom_directory(restored: SoundSet, wanted: impl Fn() -> bool) {
-    prepare(restored);
-    if restored != SoundSet::Custom {
-        CUSTOM.reload(&CACHE, wanted());
-    }
+pub fn follow_custom_directory(restored: SoundSet, wanted: impl Fn() -> bool, on_change: impl Fn()) {
+    start_in(&CACHE, &CUSTOM, restored, &wanted, &on_change);
     loop {
         thread::sleep(WATCH_INTERVAL);
         if CUSTOM.changed() {
-            CUSTOM.reload(&CACHE, wanted());
+            CUSTOM.refresh(&CACHE, wanted(), &on_change);
         }
+    }
+}
+
+pub(super) fn start_in(cache: &Cache, custom: &Custom, restored: SoundSet, wanted: &impl Fn() -> bool, on_change: &impl Fn()) {
+    if restored == SoundSet::Custom {
+        custom.refresh(cache, true, on_change);
+    } else {
+        if restored != SoundSet::Classic {
+            cache.prepare(restored);
+        }
+        custom.refresh(cache, wanted(), on_change);
     }
 }
 
@@ -244,9 +256,10 @@ pub(super) fn preview_in(cache: &Cache, custom: &Custom, set: SoundSet) -> Optio
     cache.preview(set).map(|samples| to_bytes(&samples))
 }
 
+static LEVEL_TARGETS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(RECIPES).expect("the embedded sound recipes are valid JSON"));
+
 pub(super) fn level_target(name: &str) -> f64 {
-    let recipes: Value = serde_json::from_str(RECIPES).expect("the embedded sound recipes are valid JSON");
-    recipes["sets"]["wood"][name]["level"][1].as_f64().expect("the recipes give the level of every sound")
+    LEVEL_TARGETS["sets"]["wood"][name]["level"][1].as_f64().expect("the recipes give the level of every sound")
 }
 
 fn seconds(value: f64) -> usize {

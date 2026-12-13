@@ -5,7 +5,7 @@ usage() {
 	echo "usage: voice-sounds.sh root@PANEL install DIR" >&2
 	echo "       voice-sounds.sh root@PANEL remove" >&2
 	echo "       voice-sounds.sh root@PANEL status" >&2
-	echo "install and remove need the panel lock (tools/panel-lock.sh) held by the caller" >&2
+	echo "install and remove refuse unless the panel lock is held; they cannot tell whose it is, so take it yourself first (tools/panel-lock.sh)" >&2
 	exit 2
 }
 
@@ -73,7 +73,7 @@ for name in $NAMES; do
 		failed=1
 		continue
 	fi
-	HEADER=$(od -An -v -tu1 -N36 "$file" | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')
+	HEADER=$(dd if="$file" bs=1 count=36 2>/dev/null | od -An -v -tu1 | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')
 	if [ "$(field 1-4)" != "82 73 70 70" ] || [ "$(field 9-12)" != "87 65 86 69" ] || [ "$(field 13-16)" != "102 109 116 32" ]; then
 		echo "$name: not a RIFF WAVE file with the fmt chunk first"
 		failed=1

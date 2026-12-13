@@ -316,9 +316,12 @@ impl Voice {
     }
 
     fn follow_sounds(&self) {
-        let voice = self.clone();
+        let wanting = self.clone();
+        let notifying = self.clone();
         let restored = self.stored_sound_set();
-        let spawned = thread::Builder::new().name("voice-sounds".into()).spawn(move || sounds::follow_custom_directory(restored, move || voice.stored_sound_set() == SoundSet::Custom));
+        let spawned = thread::Builder::new()
+            .name("voice-sounds".into())
+            .spawn(move || sounds::follow_custom_directory(restored, move || wanting.stored_sound_set() == SoundSet::Custom, move || notifying.changed()));
         if let Err(error) = spawned {
             crate::log_warning!("voice: cannot prepare the sound sets, the Classic sounds play: {error}");
         }
@@ -526,8 +529,16 @@ impl Voice {
         self.stored_sound_set().resolved(sounds::custom_valid())
     }
 
+    pub fn custom_sound_set_valid(&self) -> bool {
+        sounds::custom_valid()
+    }
+
     pub fn choose_sound_set(&self, set: SoundSet) {
+        let listed = sounds::custom_valid();
         sounds::prepare(set);
+        if sounds::custom_valid() != listed {
+            self.changed();
+        }
         if set == SoundSet::Custom && !sounds::custom_valid() {
             crate::log_notice!("voice: the Custom sound set was not chosen, it has no valid files");
             return;
