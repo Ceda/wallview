@@ -479,7 +479,7 @@ impl Conditioner {
             };
             let heard = feed.advance(arrived, active);
             if let Some((deaf, lost)) = feed.take_report() {
-                crate::log_notice!("voice: while the speaker played, the wake word heard the plain microphone for {:.1} s of the last minute because the echo canceller's output lagged by more than 125 ms and had not come back under 62 ms ({lost} times)", deaf as f64 / f64::from(SAMPLE_RATE));
+                crate::log_notice!("voice: while the speaker played, the wake word heard the plain microphone for {:.1} s of the last minute because the echo canceller's output lagged by more than 125 ms and had not come back under 62.5 ms ({lost} times)", deaf as f64 / f64::from(SAMPLE_RATE));
             }
             self.emit_wake(heard);
         }
