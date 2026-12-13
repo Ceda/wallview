@@ -416,7 +416,7 @@ fn chosen_screen(stated: Option<Screen>, silent: bool) -> Screen {
 
 fn drawn(kind: Kind, facts: &Facts, minute: Option<(u32, u32, u32)>) -> Drawn {
     match kind {
-        Kind::Clock { .. } => Drawn::Frame(kind, Box::default(), minute),
+        Kind::Clock { .. } => Drawn::Frame(kind, Box::new(Facts { language: facts.language.clone(), ..Facts::default() }), minute),
         _ => Drawn::Frame(kind, Box::new(facts.clone()), minute),
     }
 }
@@ -508,7 +508,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     }
                     pending = Some(match &wanted {
                         Drawn::Frame(kind, ..) => {
-                            let view = View { kind: *kind, facts: &current, strings: options.language.strings(), time };
+                            let view = View { kind: *kind, facts: &current, strings: current.language(options.language).strings(), time };
                             Pending::Frame(crate::draw(&fonts, &view).0)
                         }
                         Drawn::Black => Pending::Black,

@@ -125,6 +125,7 @@ fn sample() -> Facts {
     Facts {
         name: "WallView A1B2".into(),
         version: "2026.12.1".into(),
+        language: None,
         wifi_configured: true,
         wifi_connected: true,
         ssid: Some("HomeNet".into()),
@@ -462,7 +463,7 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         }
         match surface {
             Surface::Frame(kind) => {
-                let view = View { kind, facts: current, strings: language.strings(), time };
+                let view = View { kind, facts: current, strings: current.language(language).strings(), time };
                 save(&draw(&fonts, &view).0, png)?;
             }
             Surface::Black => save(&black(), png)?,

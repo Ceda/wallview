@@ -12,6 +12,7 @@ use crate::api::{
 use crate::brightness::{percent_of_duty, Level, Phase, EFFECTS};
 use crate::device::Device;
 use crate::incidents::{self, Reading, Sensor as IncidentSensor};
+use crate::language::Choice;
 use crate::media::{self, State as MediaState};
 use crate::presence::{MAXIMUM_SENSITIVITY, MINIMUM_SENSITIVITY};
 use crate::radio::Mode;
@@ -106,6 +107,8 @@ pub const FILLER_WORDS: u32 = 79;
 pub const VOICE_FILLERS_USE: u32 = 80;
 pub const VOICE_FILLERS_PUT: u32 = 81;
 pub const VOICE_FILLERS_COMMIT: u32 = 82;
+pub const LANGUAGE: u32 = 83;
+pub const HOME_ASSISTANT_LANGUAGE: u32 = 84;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -276,6 +279,7 @@ pub fn list(device: &Device) -> Vec<Encoded> {
         },
     ));
     messages.extend(screensaver_entities());
+    messages.push(language_entity());
     messages.extend(voice_entities());
     messages.extend(sound_entities());
     messages.push(media_player_entity());
@@ -352,6 +356,15 @@ pub fn list(device: &Device) -> Vec<Encoded> {
             name: "pair".into(),
             key: PAIR,
             args: vec![ListEntitiesServicesArgument { name: "secret".into(), r#type: ServiceArgType::String as i32, ..Default::default() }],
+            ..Default::default()
+        },
+    ));
+    messages.push(encode(
+        message_type::LIST_ENTITIES_SERVICES,
+        ListEntitiesServicesResponse {
+            name: "home_assistant_language".into(),
+            key: HOME_ASSISTANT_LANGUAGE,
+            args: vec![ListEntitiesServicesArgument { name: "language".into(), r#type: ServiceArgType::String as i32, ..Default::default() }],
             ..Default::default()
         },
     ));
@@ -716,6 +729,52 @@ fn change_screensaver(device: &Device, keyed: bool, change: Result<Change, &'sta
             crate::log_notice!("screensaver: a setting from Home Assistant was refused: {reason}");
             device.screensaver.refused();
         }
+    }
+}
+
+fn language_entity() -> Encoded {
+    encode(
+        message_type::LIST_ENTITIES_SELECT,
+        ListEntitiesSelectResponse {
+            object_id: "language".into(),
+            key: LANGUAGE,
+            name: "Language".into(),
+            icon: "mdi:translate".into(),
+            options: Choice::all().into_iter().map(|choice| choice.label().to_string()).collect(),
+            entity_category: EntityCategory::Config as i32,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn language_state(device: &Device) -> Encoded {
+    encode(
+        message_type::SELECT_STATE,
+        SelectStateResponse { key: LANGUAGE, state: device.language.choice().label().into(), missing_state: false, ..Default::default() },
+    )
+}
+
+fn choose_language(device: &Device, keyed: bool, label: &str) {
+    match (keyed, Choice::from_label(label)) {
+        (true, Some(choice)) => device.choose_language(choice),
+        (false, _) => {
+            crate::log_notice!("language: a choice from Home Assistant was refused: no API key is provisioned");
+            device.language.refused();
+        }
+        (true, None) => {
+            crate::log_notice!("language: a choice from Home Assistant was refused: an unknown option");
+            device.language.refused();
+        }
+    }
+}
+
+pub fn home_assistant_language(device: &Device, request: &ExecuteServiceRequest, keyed: bool) {
+    if !keyed {
+        crate::log_notice!("language: Home Assistant's language was refused: no API key is provisioned");
+        return;
+    }
+    if let Some(argument) = request.args.first() {
+        device.home_assistant_language(&argument.string);
     }
 }
 
@@ -1341,6 +1400,7 @@ pub fn all_states(device: &Device) -> Vec<Encoded> {
     states.extend([url_state(device), bluetooth_proxy_state(device)]);
     states.push(presence_sensitivity_state(device));
     states.extend(screensaver_states(device));
+    states.push(language_state(device));
     states.extend(radio_states(device));
     states.extend(voice_states(device));
     states.extend(sound_states(device));
@@ -1394,6 +1454,10 @@ pub fn handle_select(device: &Device, data: &[u8], keyed: bool) {
     let Ok(command) = SelectCommandRequest::decode(data) else {
         return;
     };
+    if command.key == LANGUAGE {
+        choose_language(device, keyed, &command.state);
+        return;
+    }
     if command.key == SCREENSAVER {
         let mode = screensaver::Mode::from_label(&command.state).ok_or("an unknown screensaver option");
         change_screensaver(device, keyed, mode.map(Change::Mode));
@@ -1704,6 +1768,17 @@ mod tests {
         assert_eq!(screensaver_change(true, screensaver::delay_from(f32::NAN).map(Change::Delay)), Err("a delay that is not a number"));
         assert_eq!(screensaver::Mode::from_label("Photos"), None);
         assert_eq!(screensaver::Mode::from_label("Black").map(Change::Mode), Some(Change::Mode(screensaver::Mode::Black)));
+    }
+
+    #[test]
+    fn the_language_is_a_config_select_with_automatic_and_every_language() {
+        let (kind, bytes) = language_entity();
+        assert_eq!(kind, message_type::LIST_ENTITIES_SELECT);
+        let select = ListEntitiesSelectResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!((select.key, select.object_id.as_str(), select.name.as_str()), (LANGUAGE, "language", "Language"));
+        assert_eq!(select.options, ["Automatic", "English", "Čeština"]);
+        assert_eq!(select.entity_category, EntityCategory::Config as i32);
+        assert_eq!([LANGUAGE, HOME_ASSISTANT_LANGUAGE], [VOICE_FILLERS_COMMIT + 1, VOICE_FILLERS_COMMIT + 2]);
     }
 
     #[test]

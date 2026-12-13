@@ -60,6 +60,8 @@ The bundle (`custom_components/wallview/frontend/wallview.js`) is built from `fr
 | Restart kiosk | button | restarts Cog |
 | Sign in again | button, config | signs the kiosk in again: with the WallView integration a new automatic sign-in, otherwise the sign-in screen with the keyboard |
 | `esphome.wallview_xxxxxx_pair` | action (`secret`) | used by the WallView integration, starts the automatic sign-in |
+| Language | select, config | `/data/wallview/language-choice`: Automatic (default) follows Home Assistant's language through the WallView integration, or one of the panel's languages by its own name; a change restarts the kiosk, see [Choosing the language](panel-ui.md#choosing-the-language) |
+| `esphome.wallview_xxxxxx_home_assistant_language` | action (`language`) | used by the WallView integration to send Home Assistant's language; asked for with the event `esphome.wallview_language_requested` |
 | Dashboard URL | text, config | `/data/wallview/url`, the kiosk restarts with the new URL; the WallView integration's option can set it to the WallView dashboard (see Dashboard) |
 | Radio mode | select, config | `/data/wallview/radio-mode`: Off (default), Zigbee coordinator, and Zigbee router or Thread when this OS can run them; a mode that needs other radio firmware stays pending until Apply radio mode, see [Zigbee and Thread](#zigbee-and-thread) |
 | Apply radio mode | button, config | installs the firmware the pending mode needs (refused while a Zigbee host is connected), see [radio-modes.md](radio-modes.md#switching-from-home-assistant-3) |

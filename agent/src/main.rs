@@ -16,6 +16,7 @@ mod esphome;
 mod improv;
 mod incidents;
 mod kiosk;
+mod language;
 mod log;
 mod mdns;
 mod media;
@@ -82,6 +83,9 @@ fn main() {
     }
     thread::spawn(browser_grant::run);
     device.screensaver.resume_after_the_clock(&device);
+    if storage::ready() && device.language.enforce() {
+        device.restart_kiosk();
+    }
 
     if Path::new(MQTT_CONFIG).exists() {
         match Config::load(MQTT_CONFIG) {

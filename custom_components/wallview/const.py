@@ -9,6 +9,7 @@ EVENT_SIGN_IN_REQUESTED: Final = "esphome.wallview_sign_in_requested"
 EVENT_PANEL_INCIDENT: Final = "esphome.wallview_incident"
 EVENT_UPDATE_RESULT: Final = "esphome.wallview_update_result"
 EVENT_VOICE_FILLERS_WANTED: Final = "esphome.wallview_voice_fillers_wanted"
+EVENT_LANGUAGE_REQUESTED: Final = "esphome.wallview_language_requested"
 EVENT_INCIDENT: Final = "wallview_incident"
 
 ACTION_PAIR: Final = "pair"
@@ -17,6 +18,7 @@ ACTION_REPLAY_INCIDENTS: Final = "replay_incidents"
 ACTION_VOICE_FILLERS_USE: Final = "voice_fillers_use"
 ACTION_VOICE_FILLERS_PUT: Final = "voice_fillers_put"
 ACTION_VOICE_FILLERS_COMMIT: Final = "voice_fillers_commit"
+ACTION_LANGUAGE: Final = "home_assistant_language"
 
 SERVICE_REGENERATE_VOICE_FILLERS: Final = "regenerate_voice_fillers"
 

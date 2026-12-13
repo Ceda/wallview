@@ -459,6 +459,7 @@ fn state(device: &Device, keys: &KeyStore, overheating: bool, watch: &mut wifi::
             "name": device.name,
             "node": device.node_name(),
             "version": crate::os_release::version_or_unknown(),
+            "language": device.language.code(),
         },
         "wifi": {
             "configured": wifi::configured(),
