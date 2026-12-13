@@ -269,6 +269,7 @@ struct State {
     progress: Option<u8>,
     last_error: String,
     marker: Option<Mode>,
+    guard_line: String,
     reprobe: bool,
     probe_after_upload: bool,
     probing: bool,
@@ -503,6 +504,9 @@ impl Radio {
             return format!("A radio flash did not finish: press Apply radio mode to install {firmware} again.");
         }
         match &state.running {
+            Some(Running::Bootloader(_)) if !state.guard_line.is_empty() => {
+                format!("The radio waits in its bootloader (the last firmware reported: {}): choose a mode and press Apply radio mode.", state.guard_line)
+            }
             Some(Running::Bootloader(_)) => "The radio waits in its bootloader: choose a mode and press Apply radio mode.".into(),
             Some(Running::Silent) => "The radio does not answer.".into(),
             Some(_) if ready_for(&state, self.mode()) && self.mode() == Mode::Thread => match &state.border_router {
@@ -670,6 +674,12 @@ impl Radio {
             Step::Entering => ("Starting the radio bootloader".to_string(), None),
             Step::Uploading(name, percent) => (format!("Installing {name}"), Some(percent)),
             Step::Starting => ("Starting the new radio firmware".to_string(), None),
+            Step::Guard(line) => {
+                state.guard_line = line.to_string();
+                drop(state);
+                self.changed();
+                return;
+            }
         };
         if state.step != text || state.progress != progress {
             state.step = text;
@@ -795,6 +805,14 @@ impl Radio {
         Ok(Payload { firmware: image.firmware, name: file_name(image), data: image.read()? })
     }
 
+    fn record_flash(&self, firmware: Firmware, mode: Mode) -> Result<(), String> {
+        storage::write_durably(FLASH_FILE, format!("{} {}\n", firmware.id(), mode.id()).as_bytes())
+            .map_err(|error| format!("cannot record the flash in {FLASH_FILE}: {error}"))?;
+        self.state().marker = Some(mode);
+        self.changed();
+        Ok(())
+    }
+
     fn flash(&self, serial: &mut Serial, mode: Mode, image: &Image, running: &Running) -> Result<(), String> {
         let mut hold = RebootHold::take(&self.update)?;
         let target = Radio::payload(image)?;
@@ -803,15 +821,20 @@ impl Radio {
             .and_then(|firmware| self.image(firmware))
             .or_else(|| self.image(Firmware::ZigbeeNcp))
             .and_then(|fallback| Radio::payload(fallback).ok());
-        storage::write_durably(FLASH_FILE, format!("{} {}\n", image.firmware.id(), mode.id()).as_bytes())
-            .map_err(|error| format!("cannot record the flash in {FLASH_FILE}: {error}"))?;
-        self.state().marker = Some(mode);
-        self.changed();
+        self.state().guard_line.clear();
+        self.record_flash(image.firmware, mode)?;
         crate::log_notice!("radio: installing {} ({}) over {}", target.name, image.sha256, running.describe());
-        let outcome = flasher::install(serial, &target, fallback.as_ref(), running, &mut |step| {
-            hold.renew();
-            self.report(step);
-        });
+        let outcome = flasher::install(
+            serial,
+            &target,
+            fallback.as_ref(),
+            running,
+            &mut |payload| self.record_flash(payload.firmware, self.mode()),
+            &mut |step| {
+                hold.renew();
+                self.report(step);
+            },
+        );
         let (now, result) = match outcome {
             Err(error) => {
                 self.set_running(None);
@@ -824,6 +847,10 @@ impl Radio {
             Ok(Outcome::FellBack { running: now, error }) => {
                 let message = format!("installing {} failed ({error}); the radio runs {} again", target.name, now.describe());
                 (now, Err(message))
+            }
+            Ok(Outcome::Rejected { running: now, error }) => {
+                self.clear_marker();
+                (now, Err(error))
             }
             Ok(Outcome::NotStarted { running: now, error }) | Ok(Outcome::Stuck { running: now, error }) => (now, Err(error)),
         };

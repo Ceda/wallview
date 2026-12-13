@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::bootloader::{upload, Upload, UploadEvent, UploadWatch, BLOCK};
-use super::flasher::{install, probe, Outcome, Payload, Running};
+use super::flasher::{install, probe, Outcome, Payload, Running, Step};
 use super::gbl::tests::image;
 use super::images::{Firmware, Image};
-use super::simulator::{Chip, Flash, RCP_VERSION};
+use super::simulator::{Chip, Flash, GUARD_LINE, RCP_VERSION};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
 use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, stored_mode, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
@@ -29,7 +29,29 @@ fn ncp_info(flow_control: Option<FlowControl>) -> Info {
 fn run(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> Outcome {
     let running = probe(chip, None).unwrap();
     let fallback = fallback.map(payload);
-    install(chip, &payload(target), fallback.as_ref(), &running, &mut |_| {}).unwrap()
+    install(chip, &payload(target), fallback.as_ref(), &running, &mut |_| Ok(()), &mut |_| {}).unwrap()
+}
+
+fn run_recording(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) -> (Outcome, Vec<(Firmware, usize)>, Vec<String>) {
+    let running = probe(chip, None).unwrap();
+    let fallback = fallback.map(payload);
+    let mut markers = Vec::new();
+    let mut guards = Vec::new();
+    let outcome = {
+        let uploads = std::cell::Cell::new(0);
+        let _ = &uploads;
+        let mut before = |payload: &Payload| {
+            markers.push((payload.firmware, 0));
+            Ok(())
+        };
+        let mut progress = |step: Step| {
+            if let Step::Guard(line) = step {
+                guards.push(line.to_string());
+            }
+        };
+        install(chip, &payload(target), fallback.as_ref(), &running, &mut before, &mut progress).unwrap()
+    };
+    (outcome, markers, guards)
 }
 
 #[test]
@@ -118,6 +140,84 @@ fn two_failed_uploads_fall_back_to_the_previous_firmware() {
     assert_eq!(chip.application(), Some(Firmware::ZigbeeNcp));
     assert_eq!(chip.uploads, 3);
     assert!(!chip.partial_started);
+}
+
+#[test]
+fn an_image_that_starts_into_the_bootloader_goes_straight_to_the_fallback() {
+    for previous in [Firmware::ZigbeeNcp, Firmware::OpenThreadRcp] {
+        let mut chip = Chip::running(previous);
+        chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+        let (outcome, markers, guards) = run_recording(&mut chip, Firmware::ZigbeeRouter, Some(previous));
+        match &outcome {
+            Outcome::FellBack { running, error } => {
+                assert_eq!(running.firmware(), Some(previous));
+                assert!(error.contains("Zigbee router started into the bootloader"), "{error}");
+                assert!(error.contains(GUARD_LINE), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(chip.application(), Some(previous));
+        assert_eq!(chip.uploads, 2);
+        assert_eq!(markers, vec![(previous, 0)]);
+        assert_eq!(guards, vec![GUARD_LINE.to_string()]);
+    }
+}
+
+#[test]
+fn a_restart_between_the_rejected_image_and_the_fallback_finishes_the_fallback() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    chip.faults.cut_uploads = 0;
+    let running = probe(&mut chip, None).unwrap();
+    let mut rewritten = Vec::new();
+    let outcome = install(
+        &mut chip,
+        &payload(Firmware::ZigbeeRouter),
+        Some(&payload(Firmware::ZigbeeNcp)),
+        &running,
+        &mut |payload| {
+            rewritten.push(payload.firmware);
+            Err("the agent stopped".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), .. }), "{outcome:?}");
+    assert_eq!(rewritten, vec![Firmware::ZigbeeNcp]);
+    assert_eq!(chip.uploads, 1);
+    assert!(chip.in_menu());
+    let after_restart = probe(&mut chip, Some(Firmware::ZigbeeNcp)).unwrap();
+    assert!(matches!(after_restart, Running::Bootloader(_)));
+    let outcome = install(&mut chip, &payload(Firmware::ZigbeeNcp), Some(&payload(Firmware::ZigbeeNcp)), &after_restart, &mut |_| Ok(()), &mut |_| {}).unwrap();
+    assert!(matches!(outcome, Outcome::Installed(ref running) if running.firmware() == Some(Firmware::ZigbeeNcp)), "{outcome:?}");
+    assert_eq!(chip.uploads, 2);
+}
+
+#[test]
+fn a_rejected_image_without_a_fallback_is_not_retried_and_leaves_the_radio_in_the_bootloader() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let outcome = run(&mut chip, Firmware::ZigbeeRouter, None);
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), ref error } if error.contains(GUARD_LINE)), "{outcome:?}");
+    assert_eq!(chip.uploads, 1);
+    assert!(chip.in_menu());
+}
+
+#[test]
+fn a_fallback_equal_to_the_rejected_image_is_not_installed() {
+    let mut chip = Chip::running(Firmware::ZigbeeRouter);
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let outcome = run(&mut chip, Firmware::ZigbeeRouter, Some(Firmware::ZigbeeRouter));
+    assert!(matches!(outcome, Outcome::Rejected { .. }), "{outcome:?}");
+    assert_eq!(chip.uploads, 1);
+}
+
+#[test]
+fn the_last_guard_line_is_kept_for_the_status() {
+    let radio = radio(Mode::ZigbeeCoordinator, &[]);
+    radio.report(Step::Guard(GUARD_LINE));
+    radio.set_running(Some(Running::Bootloader("1.12.00".into())));
+    assert!(radio.status().contains(GUARD_LINE), "{}", radio.status());
 }
 
 #[test]

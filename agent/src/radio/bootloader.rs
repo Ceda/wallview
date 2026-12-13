@@ -234,12 +234,17 @@ fn end_upload(link: &mut dyn Link) -> io::Result<Upload> {
     })
 }
 
-pub fn run(link: &mut dyn Link) -> io::Result<bool> {
+pub struct Launch {
+    pub started: bool,
+    pub output: Vec<u8>,
+}
+
+pub fn run(link: &mut dyn Link) -> io::Result<Launch> {
     link.discard_input();
     link.send(b"2")?;
-    let mut received = Vec::new();
-    let menu_again = wait_for(link, &mut received, RUN_TIMEOUT, |text| find(text, MENU_PROMPT).is_some())?;
-    Ok(!menu_again)
+    let mut output = Vec::new();
+    let menu_again = wait_for(link, &mut output, RUN_TIMEOUT, |text| find(text, MENU_PROMPT).is_some())?;
+    Ok(Launch { started: !menu_again, output })
 }
 
 #[cfg(test)]

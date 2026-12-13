@@ -13,6 +13,7 @@ use super::spinel;
 const PACKET_TIMEOUT: Duration = Duration::from_millis(2500);
 
 pub const MENU: &[u8] = b"\r\nGecko Bootloader v1.12.00\r\n1. upload gbl\r\n2. run\r\n3. ebl info\r\nBL > ";
+pub const GUARD_LINE: &str = "wallview-guard family=80 swcapa0=00000002 swcapa1=00000000";
 pub const RCP_VERSION: &str = "SL-OPENTHREAD/3.1.1.0_GitHub-abc; EFR32; Nov 30 2026 10:00:00";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub struct Faults {
     pub silent_launch: bool,
     pub launch_refused: bool,
     pub silent_application: bool,
+    pub guard_rejects: Option<Firmware>,
     pub leave_after_block: Option<(usize, Option<u8>, Duration)>,
     pub ncp_flow_control: Option<u8>,
     pub drop_echo: Option<usize>,
@@ -142,6 +144,11 @@ impl Chip {
                 self.emit(b"\r\nbegin upload\r\nC");
             }
             b'2' => match self.flash {
+                Flash::Complete { firmware, .. } if self.faults.guard_rejects == Some(firmware) => {
+                    self.emit(GUARD_LINE.as_bytes());
+                    self.emit(b"\r\n");
+                    self.emit(MENU);
+                }
                 Flash::Complete { .. } => self.state = State::Application,
                 Flash::Partial => {
                     self.partial_started = true;
