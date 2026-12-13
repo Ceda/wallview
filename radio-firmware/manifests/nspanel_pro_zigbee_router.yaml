@@ -14,6 +14,11 @@ sdk_extension:
   vendor: wallview
   version: 1.0.0
 
+remove_components:
+- id: router_eui64_unique
+  vendor: nabucasa
+  package: router_eui64_unique
+
 add_components:
 - id: simple_led
   instance: [pa3]

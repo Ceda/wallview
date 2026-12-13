@@ -2,6 +2,7 @@
 #include "btl_interface.h"
 #include "em_device.h"
 #include "sl_iostream.h"
+#include "sl_sleeptimer.h"
 #include "sl_status.h"
 
 #include <stdbool.h>
@@ -10,6 +11,7 @@
 #define GUARD_MAGIC                 0x57565247UL
 #define GUARD_BOOT_LIMIT            3U
 #define GUARD_STABLE_UPTIME_MS      60000UL
+#define GUARD_PRINT_DRAIN_MS        5U
 #define GUARD_DEVICE_FAMILY         0x80UL
 #define GUARD_SWCAPA0_ZIGBEE_LEVEL2 0x2UL
 #define GUARD_SWCAPA1_RFMCUEN       0x1UL
@@ -124,6 +126,7 @@ sl_status_t __wrap_sli_zigbee_stack_init(void)
 
   if (refuse) {
     guard_store_boots(0U);
+    sl_sleeptimer_delay_millisecond(GUARD_PRINT_DRAIN_MS);
     bootloader_rebootAndInstall();
     for (;;) {
     }
