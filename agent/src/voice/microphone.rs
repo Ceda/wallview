@@ -9,6 +9,8 @@ const MICROPHONE_CHANNELS: [usize; 2] = [2, 3];
 pub const SETTLE_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 const HIGH_PASS_HZ: f64 = 100.0;
 const HIGH_PASS_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const OUTPUT_HIGH_PASS_HZ: f64 = 120.0;
+const OUTPUT_HIGH_PASS_QS: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_377];
 const CAPTURE_TO_OUTPUT: f64 = 1.0 / 65_536.0;
 const FULL_SCALE: f64 = 32_768.0;
 
@@ -17,6 +19,7 @@ pub type Meter = Box<dyn FnMut(f64) + Send>;
 pub struct Conditioner {
     settle: usize,
     high_pass: Biquad,
+    output_high_pass: [Biquad; 2],
     pending: Vec<u8>,
     partial: Vec<u8>,
     limiter: Limiter,
@@ -35,10 +38,15 @@ fn sample(frame: &[u8], channel: usize) -> f64 {
     f64::from(i32::from_le_bytes([frame[offset], frame[offset + 1], frame[offset + 2], frame[offset + 3]]))
 }
 
-fn emit(pending: &mut Vec<u8>, limiter: &mut Limiter, output: f32, factor: f32) {
-    let amplified = f64::from(output * factor);
-    let finite = if amplified.is_finite() { amplified } else { 0.0 };
-    let limited = limiter.run(finite / FULL_SCALE) * FULL_SCALE;
+fn output_high_pass() -> [Biquad; 2] {
+    let [first, second] = OUTPUT_HIGH_PASS_QS.map(|q| Biquad::high_pass(SAMPLE_RATE as f64, OUTPUT_HIGH_PASS_HZ, q));
+    [first, Biquad::high_pass_retuning(&high_pass(), &second)]
+}
+
+fn emit(pending: &mut Vec<u8>, sections: &mut [Biquad; 2], limiter: &mut Limiter, output: f32, factor: f32) {
+    let finite = if output.is_finite() { f64::from(output) } else { 0.0 };
+    let filtered = sections.iter_mut().fold(finite, |value, section| section.run(value));
+    let limited = limiter.run(filtered * f64::from(factor) / FULL_SCALE) * FULL_SCALE;
     let sample = limited.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
     pending.extend_from_slice(&sample.to_le_bytes());
 }
@@ -48,6 +56,7 @@ impl Conditioner {
         Conditioner {
             settle: SETTLE_SAMPLES,
             high_pass: high_pass(),
+            output_high_pass: output_high_pass(),
             pending: Vec::new(),
             partial: Vec::new(),
             limiter: Limiter::new(SAMPLE_RATE as f64),
@@ -105,7 +114,7 @@ impl Conditioner {
             self.measure(filtered);
             let output = filtered as f32;
             match self.echo {
-                None => emit(&mut self.pending, &mut self.limiter, output, factor),
+                None => emit(&mut self.pending, &mut self.output_high_pass, &mut self.limiter, output, factor),
                 Some(_) => normalised.push(output / FULL_SCALE as f32),
             }
         }
@@ -119,7 +128,7 @@ impl Conditioner {
                 }
             };
             for sample in processed {
-                emit(&mut self.pending, &mut self.limiter, sample * FULL_SCALE as f32, factor);
+                emit(&mut self.pending, &mut self.output_high_pass, &mut self.limiter, sample * FULL_SCALE as f32, factor);
             }
         }
         self.limiter.resync();
@@ -151,6 +160,36 @@ mod tests {
 
     fn mono(chunk: &[u8]) -> Vec<i16> {
         chunk.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()
+    }
+
+    #[test]
+    fn the_microphone_path_is_a_fourth_order_butterworth_at_120_hz() {
+        let level = |hz: f64| {
+            let (mut input, mut output) = (high_pass(), output_high_pass());
+            let power = (0..SAMPLE_RATE as usize * 2)
+                .map(|index| (index as f64 * 2.0 * std::f64::consts::PI * hz / SAMPLE_RATE as f64).sin())
+                .map(|sample| output.iter_mut().fold(input.run(sample), |value, section| section.run(value)))
+                .skip(SAMPLE_RATE as usize)
+                .map(|value| value * value)
+                .sum::<f64>()
+                / SAMPLE_RATE as f64;
+            10.0 * (2.0 * power).log10()
+        };
+        assert!((-31.5..-29.5).contains(&level(50.0)), "{}", level(50.0));
+        assert!((-7.4..-7.1).contains(&level(100.0)), "{}", level(100.0));
+        assert!((-3.2..-2.8).contains(&level(120.0)), "{}", level(120.0));
+        assert!(level(300.0).abs() < 0.01, "{}", level(300.0));
+        assert!(level(1000.0).abs() < 0.01, "{}", level(1000.0));
+    }
+
+    #[test]
+    fn the_conditioner_takes_50_hz_down_by_30_db() {
+        let tone: Vec<(i16, i16)> = (0..SAMPLE_RATE as usize * 2)
+            .map(|index| (((index as f64 * 2.0 * std::f64::consts::PI * 50.0 / SAMPLE_RATE as f64).sin() * 10_000.0) as i16, 0))
+            .collect();
+        let chunks = Conditioner::new().push(&capture(&tone), 0);
+        let peak = chunks[chunks.len() - 10..].iter().flat_map(|chunk| mono(chunk)).map(|sample| sample.unsigned_abs()).max().unwrap();
+        assert!((280..=320).contains(&peak), "{peak}");
     }
 
     #[test]
@@ -205,13 +244,13 @@ mod tests {
 
     #[test]
     fn a_sample_that_is_not_a_number_does_not_silence_the_microphone() {
-        let mut limiter = Limiter::new(SAMPLE_RATE as f64);
+        let (mut sections, mut limiter) = (output_high_pass(), Limiter::new(SAMPLE_RATE as f64));
         let mut pending = Vec::new();
-        emit(&mut pending, &mut limiter, f32::NAN, 1.0);
-        for _ in 0..CHUNK_SAMPLES {
-            emit(&mut pending, &mut limiter, 1000.0, 1.0);
+        emit(&mut pending, &mut sections, &mut limiter, f32::NAN, 1.0);
+        for index in 0..2 * CHUNK_SAMPLES {
+            emit(&mut pending, &mut sections, &mut limiter, if index % 2 == 0 { 1000.0 } else { -1000.0 }, 1.0);
         }
-        assert_eq!(mono(&pending).last(), Some(&1000));
+        assert_eq!(mono(&pending).last().map(|sample| sample.abs()), Some(1000));
     }
 
     #[test]

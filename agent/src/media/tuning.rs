@@ -48,6 +48,11 @@ impl Biquad {
         Biquad::new([(1.0 + cosine) / 2.0, -(1.0 + cosine), (1.0 + cosine) / 2.0], [1.0 + alpha, -2.0 * cosine, 1.0 - alpha])
     }
 
+    pub(crate) fn high_pass_retuning(from: &Biquad, to: &Biquad) -> Self {
+        let scale = to.b0 / from.b0;
+        Biquad::new([scale, scale * from.a1, scale * from.a2], [1.0, to.a1, to.a2])
+    }
+
     fn peaking(rate: f64, peak: &Peak) -> Self {
         let amplitude = 10f64.powf(peak.gain_db / 40.0);
         let omega = 2.0 * PI * peak.hz / rate;
