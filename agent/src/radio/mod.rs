@@ -249,6 +249,7 @@ enum Service {
 enum BorderRouterState {
     #[default]
     Stopped,
+    WaitingForWifi,
     Running,
     Failed(String),
 }
@@ -527,6 +528,8 @@ impl Radio {
             Some(_) if ready_for(&state, self.mode()) && self.mode() == Mode::Thread => match &state.border_router {
                 BorderRouterState::Running => "Ready".into(),
                 BorderRouterState::Stopped => "Starting the Thread border router".into(),
+                BorderRouterState::WaitingForWifi => "The Thread border router waits for Wi-Fi".into(),
+                BorderRouterState::Failed(error) if error == border_router::STRANGER => error.clone(),
                 BorderRouterState::Failed(error) => format!("The Thread border router stopped ({error}); starting it again"),
             },
             Some(_) if ready_for(&state, self.mode()) => "Ready".into(),
@@ -598,6 +601,22 @@ impl Radio {
         self.service(&state) == Some(Service::BorderRouter)
     }
 
+    fn check_uart(&self) -> Result<(), String> {
+        let result = border_router::guard(&link::serial_path());
+        let mut state = self.state();
+        match &result {
+            Ok(()) if state.last_error == border_router::STRANGER => state.last_error.clear(),
+            Err(message) if state.last_error != *message => {
+                crate::log_warning!("radio: {message}");
+                state.last_error = message.clone();
+            }
+            _ => return result,
+        }
+        drop(state);
+        self.changed();
+        result
+    }
+
     fn set_border_router(&self, border_router: BorderRouterState) {
         let mut state = self.state();
         if state.border_router != border_router {
@@ -644,7 +663,16 @@ impl Radio {
         };
         let hint = marker_firmware.or(self.mode().needs());
         let may_hold_xmodem = was_bootloader || after_upload;
-        match Serial::open().and_then(|mut serial| probe_after_hand_flash(&mut serial, hint, may_hold_xmodem)) {
+        let probed = match self.check_uart() {
+            Ok(()) => Serial::open().and_then(|mut serial| probe_after_hand_flash(&mut serial, hint, may_hold_xmodem)),
+            Err(_) => {
+                thread::sleep(RETRY_FIRST);
+                self.request_probe(after_upload);
+                self.finish_probe();
+                return;
+            }
+        };
+        match probed {
             Ok(running) => {
                 self.set_running(Some(running.clone()));
                 if let Some(mode) = marker.filter(|_| running.firmware().is_some()) {
@@ -656,6 +684,10 @@ impl Radio {
             }
             Err(error) => crate::log_notice!("radio: probe: {error}"),
         }
+        self.finish_probe();
+    }
+
+    fn finish_probe(&self) {
         {
             let mut state = self.state();
             state.busy = false;
@@ -714,6 +746,9 @@ impl Radio {
 
     fn start(&self) {
         border_router::stop_leftover();
+        while self.check_uart().is_err() {
+            thread::sleep(RETRY_FIRST);
+        }
         let marker = fs::read_to_string(FLASH_FILE).ok();
         let marker = marker.as_deref().and_then(|text| {
             let mut words = text.split_whitespace();
@@ -803,6 +838,7 @@ impl Radio {
 
     fn execute(&self, job: Job) {
         self.run_job(|radio| {
+            border_router::guard(&link::serial_path())?;
             let mut serial = Serial::open().map_err(|error| format!("cannot open the radio UART: {error}"))?;
             let hint = radio.state().running.as_ref().and_then(Running::firmware);
             let running = flasher::probe(&mut serial, hint).map_err(|error| format!("radio UART: {error}"))?;
@@ -1208,39 +1244,74 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
     Ok(())
 }
 
+enum BorderRouterExit {
+    Stopped,
+    WifiChanged,
+}
+
+fn wait_for_backbone(radio: &Radio) -> Option<u32> {
+    loop {
+        if !radio.keep_border_router() {
+            return None;
+        }
+        if let Some(index) = border_router::backbone_index() {
+            return Some(index);
+        }
+        radio.set_border_router(BorderRouterState::WaitingForWifi);
+        thread::sleep(IDLE);
+    }
+}
+
 fn border_router(radio: &Radio) -> io::Result<()> {
     let serial = link::serial_path();
     let hardware_flow = border_router_flow(fs::read_to_string(FLOW_CONTROL_FILE).ok().as_deref());
-    let mut router = match BorderRouter::start(&serial, hardware_flow) {
-        Ok(router) => router,
-        Err(error) => {
-            radio.set_border_router(BorderRouterState::Failed(error.to_string()));
-            return Err(error);
-        }
-    };
-    crate::log_notice!(
-        "radio: otbr-agent started on {serial}, flow control {}, REST API on port {}",
-        if hardware_flow { "hardware" } else { "none" },
-        border_router::REST_PORT
-    );
-    radio.set_border_router(BorderRouterState::Running);
     let result = loop {
-        if !radio.keep_border_router() {
-            break Ok(());
+        let Some(index) = wait_for_backbone(radio) else {
+            break Ok(BorderRouterExit::Stopped);
+        };
+        if let Err(message) = border_router::guard(&serial) {
+            radio.set_border_router(BorderRouterState::Failed(message.clone()));
+            return Err(io::Error::other(message));
         }
-        match router.exited() {
-            Ok(Some(status)) => break Err(io::Error::other(format!("otbr-agent exited, {status}"))),
-            Ok(None) => thread::sleep(IDLE),
-            Err(error) => break Err(error),
+        let mut router = match BorderRouter::start(&serial, hardware_flow) {
+            Ok(router) => router,
+            Err(error) => {
+                radio.set_border_router(BorderRouterState::Failed(error.to_string()));
+                return Err(error);
+            }
+        };
+        crate::log_notice!(
+            "radio: otbr-agent started on {serial}, flow control {}, REST API on port {}",
+            if hardware_flow { "hardware" } else { "none" },
+            border_router::REST_PORT
+        );
+        radio.set_border_router(BorderRouterState::Running);
+        let exit = loop {
+            if !radio.keep_border_router() {
+                break Ok(BorderRouterExit::Stopped);
+            }
+            match router.exited() {
+                Ok(Some(status)) => break Err(io::Error::other(format!("otbr-agent exited, {status}"))),
+                Ok(None) if border_router::backbone_index() != Some(index) => break Ok(BorderRouterExit::WifiChanged),
+                Ok(None) => thread::sleep(IDLE),
+                Err(error) => break Err(error),
+            }
+        };
+        drop(router);
+        crate::log_notice!("radio: otbr-agent stopped");
+        match exit {
+            Ok(BorderRouterExit::WifiChanged) => {
+                crate::log_notice!("radio: the Wi-Fi interface changed, restarting otbr-agent");
+                radio.set_border_router(BorderRouterState::Stopped);
+            }
+            other => break other,
         }
     };
-    drop(router);
-    crate::log_notice!("radio: otbr-agent stopped");
     radio.set_border_router(match &result {
-        Ok(()) => BorderRouterState::Stopped,
+        Ok(_) => BorderRouterState::Stopped,
         Err(error) => BorderRouterState::Failed(error.to_string()),
     });
-    result
+    result.map(|_| ())
 }
 
 fn probe_after_hand_flash(serial: &mut dyn link::Link, hint: Option<Firmware>, may_hold_xmodem: bool) -> io::Result<Running> {

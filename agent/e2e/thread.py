@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -37,6 +38,7 @@ THREAD_DATA = "/data/wallview/thread"
 REST = "http://127.0.0.1:8081"
 PIDFILE = "/run/wallview/otbr-agent.pid"
 IPV6_CONF = "/proc/sys/net/ipv6/conf"
+STRANGER = "An otbr-agent that WallView did not start is running; stop it first"
 ZERO = base64.b64encode(bytes(32)).decode()
 results = []
 
@@ -360,6 +362,65 @@ async def third_run(agent, leftover):
     await api.disconnect()
 
 
+def recreate_wifi(gap):
+    subprocess.run(["ip", "link", "del", "wlan0"], check=True)
+    time.sleep(gap)
+    subprocess.run(["ip", "link", "add", "wlan0", "type", "dummy"], check=True)
+    subprocess.run(["ip", "link", "set", "wlan0", "up"], check=True)
+
+
+def interface_index():
+    return read("/sys/class/net/wlan0/ifindex")
+
+
+async def fourth_run(agent):
+    api, home_assistant = await connect()
+    await until("before the Wi-Fi change otbr-agent runs as the agent's child", lambda: len(children(agent.pid, "otbr-agent")) == 1, 30, otbr_processes)
+    before = children(agent.pid, "otbr-agent")[0]
+    index = interface_index()
+    recreate_wifi(8)
+    check("the re-created Wi-Fi interface has a new index", interface_index() != index, (index, interface_index()))
+    await until("otbr-agent is restarted on the new Wi-Fi interface", lambda: len(children(agent.pid, "otbr-agent")) == 1 and children(agent.pid, "otbr-agent")[0] != before, 40, otbr_processes)
+    check("the agent logs the restart for the Wi-Fi interface", "the Wi-Fi interface changed, restarting otbr-agent" in log_text())
+    await until("the REST API answers again after the Wi-Fi change", lambda: node_state() is not None, 60, lambda: rest("GET", "/node/state"))
+    await until("the network comes back after the Wi-Fi change", lambda: node_state() == "leader", 60, node_state)
+    check("IPv6 is set up again on the new Wi-Fi interface", ipv6("wlan0/accept_ra") == "2" and ipv6("wlan0/accept_ra_rt_info_max_plen") == "64", (ipv6("wlan0/accept_ra"), ipv6("wlan0/accept_ra_rt_info_max_plen")))
+    await until("Radio status says Ready again", lambda: home_assistant.value("radio_status") == "Ready", 20, home_assistant.summary)
+
+    waiting_pid = children(agent.pid, "otbr-agent")[0]
+    subprocess.run(["ip", "link", "del", "wlan0"], check=True)
+    await until("without Wi-Fi no otbr-agent of the agent runs", lambda: not children(agent.pid, "otbr-agent"), 20, otbr_processes)
+    await until("Radio status says the border router waits for Wi-Fi", lambda: home_assistant.value("radio_status") == "The Thread border router waits for Wi-Fi", 30, home_assistant.summary)
+    time.sleep(3)
+    check("the agent does not restart otbr-agent in a loop while Wi-Fi is absent", not children(agent.pid, "otbr-agent"), otbr_processes())
+    subprocess.run(["ip", "link", "add", "wlan0", "type", "dummy"], check=True)
+    subprocess.run(["ip", "link", "set", "wlan0", "up"], check=True)
+    await until("otbr-agent starts when Wi-Fi comes back", lambda: len(children(agent.pid, "otbr-agent")) == 1 and children(agent.pid, "otbr-agent")[0] != waiting_pid, 40, otbr_processes)
+    await until("the network comes back after Wi-Fi was gone", lambda: node_state() == "leader", 60, node_state)
+
+    stranger_directory = os.path.join(WORK, "stranger")
+    os.makedirs(stranger_directory)
+    stranger_program = os.path.join(stranger_directory, "otbr-agent")
+    shutil.copy(shutil.which("sleep"), stranger_program)
+    stranger = subprocess.Popen([stranger_program, "600"])
+    try:
+        time.sleep(1)
+        api.select_command(home_assistant.keys["radio_mode"], "Zigbee coordinator")
+        await until("selecting Zigbee coordinator only marks it pending", lambda: (home_assistant.value("radio_status") or "").startswith("Press Apply radio mode"), 10, home_assistant.summary)
+        api.button_command(home_assistant.keys["apply_radio_mode"])
+        await until("Apply refuses beside an otbr-agent the agent did not start", lambda: home_assistant.value("radio_last_error") == STRANGER, 60, home_assistant.summary)
+        check("the refused Apply leaves the mode and no flash marker", read(MODE_FILE) == "thread" and not os.path.exists(FLASH_FILE), (read(MODE_FILE), os.path.exists(FLASH_FILE)))
+        check("the agent did not stop the other otbr-agent", stranger.poll() is None)
+        await until("Radio status names the other otbr-agent", lambda: home_assistant.value("radio_status") == STRANGER, 30, home_assistant.summary)
+        check("the agent starts no otbr-agent beside the other one", not children(agent.pid, "otbr-agent"), otbr_processes())
+    finally:
+        stranger.kill()
+        stranger.wait()
+    await until("otbr-agent of the agent starts once the other one is gone", lambda: len(children(agent.pid, "otbr-agent")) == 1, 60, otbr_processes)
+    await until("the network comes back after the other otbr-agent", lambda: node_state() == "leader", 60, node_state)
+    await api.disconnect()
+
+
 def main():
     prepare()
     rcp = SimulatedRcp()
@@ -391,6 +452,7 @@ def main():
         agent = start_agent()
         try:
             asyncio.run(third_run(agent, leftover))
+            asyncio.run(fourth_run(agent))
         finally:
             agent.terminate()
             agent.wait(20)

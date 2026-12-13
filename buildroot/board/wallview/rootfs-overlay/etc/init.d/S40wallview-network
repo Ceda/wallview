@@ -38,7 +38,7 @@ reset_sdio() {
 
 stop_network() {
 	killall udhcpc wpa_supplicant 2>/dev/null && sleep 1
-	ip addr flush dev wlan0 2>/dev/null
+	ip -4 addr flush dev wlan0 2>/dev/null
 }
 
 start_network() {
