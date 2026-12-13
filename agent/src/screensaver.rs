@@ -572,6 +572,7 @@ impl Screensaver {
     }
 
     pub fn touch_down(&self, device: &Device) {
+        device.brightness_control.touched();
         self.change(device, |core, now| {
             let ui = core.screens.connected();
             core.saver.touch_down(ui, now)
