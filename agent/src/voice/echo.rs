@@ -33,19 +33,20 @@ pub struct Decimator {
 impl Decimator {
     pub fn new() -> Self {
         let filter = low_pass(DECIMATOR_TAPS, DECIMATOR_HZ / REFERENCE_RATE as f64, DECIMATOR_BETA);
-        Decimator { history: vec![0.0; filter.len()], filter, position: 0, phase: 0 }
+        Decimator { history: vec![0.0; 2 * filter.len()], filter, position: 0, phase: 0 }
     }
 
     pub fn push(&mut self, sample: f64) -> Option<f64> {
-        let length = self.history.len();
+        let length = self.filter.len();
         self.history[self.position] = sample;
-        let newest = self.position;
+        self.history[self.position + length] = sample;
         self.position = (self.position + 1) % length;
         self.phase = (self.phase + 1) % DECIMATION;
         if self.phase != 0 {
             return None;
         }
-        Some(self.filter.iter().enumerate().map(|(tap, weight)| weight * self.history[(newest + length - tap) % length]).sum())
+        let window = &self.history[self.position..self.position + length];
+        Some(self.filter.iter().zip(window.iter().rev()).map(|(weight, sample)| weight * sample).sum())
     }
 }
 
@@ -445,6 +446,30 @@ mod tests {
         assert!(level(7000.0) > -0.5);
         assert!(level(9000.0) < -70.0);
         assert!(level(15000.0) < -70.0);
+    }
+
+    #[test]
+    fn the_decimator_matches_the_direct_convolution() {
+        let filter = low_pass(DECIMATOR_TAPS, DECIMATOR_HZ / REFERENCE_RATE as f64, DECIMATOR_BETA);
+        let mut state = 0x2545_F491u32;
+        let input: Vec<f64> = (0..5000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as f64 / u32::MAX as f64 - 0.5
+            })
+            .collect();
+        let mut decimator = Decimator::new();
+        for (index, &sample) in input.iter().enumerate() {
+            let output = decimator.push(sample);
+            if (index + 1) % DECIMATION != 0 {
+                assert_eq!(output, None);
+                continue;
+            }
+            let expected: f64 = filter.iter().enumerate().map(|(tap, weight)| weight * if tap <= index { input[index - tap] } else { 0.0 }).sum();
+            assert_eq!(output, Some(expected), "{index}");
+        }
     }
 
     #[test]
