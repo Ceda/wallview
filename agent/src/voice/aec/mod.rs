@@ -123,7 +123,7 @@ impl Canceller {
         let error = deemphasise(&error, &mut self.error_last);
         let echo = deemphasise(&echo, &mut self.echo_last);
         self.linear = error;
-        self.res.process(&error, &echo, microphone)
+        self.res.process(&error, &echo, microphone, self.mdf.reference_active())
     }
 
     fn apply_lag(&mut self, lag: usize) {
