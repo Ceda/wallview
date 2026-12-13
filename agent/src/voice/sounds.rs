@@ -1,9 +1,13 @@
 use std::f64::consts::PI;
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use super::audio;
+use super::custom::{self, Custom};
 
 const RECIPES: &str = include_str!("sounds.json");
 const RATE: f64 = 16000.0;
@@ -18,6 +22,7 @@ const PREVIEW_CHIME: f64 = 1.0;
 const PREVIEW_CHIME_FADE: f64 = 0.004;
 const THINKING_START_FLOOR_DBFS: f64 = -60.0;
 const THINKING_START_LEAD: f64 = 0.002;
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundSet {
@@ -25,11 +30,25 @@ pub enum SoundSet {
     Glass,
     Air,
     Classic,
+    Custom,
 }
 
 impl SoundSet {
-    pub const ALL: [SoundSet; 4] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic];
+    pub const ALL: [SoundSet; 5] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic, SoundSet::Custom];
+    pub(super) const BUILT_IN: [SoundSet; 4] = [SoundSet::Wood, SoundSet::Glass, SoundSet::Air, SoundSet::Classic];
     pub const DEFAULT: SoundSet = SoundSet::Classic;
+
+    pub fn listed(custom_valid: bool) -> Vec<SoundSet> {
+        SoundSet::ALL.into_iter().filter(|set| *set != SoundSet::Custom || custom_valid).collect()
+    }
+
+    pub fn resolved(self, custom_valid: bool) -> SoundSet {
+        if self == SoundSet::Custom && !custom_valid {
+            SoundSet::Classic
+        } else {
+            self
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -37,6 +56,7 @@ impl SoundSet {
             SoundSet::Glass => "Glass",
             SoundSet::Air => "Air",
             SoundSet::Classic => "Classic",
+            SoundSet::Custom => "Custom",
         }
     }
 
@@ -50,6 +70,7 @@ impl SoundSet {
             SoundSet::Glass => "glass",
             SoundSet::Air => "air",
             SoundSet::Classic => "classic",
+            SoundSet::Custom => "custom",
         }
     }
 
@@ -57,8 +78,8 @@ impl SoundSet {
         SoundSet::ALL.into_iter().find(|set| set.as_str() == key)
     }
 
-    fn index(self) -> usize {
-        SoundSet::ALL.iter().position(|set| *set == self).unwrap_or(0)
+    fn cell(self) -> Option<usize> {
+        SoundSet::BUILT_IN.iter().position(|set| *set == self)
     }
 }
 
@@ -71,6 +92,7 @@ pub enum Sound {
     Tick,
 }
 
+#[derive(Clone)]
 pub struct Thinking {
     pub start: Arc<[i16]>,
     pub looped: Arc<[i16]>,
@@ -98,28 +120,37 @@ impl Sounds {
     }
 }
 
-struct Cache {
+pub(super) struct Cache {
     cells: [OnceLock<Sounds>; 4],
 }
 
 impl Cache {
-    const fn new() -> Cache {
+    pub(super) const fn new() -> Cache {
         Cache { cells: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()] }
     }
 
-    fn get(&self, set: SoundSet) -> Option<&Sounds> {
-        self.cells[set.index()].get()
+    pub(super) fn get(&self, set: SoundSet) -> Option<&Sounds> {
+        self.cells[set.cell()?].get()
     }
 
     fn render(&self, set: SoundSet) -> &Sounds {
-        self.cells[set.index()].get_or_init(|| render(set))
+        match set.cell() {
+            Some(cell) => self.cells[cell].get_or_init(|| render(set)),
+            None => self.render(SoundSet::Classic),
+        }
     }
 
     fn prepare(&self, set: SoundSet) {
         self.render(set);
-        if set == SoundSet::Classic {
+        if set == SoundSet::Classic || set == SoundSet::Custom {
             self.render(SoundSet::Wood);
         }
+    }
+
+    pub(super) fn fallbacks(&self) -> (&Sounds, &Thinking) {
+        let classic = self.render(SoundSet::Classic);
+        let wood = self.render(SoundSet::Wood);
+        (classic, wood.thinking.as_ref().expect("the embedded Wood set has a thinking loop"))
     }
 
     fn available(&self, set: SoundSet) -> &Sounds {
@@ -127,48 +158,108 @@ impl Cache {
     }
 
     fn thinking(&self, set: SoundSet) -> Option<&Thinking> {
-        let source = if set == SoundSet::Classic { SoundSet::Wood } else { set };
+        let source = if set == SoundSet::Classic || set == SoundSet::Custom { SoundSet::Wood } else { set };
         self.get(source)?.thinking.as_ref()
     }
 
     fn preview(&self, set: SoundSet) -> Option<Vec<i16>> {
-        let sounds = self.get(set)?;
-        let thinking = self.thinking(set)?;
-        let mut out: Vec<i16> = Vec::new();
-        out.extend_from_slice(&sounds.wake);
-        out.resize(out.len() + seconds(PREVIEW_WAKE_GAP), 0);
-        let thinking_length = seconds(PREVIEW_THINKING);
-        let mut played: Vec<i16> = thinking.start[thinking.skip..].to_vec();
-        while played.len() < thinking_length {
-            played.extend_from_slice(&thinking.looped);
-        }
-        played.truncate(thinking_length);
-        fade_out(&mut played, seconds(PREVIEW_THINKING_FADE));
-        out.extend_from_slice(&played);
-        out.resize(out.len() + seconds(PREVIEW_GAP) * 2, 0);
-        out.extend_from_slice(&sounds.follow_up);
-        out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
-        out.extend_from_slice(&sounds.error);
-        out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
-        let mut chime = sounds.chime[..seconds(PREVIEW_CHIME).min(sounds.chime.len())].to_vec();
-        fade_out(&mut chime, seconds(PREVIEW_CHIME_FADE));
-        out.extend_from_slice(&chime);
-        Some(out)
+        Some(preview_from(self.get(set)?, self.thinking(set)?))
     }
 }
 
+fn preview_from(sounds: &Sounds, thinking: &Thinking) -> Vec<i16> {
+    let mut out: Vec<i16> = Vec::new();
+    out.extend_from_slice(&sounds.wake);
+    out.resize(out.len() + seconds(PREVIEW_WAKE_GAP), 0);
+    let thinking_length = seconds(PREVIEW_THINKING);
+    let mut played: Vec<i16> = thinking.start[thinking.skip..].to_vec();
+    while played.len() < thinking_length {
+        played.extend_from_slice(&thinking.looped);
+    }
+    played.truncate(thinking_length);
+    fade_out(&mut played, seconds(PREVIEW_THINKING_FADE));
+    out.extend_from_slice(&played);
+    out.resize(out.len() + seconds(PREVIEW_GAP) * 2, 0);
+    out.extend_from_slice(&sounds.follow_up);
+    out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
+    out.extend_from_slice(&sounds.error);
+    out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
+    let mut chime = sounds.chime[..seconds(PREVIEW_CHIME).min(sounds.chime.len())].to_vec();
+    fade_out(&mut chime, seconds(PREVIEW_CHIME_FADE));
+    out.extend_from_slice(&chime);
+    out
+}
+
 static CACHE: Cache = Cache::new();
+static CUSTOM: LazyLock<Custom> = LazyLock::new(|| Custom::new(PathBuf::from(custom::DIRECTORY)));
 
 pub fn prepare(set: SoundSet) {
-    CACHE.prepare(set);
+    prepare_in(&CACHE, &CUSTOM, set);
+}
+
+fn prepare_in(cache: &Cache, custom: &Custom, set: SoundSet) {
+    if set == SoundSet::Custom {
+        custom.reload(cache, true);
+    } else {
+        cache.prepare(set);
+    }
+}
+
+pub fn custom_valid() -> bool {
+    CUSTOM.valid()
+}
+
+pub fn follow_custom_directory(restored: SoundSet, wanted: impl Fn() -> bool, on_change: impl Fn()) {
+    start_in(&CACHE, &CUSTOM, restored, &wanted, &on_change);
+    loop {
+        thread::sleep(WATCH_INTERVAL);
+        if CUSTOM.changed() {
+            CUSTOM.refresh(&CACHE, wanted(), &on_change);
+        }
+    }
+}
+
+pub(super) fn start_in(cache: &Cache, custom: &Custom, restored: SoundSet, wanted: &impl Fn() -> bool, on_change: &impl Fn()) {
+    if restored == SoundSet::Custom {
+        custom.refresh(cache, true, on_change);
+    } else {
+        if restored != SoundSet::Classic {
+            cache.prepare(restored);
+        }
+        custom.refresh(cache, wanted(), on_change);
+    }
 }
 
 pub fn pcm(set: SoundSet, sound: Sound) -> Vec<u8> {
-    to_bytes(CACHE.available(set).samples(sound))
+    pcm_in(&CACHE, &CUSTOM, set, sound)
 }
 
 pub fn preview(set: SoundSet) -> Option<Vec<u8>> {
-    CACHE.preview(set).map(|samples| to_bytes(&samples))
+    preview_in(&CACHE, &CUSTOM, set)
+}
+
+pub(super) fn pcm_in(cache: &Cache, custom: &Custom, set: SoundSet, sound: Sound) -> Vec<u8> {
+    if set == SoundSet::Custom {
+        if let Some(sounds) = custom.current() {
+            return to_bytes(sounds.samples(sound));
+        }
+    }
+    to_bytes(cache.available(set).samples(sound))
+}
+
+pub(super) fn preview_in(cache: &Cache, custom: &Custom, set: SoundSet) -> Option<Vec<u8>> {
+    if set == SoundSet::Custom {
+        let sounds = custom.current()?;
+        let thinking = sounds.thinking.as_ref()?;
+        return Some(to_bytes(&preview_from(&sounds, thinking)));
+    }
+    cache.preview(set).map(|samples| to_bytes(&samples))
+}
+
+static LEVEL_TARGETS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(RECIPES).expect("the embedded sound recipes are valid JSON"));
+
+pub(super) fn level_target(name: &str) -> f64 {
+    LEVEL_TARGETS["sets"]["wood"][name]["level"][1].as_f64().expect("the recipes give the level of every sound")
 }
 
 fn seconds(value: f64) -> usize {
@@ -226,7 +317,7 @@ fn recipe_sounds(name: &str) -> Sounds {
     }
 }
 
-fn thinking_skip(start: &[i16]) -> usize {
+pub(super) fn thinking_skip(start: &[i16]) -> usize {
     let floor = 10f64.powf(THINKING_START_FLOOR_DBFS / 20.0) * 32768.0;
     let first = start.iter().position(|sample| (*sample as f64).abs() > floor).unwrap_or(0);
     first.saturating_sub(seconds(THINKING_START_LEAD))
@@ -348,7 +439,7 @@ fn index(time: f64) -> usize {
     (time * RATE + 0.5).floor() as usize
 }
 
-fn quantize(value: f64) -> i16 {
+pub(super) fn quantize(value: f64) -> i16 {
     (value + 0.5).floor().clamp(-32768.0, 32767.0) as i16
 }
 
@@ -420,7 +511,7 @@ fn render_noise(noise: &Noise, mix: &mut [f64]) {
     }
 }
 
-fn short_term(signal: &[f64], circular: bool) -> f64 {
+pub(super) fn short_term(signal: &[f64], circular: bool) -> f64 {
     let mut padded = signal.to_vec();
     if circular {
         padded.extend_from_slice(&signal[..SHORT_WINDOW.min(signal.len())]);
@@ -439,7 +530,7 @@ fn short_term(signal: &[f64], circular: bool) -> f64 {
     (0..=last).step_by(SHORT_STEP).map(|start| (squares[start + SHORT_WINDOW] - squares[start]) / SHORT_WINDOW as f64).fold(f64::MIN, f64::max).sqrt()
 }
 
-fn level_gain(signal: &[f64], target: f64, circular: bool) -> f64 {
+pub(super) fn level_gain(signal: &[f64], target: f64, circular: bool) -> f64 {
     10f64.powf(target / 20.0) * 32768.0 / short_term(signal, circular)
 }
 
@@ -520,12 +611,17 @@ mod tests {
     #[test]
     fn the_sets_have_labels_and_keys_in_the_order_of_the_select() {
         let labels: Vec<&str> = SoundSet::ALL.iter().map(|set| set.label()).collect();
-        assert_eq!(labels, ["Wood", "Glass", "Air", "Classic"]);
+        assert_eq!(labels, ["Wood", "Glass", "Air", "Classic", "Custom"]);
         for set in SoundSet::ALL {
             assert_eq!(SoundSet::from_label(set.label()), Some(set));
             assert_eq!(SoundSet::parse(set.as_str()), Some(set));
-            assert_eq!(SoundSet::ALL[set.index()], set);
         }
+        for set in SoundSet::BUILT_IN {
+            assert_eq!(SoundSet::BUILT_IN[set.cell().unwrap()], set);
+        }
+        assert_eq!(SoundSet::Custom.cell(), None);
+        assert_eq!(SoundSet::Custom.as_str(), "custom");
+        assert_eq!(SoundSet::parse("custom"), Some(SoundSet::Custom));
         assert_eq!(SoundSet::parse("Wood"), None);
         assert_eq!(SoundSet::parse(""), None);
         assert_eq!(SoundSet::from_label("wood"), None);
@@ -616,7 +712,7 @@ mod tests {
 
     #[test]
     fn the_cues_are_shorter_than_0_2_seconds() {
-        for set in SoundSet::ALL {
+        for set in SoundSet::BUILT_IN {
             let rendered = sounds(set);
             for cue in [&rendered.wake, &rendered.follow_up] {
                 assert!(cue.len() as f64 / RATE < CUE_LIMIT, "{}: {} samples", set.label(), cue.len());
@@ -683,7 +779,7 @@ mod tests {
 
     #[test]
     fn the_preview_has_every_sound_and_ends_inside_the_chime() {
-        for set in SoundSet::ALL {
+        for set in SoundSet::BUILT_IN {
             let preview = mono(&preview(set).unwrap());
             let rendered = sounds(set);
             let expected = rendered.wake.len() + seconds(PREVIEW_WAKE_GAP) + seconds(PREVIEW_THINKING) + 2 * seconds(PREVIEW_GAP) + rendered.follow_up.len() + seconds(PREVIEW_FOLLOW_UP_GAP)

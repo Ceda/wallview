@@ -787,6 +787,10 @@ pub fn sound_states(device: &Device) -> Vec<Encoded> {
 }
 
 fn voice_entities() -> Vec<Encoded> {
+    voice_entities_with(voice::sound_set_labels())
+}
+
+fn voice_entities_with(sound_sets: Vec<String>) -> Vec<Encoded> {
     vec![
         encode(
             message_type::LIST_ENTITIES_SELECT,
@@ -855,7 +859,7 @@ fn voice_entities() -> Vec<Encoded> {
                 key: SOUND_SET,
                 name: "Sound set".into(),
                 icon: "mdi:music-note".into(),
-                options: voice::SoundSet::ALL.iter().map(|set| set.label().to_string()).collect(),
+                options: sound_sets,
                 entity_category: EntityCategory::Config as i32,
                 ..Default::default()
             },
@@ -1528,6 +1532,24 @@ mod tests {
         assert_eq!(select.options, ["Wood", "Glass", "Air", "Classic"]);
         assert_eq!(select.entity_category, EntityCategory::Config as i32);
         assert_eq!(select_setting(SOUND_SET, "Wood"), None);
+    }
+
+    fn sound_set_options(custom_valid: bool) -> Vec<String> {
+        let labels = voice::SoundSet::listed(custom_valid).into_iter().map(|set| set.label().to_string()).collect();
+        voice_entities_with(labels)
+            .into_iter()
+            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SELECT)
+            .filter_map(|(_, bytes)| ListEntitiesSelectResponse::decode(bytes.as_slice()).ok())
+            .find(|entity| entity.key == SOUND_SET)
+            .unwrap()
+            .options
+    }
+
+    #[test]
+    fn the_sound_set_lists_custom_only_while_a_valid_set_is_on_disk() {
+        assert_eq!(sound_set_options(false), ["Wood", "Glass", "Air", "Classic"]);
+        assert_eq!(sound_set_options(true), ["Wood", "Glass", "Air", "Classic", "Custom"]);
+        assert_eq!(voice::SoundSet::from_label("Custom"), Some(voice::SoundSet::Custom));
     }
 
     #[test]

@@ -414,6 +414,7 @@ fn serve_client(
     let mut brightness_changes = device.brightness_control.changes();
     let proxy_at_connect = device.bluetooth.proxy_enabled();
     let mut voice_changes = device.voice.changes();
+    let custom_sounds_at_connect = device.voice.custom_sound_set_valid();
     let mut sound_changes = device.sound.changes();
     let mut screensaver_changes = device.screensaver.changes();
     let mut media_changes = device.media.changes();
@@ -513,6 +514,10 @@ fn serve_client(
                 sender.close();
                 return Ok(Ending::Closed);
             }
+        }
+        if custom_sounds_listing_stale(custom_sounds_at_connect, device.voice.custom_sound_set_valid()) {
+            sender.close();
+            return Ok(Ending::Closed);
         }
         if device.voice.changes() != voice_changes {
             voice_changes = device.voice.changes();
@@ -970,10 +975,22 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
     Ok(true)
 }
 
+fn custom_sounds_listing_stale(at_connect: bool, now: bool) -> bool {
+    at_connect != now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bluetooth::Advertisement;
+
+    #[test]
+    fn the_connection_closes_when_the_custom_sound_set_appears_or_disappears() {
+        assert!(!custom_sounds_listing_stale(false, false));
+        assert!(!custom_sounds_listing_stale(true, true));
+        assert!(custom_sounds_listing_stale(false, true));
+        assert!(custom_sounds_listing_stale(true, false));
+    }
 
     #[test]
     fn batches_advertisements_by_sixteen() {
