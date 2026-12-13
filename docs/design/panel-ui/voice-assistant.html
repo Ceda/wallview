@@ -125,6 +125,7 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 			<div class="buttons">
 				<button class="run" data-run="conversation">Quick local answer</button>
 				<button class="run" data-run="slow">Slower answer, filler word</button>
+				<button class="run" data-run="cut">Answer cuts the filler</button>
 				<button class="run" data-run="followup">With follow-up</button>
 				<button class="run" data-run="longthink">Long answer wait</button>
 				<button class="run" data-run="nospeech">Nobody speaks</button>
@@ -246,7 +247,7 @@ const EYE_SPRING = { w: 20, z: 0.9 };
 const SACCADE = { first: 250, dart: 160, holds: [900, 800, 1000, 850], dx: 21, lag: 16 };
 const BREATH = { amount: 0.02, period: 3600 };
 const BAND = { rest: 0.45, listening: 0.6, speaking: 0.3 };
-const FILLER = { at: 400, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
+const FILLER = { at: 400, rise: -10.5, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
 
 const query = new URLSearchParams(location.search);
 let seed = (parseInt(query.get("seed") ?? "1", 10) >>> 0) || 1;
@@ -362,6 +363,7 @@ let fillerFrozen = [0, 0];
 let fillerPlayedLast = false;
 let fillerBlocked = false;
 let sacDir = 1;
+let thinkingAt = 0;
 let heard = null;
 let state = "hidden";
 let shownAt = 0;
@@ -529,6 +531,8 @@ function enter(next) {
 	const prev = state;
 	let opening = null;
 	if (next !== "hidden" && next !== "exit") opening = showOverlay(OPENING[next]);
+	const fillerCut = filler !== null && performance.now() < filler.end;
+	const thoughtFor = performance.now() - thinkingAt;
 	state = next;
 	clearThink();
 	stateChip = null;
@@ -569,7 +573,7 @@ function enter(next) {
 	case "thinking": {
 		facts.phase = "thinking";
 		const now = performance.now();
-		if (prev !== "thinking") { since.thinking = now; sacDir = 1; }
+		if (prev !== "thinking") { since.thinking = now; thinkingAt = now; sacDir = 1; }
 		speaker = "thinking sound";
 		resetPose(true, ["gy"]);
 		setGlow(COLOR.blue, 0.7, 400);
@@ -589,7 +593,7 @@ function enter(next) {
 	case "speaking":
 	case "announcing":
 		facts.phase = next;
-		speaker = next === "announcing" ? "announcement chime, then the message" : prev !== "thinking" ? "answer" : fillerPlayedLast ? "answer; the thinking sound and the filler word fade out under it in 25 ms" : "answer; the thinking sound fades out under it in 25 ms";
+		speaker = next === "announcing" ? "announcement chime, then the message" : prev !== "thinking" ? "answer" : thoughtFor > 10000 ? "answer, in its own aplay stream: the thinking sound had faded out" : fillerCut ? "answer; the filler word and the thinking sound fade out under it in 25 ms" : "answer; the thinking sound fades out under it in 25 ms";
 		level.outQ = [];
 		resetPose(true);
 		setGlow(COLOR.violet, 0.75, 400);
@@ -712,8 +716,13 @@ function sound(text, ms) {
 function refuse(o, hold) {
 	const o2 = OUTCOME[o];
 	facts.refused = o;
-	if (state !== "hidden" && state !== "leaving") {
+	if (state === "hidden" && sleepNow !== "none") {
 		if (!SILENT.has(o)) sound("error tone", 600);
+		note("Refused (" + o + ") while the panel sleeps (" + sleepNow + "): a refusal never wakes the display, only its tone answers.");
+		return;
+	}
+	if (state !== "hidden" && state !== "leaving") {
+		if (!SILENT.has(o) && state !== "timer") sound("error tone", 600);
 		refusal = { chip: chipSpec(o2[1], o2[2], o2[3]), until: performance.now() + 2000 };
 		wordsUntil = 0;
 		note("Refused while a run shows (" + o + "): only the chip changes for 2 s; the run's pose, outcome and microphone stay.");
@@ -779,6 +788,7 @@ function fillerWord(dur) {
 	jump("glance", 0);
 	jump("hold", 1);
 	set("hold", 0, 160);
+	set("gy", FILLER.rise, 160);
 	set("squint", FILLER.squint, 200);
 	set("asym", 0, 200);
 	set("fillerBob", 1, 160);
@@ -786,6 +796,7 @@ function fillerWord(dur) {
 	thinkTimers.push(setTimeout(() => {
 		if (state !== "thinking") return;
 		speaker = "thinking sound, back over 200 ms";
+		set("gy", -21, 300);
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("fillerBob", 0, 200);
@@ -815,6 +826,16 @@ const RUNS = {
 		fillerAfter(4300, 800);
 		later(7000, () => enter("speaking"));
 		later(10200, () => outcome("ok", 500));
+	},
+	cut() {
+		newRun();
+		startListening(0);
+		speech(850, 3000);
+		endOfSpeech(4000);
+		later(4300, () => hear("heard_long"));
+		fillerAfter(4300, 1200);
+		later(5250, () => { enter("speaking"); note("The answer arrived during the filler word: both fade out under it in 25 ms and the eyes go straight to Speaking."); });
+		later(8200, () => outcome("ok", 500));
 	},
 	followup() {
 		newRun();
