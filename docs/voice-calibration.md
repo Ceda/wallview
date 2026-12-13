@@ -40,7 +40,7 @@ python3 tools/voice-room/make-cutoffs.py --models models 0.69 0.56 0.50 0.40 0.3
 
 `make-wake-clips.py` renders "Okay Nabu" with every voice of `wake-voices.txt` at the default rate and at 150 words per minute (20 voices, 40 clips of 16 kHz WAV, named `p_<Name>_<locale>_r0|r150.wav`). A voice missing on your Mac stops the script with a hint (`say -v '?'`); edit the list to what you have (`--voices FILE`). The 2026-12-13 set was these 40 clips plus 6 synthesized by Piper, so a set of 40 gives 40 phrases per distance, not 46, and its counts are not comparable one to one with the table below.
 
-The other scripts use these voices, each an argument: `make-signals.py` says the commands with `Zuzana cs_CZ` (`--command-voice`) and the babble with `Zuzana cs_CZ`, `Laura sk_SK`, `Daniel en_GB` and `Samantha en_US` (`--babble-voices`); `speech-texts.txt` (`--texts`) names `Zuzana cs_CZ`, `Daniel en_GB`, `Reed en_US` and `Flo en_US` for the speech of the babble and the music. Download missing ones in System Settings under Spoken Content.
+The other scripts use these voices, each an argument: `make-signals.py` says the commands with `Zuzana cs_CZ` (`--command-voice`) and the babble with `Zuzana cs_CZ`, `Laura sk_SK`, `Daniel en_GB` and `Samantha en_US` (`--babble-voices`); the babble reads the lines of `speech-texts.txt` (`--texts`) in those voices, and `make-music.py` says the speech over its music with the voices that file names, `Zuzana cs_CZ`, `Daniel en_GB`, `Reed en_US` and `Flo en_US`. Download missing ones in System Settings under Spoken Content.
 
 The signals are built for the talker's calibration, in two steps, because their digital level depends on the room and the Mac volume:
 
@@ -129,7 +129,7 @@ python3 tools/voice-room/score.py b3 b1 b2 --gains 12 24 --cutoffs 0.85 0.69 0.5
 2. Build the candidate for the panel's architecture, copy it to `/tmp/wallview-agent-test` (RAM), `chmod +x`, and check its checksum on the panel against the build's.
 3. Bind-mount it over the stock agent and restart: `mount --bind /tmp/wallview-agent-test /usr/bin/wallview-agent`, then kill the running agent by the PID you read from `ps`; the `S60wallview-agent` loop starts the test binary. Check with `md5sum /proc/$(pidof wallview-agent)/exe` that the test binary runs, and that exactly one agent runs: **never two agents at once** (two would both open the microphone).
 4. Measure.
-5. Way back: `umount -l /usr/bin/wallview-agent`, kill the test agent by PID so the loop restarts the stock one, check that `md5sum /proc/PID/exe` equals the checksum you wrote down. Compare `/data/wallview` with the copy (`diff -r /tmp/wallview-data-before /data/wallview`); if anything differs, put the copy back (`cp -a /tmp/wallview-data-before/. /data/wallview/`) and kill the stock agent by PID once more so it reads the restored files. Then `rm -rf /tmp/wallview-agent-test /tmp/wallview-data-before`, put the settings back, release the lock, post `Done`. A reboot also removes everything, because `/tmp` and the mount are RAM.
+5. Way back: `umount -l /usr/bin/wallview-agent`, kill the test agent by PID so the loop restarts the stock one, check that `md5sum /proc/PID/exe` equals the checksum you wrote down. Put the copy back exactly: with the stock agent stopped (`/etc/init.d/S60wallview-agent stop`, then check with `ps` that no agent runs, because the S60 loop would restart a killed one), `rm -rf /data/wallview && cp -a /tmp/wallview-data-before /data/wallview`, then `diff -r /tmp/wallview-data-before /data/wallview` must print nothing, and `/etc/init.d/S60wallview-agent start` so the agent reads the restored files; this also removes files the candidate created. Then `rm -rf /tmp/wallview-agent-test /tmp/wallview-data-before`, put the settings back, release the lock, post `Done`. A reboot also removes everything, because `/tmp` and the mount are RAM.
 
 Whatever you change in a candidate that is not trivially undone (kernel, boot, OTA) is outside this procedure, and CLAUDE.md's review rules apply.
 
@@ -192,7 +192,7 @@ The end of speech is 46–77 % of it (0.7 s of silence plus the VAD lag); the ag
 ```sh
 python3 tools/voice-room/levels.py b3 --between-clips --thresholds -66 -60 -55
 python3 tools/voice-room/levels.py b3 --phrases --threshold -60
-python3 tools/voice-room/levels.py b4 --start 3 --end 60
+python3 tools/voice-room/levels.py b4 --start 3 --end 58
 ```
 
 `levels.py` computes the Sound level as the agent does (1.024 s windows of 32 blocks of 512 samples, a 100 Hz high-pass, the mean of both microphones, dBFS; the first 0.25 s dropped) and prints p50, p95, p99, max and how many windows reach each threshold, for a stretch of a block, for the gaps between clips, or per phrase (the loudest window touching each phrase of a distance). The Sound threshold default is −60 dBFS and the hold 120 s.
@@ -204,7 +204,7 @@ python3 tools/voice-room/levels.py b4 --start 3 --end 60
 | room between clips (`b3`) | −67.0 | −65.2 | 0 of 123 |
 | TV-like sound (`bed.wav`) | −50.5 | −49.8 | all of 55 |
 | babble (4 voices) | −52.7 | −51.5 | all of 26 |
-| night, people asleep (`night.py` on 44 s of four silence captures of two nights, 02:00) | −69.3 | −68.2 | 0 |
+| night, people asleep (`night.py` on the four 11 s `pdm_silence` captures of the nights of 2026-12-07 and 12-12, 44 s around 02:00) | −69.3 | −68.2 | 0 |
 | a phrase at 0.3 m | −49.2 | −44.7 | 100 % |
 | a phrase at 1 m | −55.4 | −51.9 | 100 % |
 | a phrase at 3 m | −62.8 | −60.3 | 4 % |
@@ -265,7 +265,7 @@ To catch the false-wake cost of a lower cutoff on the linear output, add `--cuto
 
 ## 7. Way back
 
-- The panel: bind mount removed, stock agent running (checksum equal), `/data/wallview` equal to the copy taken before (or put back from it), `/tmp/wallview-agent-test`, `/tmp/wallview-data-before` and `/run/wallview/voice-test/` removed, Voice assistant, Sound sensor, Echo cancellation, the panel's volume and any media as before, lock released.
+- The panel: bind mount removed, stock agent running (checksum equal), `/data/wallview` identical to the copy taken before (`rm -rf` and `cp -a` from it, `diff -r` silent), `/tmp/wallview-agent-test`, `/tmp/wallview-data-before` and `/run/wallview/voice-test/` removed, Voice assistant, Sound sensor, Echo cancellation, the panel's volume and any media as before, lock released.
 - The Mac: the HTTP server's PID killed, the volume as before, `out/` kept or deleted as you like.
 - The home: any TV or media player you switched on is off again.
 
@@ -292,6 +292,7 @@ Not covered by the 2026-12-13 test, so none of the numbers above says anything a
 | `calib.py`, `spectrum.py` | the talker's gain and dullness |
 | `score.py`, `mix.py`, `snr.py` | wake word scoring, offline noise mixes, speech-to-noise |
 | `levels.py` | the Sound level of a recording |
+| `night.py` | the Sound level of silence captures of the PDM card (WAV, 48 kHz), as in the night row above |
 | `eos.py`, `vad.py` | Home Assistant's end of speech, offline |
 | `coherence.py`, `aecwake.py` | the loopback's offset and bound, and the wake word through the canceller |
 | `room.py`, `voices.py` | modules the others share |

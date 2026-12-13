@@ -52,10 +52,18 @@ rec=""
 rec_pro=""
 play_pid=""
 loop_pid=""
+sleep_pid=""
+
+pause() {
+	sleep "$1" &
+	sleep_pid=$!
+	wait "$sleep_pid"
+	sleep_pid=""
+}
 
 cleanup() {
 	trap - INT TERM EXIT
-	for pid in "$play_pid" "$loop_pid" "$rec" "$rec_pro"; do
+	for pid in "$play_pid" "$loop_pid" "$sleep_pid" "$rec" "$rec_pro"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
 	wait 2>/dev/null
@@ -77,20 +85,19 @@ if [ -n "$pro" ]; then
 	echo "$rec_pro" > "$rec_dir/$name.rec-pro.pid"
 fi
 
-sleep "$delay"
+pause "$delay"
 
 if [ -n "$loop" ]; then
 	(
-		trap 'kill $child 2>/dev/null; exit' TERM
+		trap 'kill $! 2>/dev/null; exit' TERM
 		while :; do
 			afplay "$signals_dir/$loop" &
-			child=$!
-			wait $child
+			wait $!
 		done
 	) &
 	loop_pid=$!
 	echo "$loop_pid" > "$rec_dir/$name.loop.pid"
-	sleep "$loop_lead"
+	pause "$loop_lead"
 fi
 
 for file in "$@"; do
