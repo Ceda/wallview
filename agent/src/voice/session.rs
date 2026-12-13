@@ -652,11 +652,11 @@ impl Worker {
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = self.hear(now, &wake);
+                let actions = if wake.0.is_empty() { Vec::new() } else { self.hear(now, &wake) };
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
-                if self.pipeline.streaming() {
+                if self.pipeline.streaming() && !stream.is_empty() {
                     let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound());
                     if self.playback.is_some() || cue_due {
                         stream.fill(0);
@@ -1141,6 +1141,10 @@ impl Worker {
             self.capture = None;
             return Vec::new();
         }
+        let listening = self.capture.as_ref().is_some_and(|capture| capture.listening());
+        if listener_arrived(listening, injected, self.listener.is_some(), self.pipeline.wants_microphone()) {
+            self.capture = None;
+        }
         if self.capture.is_some() {
             return Vec::new();
         }
@@ -1168,8 +1172,9 @@ impl Worker {
             }
         });
         let echo_cancellation = voice.echo_cancellation();
+        let listening = self.listener.is_some();
         let injection = capture_injection(mode, self.pipeline.wants_microphone(), self.listener.is_some());
-        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, deliver, ended));
+        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, listening, injection, meter, deliver, ended));
         match opened {
             None => Vec::new(),
             Some(Ok(capture)) => {
@@ -1208,6 +1213,10 @@ fn capture_injection(mode: Mode, run_wants_it: bool, listener: bool) -> Option<I
         Mode::PanelWakeWord if listener => Some(Injection::WakeWord),
         _ => None,
     }
+}
+
+fn listener_arrived(capture_listening: bool, injected: bool, listener: bool, run_wants_it: bool) -> bool {
+    listener && !capture_listening && !injected && !run_wants_it
 }
 
 fn injected_capture_outlived(injected: bool, capture_mode: Mode, mode: Mode, run_wants_it: bool) -> bool {
@@ -1473,6 +1482,15 @@ mod tests {
         let mut expected = vec![0x00, refusal.len() as u8, message_type::VOICE_ASSISTANT_ANNOUNCE_FINISHED as u8];
         expected.extend_from_slice(&refusal);
         assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_listener_that_appears_after_the_microphone_opened_gets_a_new_capture() {
+        assert!(listener_arrived(false, false, true, false));
+        assert!(!listener_arrived(true, false, true, false));
+        assert!(!listener_arrived(false, true, true, false));
+        assert!(!listener_arrived(false, false, true, true));
+        assert!(!listener_arrived(false, false, false, false));
     }
 
     #[test]

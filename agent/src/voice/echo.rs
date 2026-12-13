@@ -22,6 +22,7 @@ const ALIGNMENT_MARGIN: usize = 256;
 const FIFO_LIMIT: usize = 4096;
 const REFERENCE_LIMIT: usize = 2 * (FIFO_LIMIT + ALIGNMENT_MARGIN);
 const FULL_SCALE: f64 = 32_768.0;
+const REFERENCE_AUDIBLE: f64 = 1e-7;
 
 pub struct Decimator {
     filter: Vec<f64>,
@@ -155,12 +156,23 @@ pub struct EchoPath {
     resyncs: u64,
     last_change: Option<(u64, usize, usize)>,
     linear: Option<Vec<f32>>,
+    pushed: u64,
+    suppressing: bool,
+    audible: bool,
 }
 
 impl EchoPath {
     pub fn new(preset: Preset, loopback: SharedLoopback, overruns: Vec<Arc<AtomicBool>>) -> Self {
+        EchoPath::with_canceller(Canceller::new(preset), true, loopback, overruns)
+    }
+
+    pub fn linear_only(loopback: SharedLoopback, overruns: Vec<Arc<AtomicBool>>) -> Self {
+        EchoPath::with_canceller(Canceller::linear_only(), false, loopback, overruns)
+    }
+
+    fn with_canceller(canceller: Canceller, suppressing: bool, loopback: SharedLoopback, overruns: Vec<Arc<AtomicBool>>) -> Self {
         EchoPath {
-            canceller: Canceller::new(preset),
+            canceller,
             loopback,
             overruns,
             microphone: VecDeque::new(),
@@ -173,10 +185,38 @@ impl EchoPath {
             resyncs: 0,
             last_change: None,
             linear: None,
+            pushed: 0,
+            suppressing,
+            audible: false,
         }
     }
 
+    pub fn suppressing(&self) -> bool {
+        self.suppressing
+    }
+
+    pub fn take_audible(&mut self) -> bool {
+        std::mem::take(&mut self.audible)
+    }
+
+    pub fn locked(&self) -> bool {
+        self.canceller.locked()
+    }
+
+    pub fn linear_end(&self) -> u64 {
+        self.pushed - self.microphone.len() as u64
+    }
+
+    pub fn record_linear(&mut self) {
+        self.linear = Some(Vec::new());
+    }
+
+    pub fn take_linear(&mut self) -> Vec<f32> {
+        self.linear.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     pub fn push(&mut self, samples: &[f32]) -> Echo {
+        self.pushed += samples.len() as u64;
         let loopback = self.loopback.clone();
         let mut shared = loopback.lock().unwrap();
         let mut output = Vec::new();
@@ -243,6 +283,8 @@ impl EchoPath {
     }
 
     fn process(&mut self, reference: &[f32], microphone: &[f32]) -> [f32; BLOCK] {
+        let energy = reference.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>() / BLOCK as f64;
+        self.audible |= energy >= REFERENCE_AUDIBLE;
         let cancelled = self.canceller.process(reference, microphone);
         if let Some(linear) = &mut self.linear {
             linear.extend_from_slice(self.canceller.linear());
@@ -273,14 +315,6 @@ impl EchoPath {
 
 #[allow(dead_code)]
 impl EchoPath {
-    pub fn record_linear(&mut self) {
-        self.linear = Some(Vec::new());
-    }
-
-    pub fn take_linear(&mut self) -> Vec<f32> {
-        self.linear.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
     pub fn queued(&self) -> usize {
         self.microphone.len()
     }

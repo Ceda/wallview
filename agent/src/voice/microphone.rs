@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::echo::{Echo, EchoPath};
 use crate::media::{Biquad, Limiter};
 
@@ -14,6 +16,8 @@ const OUTPUT_HIGH_PASS_QS: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_
 const CAPTURE_TO_OUTPUT: f64 = 1.0 / 65_536.0;
 const FULL_SCALE: f64 = 32_768.0;
 pub const WAKE_GAIN_DB: i32 = 24;
+const WAKE_HOLD_SAMPLES: usize = SAMPLE_RATE as usize;
+const WAKE_LAG_LIMIT: usize = SAMPLE_RATE as usize / 8;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
 
@@ -43,14 +47,84 @@ impl Output {
     }
 }
 
+struct WakeFeed {
+    plain: VecDeque<f32>,
+    first: u64,
+    cursor: u64,
+    quiet: usize,
+    fresh: usize,
+}
+
+impl WakeFeed {
+    fn new() -> Self {
+        WakeFeed { plain: VecDeque::new(), first: 0, cursor: 0, quiet: WAKE_HOLD_SAMPLES, fresh: 0 }
+    }
+
+    fn hear(&mut self, sample: f32) {
+        self.plain.push_back(sample);
+        self.fresh += 1;
+    }
+
+    fn end(&self) -> u64 {
+        self.first + self.plain.len() as u64
+    }
+
+    fn release(&mut self) {
+        self.quiet = WAKE_HOLD_SAMPLES;
+    }
+
+    fn trim(&mut self) {
+        let behind = (self.cursor - self.first).min(self.plain.len() as u64);
+        self.plain.drain(..behind as usize);
+        self.first = self.cursor;
+    }
+
+    fn take_plain(&mut self, until: u64, output: &mut Vec<f32>) {
+        let until = until.min(self.end());
+        if until > self.cursor {
+            let from = (self.cursor - self.first) as usize;
+            let count = (until - self.cursor) as usize;
+            output.extend(self.plain.iter().skip(from).take(count));
+            self.cursor = until;
+        }
+        self.trim();
+    }
+
+    fn advance(&mut self, linear: Option<(u64, &[f32])>, active: bool) -> Vec<f32> {
+        let mut output = Vec::new();
+        self.quiet = if active { 0 } else { self.quiet.saturating_add(self.fresh) };
+        self.fresh = 0;
+        if self.quiet >= WAKE_HOLD_SAMPLES {
+            self.take_plain(self.end(), &mut output);
+            return output;
+        }
+        if let Some((start, samples)) = linear {
+            let end = start + samples.len() as u64;
+            if end > self.cursor {
+                self.take_plain(start, &mut output);
+                output.extend_from_slice(&samples[self.cursor.saturating_sub(start) as usize..]);
+                self.cursor = end;
+                self.trim();
+            }
+        }
+        if self.end().saturating_sub(self.cursor) > WAKE_LAG_LIMIT as u64 {
+            self.release();
+            self.take_plain(self.end(), &mut output);
+        }
+        output
+    }
+}
+
 pub struct Conditioner {
     settle: usize,
     high_pass: Biquad,
     output_high_pass: [Biquad; 2],
+    wake_high_pass: [Biquad; 2],
     partial: Vec<u8>,
     stream: Output,
     wake: Output,
     echo: Option<EchoPath>,
+    wake_feed: Option<WakeFeed>,
     meter: Option<Meter>,
     metered_sum: f64,
     metered_samples: usize,
@@ -85,10 +159,12 @@ impl Conditioner {
             settle: SETTLE_SAMPLES,
             high_pass: high_pass(),
             output_high_pass: output_high_pass(),
+            wake_high_pass: output_high_pass(),
             partial: Vec::new(),
             stream: Output::new(),
             wake: Output::new(),
             echo: None,
+            wake_feed: None,
             meter: None,
             metered_sum: 0.0,
             metered_samples: 0,
@@ -126,6 +202,23 @@ impl Conditioner {
         Conditioner { echo: Some(echo), ..Conditioner::new() }
     }
 
+    pub fn with_linear_wake(mut echo: EchoPath) -> Self {
+        echo.record_linear();
+        Conditioner { echo: Some(echo), wake_feed: Some(WakeFeed::new()), ..Conditioner::new() }
+    }
+
+    fn cancelled_stream(&self) -> bool {
+        self.echo.as_ref().is_some_and(EchoPath::suppressing)
+    }
+
+    fn emit_plain(&mut self, output: f32, stream_factor: f32, wake_factor: f32) {
+        if self.wake_feed.is_none() {
+            return self.emit(output, stream_factor, wake_factor);
+        }
+        let filtered = filter(&mut self.output_high_pass, output);
+        self.stream.emit(filtered, stream_factor);
+    }
+
     #[allow(dead_code)]
     pub fn echo_mut(&mut self) -> Option<&mut EchoPath> {
         self.echo.as_mut()
@@ -134,6 +227,7 @@ impl Conditioner {
     pub fn push(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Chunk> {
         let (stream_factor, wake_factor) = (factor(gain_db), factor(WAKE_GAIN_DB));
         let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        let cancelled = self.cancelled_stream();
         self.partial.extend_from_slice(interleaved);
         let whole = self.partial.len() / frame_bytes * frame_bytes;
         let frames: Vec<u8> = self.partial.drain(..whole).collect();
@@ -147,42 +241,85 @@ impl Conditioner {
             }
             self.measure(filtered);
             let output = filtered as f32;
-            match self.echo {
-                None => self.emit(output, stream_factor, wake_factor),
-                Some(_) => normalised.push(output / FULL_SCALE as f32),
+            if let Some(feed) = &mut self.wake_feed {
+                feed.hear(output);
+            }
+            if self.echo.is_some() {
+                normalised.push(output / FULL_SCALE as f32);
+            }
+            if !cancelled {
+                self.emit_plain(output, stream_factor, wake_factor);
             }
         }
+        let mut linear = None;
+        let mut ended = false;
         let processed = match &mut self.echo {
             None => Vec::new(),
-            Some(path) => match path.push(&normalised) {
-                Echo::Samples(samples) => samples,
-                Echo::Ended(samples) => {
-                    crate::log_warning!("voice: the speaker loopback ended, echo cancellation off until the microphone reopens");
-                    self.echo = None;
-                    samples
+            Some(path) => {
+                let echo = path.push(&normalised);
+                if self.wake_feed.is_some() {
+                    let samples: Vec<f32> = path.take_linear().into_iter().map(|sample| sample * FULL_SCALE as f32).collect();
+                    let audible = path.take_audible();
+                    if !samples.is_empty() {
+                        let active = audible && path.locked();
+                        linear = Some((path.linear_end() - samples.len() as u64, samples, active));
+                    }
                 }
-            },
+                match echo {
+                    Echo::Samples(samples) => samples,
+                    Echo::Ended(samples) => {
+                        crate::log_warning!("voice: the speaker loopback ended, echo cancellation off until the microphone reopens");
+                        ended = true;
+                        samples
+                    }
+                }
+            }
         };
-        for sample in processed {
-            self.emit(sample * FULL_SCALE as f32, stream_factor, wake_factor);
+        if ended {
+            self.echo = None;
+        }
+        if cancelled {
+            for sample in processed {
+                self.emit_plain(sample * FULL_SCALE as f32, stream_factor, wake_factor);
+            }
+        }
+        if let Some(feed) = &mut self.wake_feed {
+            if ended {
+                feed.release();
+            }
+            let (arrived, active) = match &linear {
+                Some((start, samples, active)) => (Some((*start, samples.as_slice())), *active && !ended),
+                None => (None, false),
+            };
+            let heard = feed.advance(arrived, active);
+            for sample in heard {
+                let filtered = filter(&mut self.wake_high_pass, sample);
+                self.wake.emit(filtered, wake_factor);
+            }
         }
         self.stream.limiter.resync();
         self.wake.limiter.resync();
         let mut chunks = Vec::new();
-        while self.stream.pending.len() >= CHUNK_SAMPLES * 2 {
-            let stream = self.stream.pending.drain(..CHUNK_SAMPLES * 2).collect();
-            let wake = WakeChunk(self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect());
-            chunks.push(Chunk { wake, stream });
+        loop {
+            let stream = take_chunk(&mut self.stream.pending);
+            let wake = take_chunk(&mut self.wake.pending);
+            if stream.is_none() && wake.is_none() {
+                return chunks;
+            }
+            chunks.push(Chunk { wake: WakeChunk(wake.unwrap_or_default()), stream: stream.unwrap_or_default() });
         }
-        chunks
     }
+}
+
+fn take_chunk(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    (pending.len() >= CHUNK_SAMPLES * 2).then(|| pending.drain(..CHUNK_SAMPLES * 2).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::voice::aec::Preset;
-    use crate::voice::echo::SharedLoopback;
+    use crate::voice::echo::{self, ReferenceConditioner, SharedLoopback};
 
     fn capture(frames: &[(i16, i16)]) -> Vec<u8> {
         frames
@@ -387,5 +524,311 @@ mod tests {
         let wake_peak = peak(&loud.last().unwrap().wake.0);
         assert!(wake_peak <= ceiling && wake_peak + 2 >= ceiling, "{wake_peak} {ceiling}");
         assert!(loud.iter().flat_map(|chunk| mono(&chunk.wake.0)).all(|sample| sample.unsigned_abs() <= ceiling));
+    }
+
+    fn marked(range: std::ops::Range<u64>, offset: f32) -> Vec<f32> {
+        range.map(|index| index as f32 + offset).collect()
+    }
+
+    fn feed_plain(feed: &mut WakeFeed, range: std::ops::Range<u64>) {
+        for sample in marked(range, 0.0) {
+            feed.hear(sample);
+        }
+    }
+
+    fn indices(heard: &[f32]) -> Vec<u64> {
+        heard.iter().map(|sample| sample.floor() as u64).collect()
+    }
+
+    #[test]
+    fn the_wake_feed_passes_the_plain_samples_while_nothing_plays() {
+        let mut feed = WakeFeed::new();
+        let mut heard = Vec::new();
+        for push in 0..4u64 {
+            feed_plain(&mut feed, push * 512..(push + 1) * 512);
+            let linear = marked(push * 512..(push + 1) * 512 - 100, 0.5);
+            heard.extend(feed.advance(Some((push * 512, &linear)), false));
+        }
+        assert_eq!(heard, marked(0..2048, 0.0));
+    }
+
+    #[test]
+    fn the_wake_feed_switches_both_ways_without_a_duplicate_or_a_skip() {
+        let mut feed = WakeFeed::new();
+        let mut heard = Vec::new();
+        let mut linear_end = 0u64;
+        let playing = |push: u64| (4..12).contains(&push) || (60..64).contains(&push);
+        let mut modes = Vec::new();
+        for push in 0..80u64 {
+            let (from, to) = (push * 512, (push + 1) * 512);
+            feed_plain(&mut feed, from..to);
+            let end = (to - 40) / 128 * 128;
+            let linear = marked(linear_end..end, 0.5);
+            let before = heard.len();
+            heard.extend(feed.advance(Some((linear_end, &linear)), playing(push)));
+            modes.push(heard[before..].iter().any(|sample| sample.fract() == 0.5));
+            linear_end = end;
+        }
+        assert_eq!(indices(&heard), (0..heard.len() as u64).collect::<Vec<_>>());
+        assert!(heard.len() as u64 >= 80 * 512 - 512);
+        assert!(!modes[..4].iter().any(|&linear| linear));
+        assert!(modes[4..12].iter().all(|&linear| linear));
+        assert!(modes[12..30].iter().all(|&linear| linear), "the hold keeps the linear output for 1 s");
+        assert!(!modes[44..60].iter().any(|&linear| linear), "{modes:?}");
+        assert!(modes[60..64].iter().any(|&linear| linear));
+    }
+
+    #[test]
+    fn the_wake_feed_waits_for_the_linear_output_to_reach_the_cursor_and_bursts_the_plain_samples_back() {
+        let mut feed = WakeFeed::new();
+        feed_plain(&mut feed, 0..512);
+        assert_eq!(feed.advance(None, false), marked(0..512, 0.0));
+        feed_plain(&mut feed, 512..1024);
+        let behind = marked(256..384, 0.5);
+        assert!(feed.advance(Some((256, &behind)), true).is_empty());
+        let reached = marked(384..640, 0.5);
+        assert_eq!(feed.advance(Some((384, &reached)), true), marked(512..640, 0.5));
+        feed_plain(&mut feed, 1024..1536);
+        assert!(feed.advance(None, false).is_empty());
+        let quiet = (WAKE_HOLD_SAMPLES / 512 + 1) as u64;
+        let mut heard = Vec::new();
+        for push in 0..quiet {
+            feed_plain(&mut feed, 1536 + push * 512..1536 + (push + 1) * 512);
+            heard.extend(feed.advance(None, false));
+        }
+        assert_eq!(indices(&heard), (640..640 + heard.len() as u64).collect::<Vec<_>>());
+        assert_eq!(640 + heard.len() as u64, 1536 + quiet * 512);
+    }
+
+    #[test]
+    fn the_wake_feed_fills_a_gap_in_the_linear_output_with_plain_samples() {
+        let mut feed = WakeFeed::new();
+        feed_plain(&mut feed, 0..512);
+        let first = marked(0..384, 0.5);
+        let mut heard = feed.advance(Some((0, &first)), true);
+        feed_plain(&mut feed, 512..1024);
+        let after = marked(640..896, 0.5);
+        heard.extend(feed.advance(Some((640, &after)), true));
+        assert_eq!(indices(&heard), (0..896).collect::<Vec<_>>());
+        assert!(heard[384..640].iter().all(|sample| sample.fract() == 0.0));
+        assert!(heard[640..].iter().all(|sample| sample.fract() == 0.5));
+    }
+
+    #[test]
+    fn the_wake_feed_gives_up_on_a_linear_output_that_stops_coming() {
+        let mut feed = WakeFeed::new();
+        let mut heard = Vec::new();
+        let first = marked(0..384, 0.5);
+        feed_plain(&mut feed, 0..512);
+        heard.extend(feed.advance(Some((0, &first)), true));
+        for push in 1..=WAKE_LAG_LIMIT as u64 / 512 + 1 {
+            feed_plain(&mut feed, push * 512..(push + 1) * 512);
+            heard.extend(feed.advance(None, false));
+        }
+        let total = (WAKE_LAG_LIMIT as u64 / 512 + 2) * 512;
+        assert_eq!(indices(&heard), (0..total).collect::<Vec<_>>());
+        feed_plain(&mut feed, total..total + 512);
+        assert_eq!(feed.advance(None, false), marked(total..total + 512, 0.0));
+    }
+
+    struct Scene {
+        reference: Vec<Vec<u8>>,
+        microphone: Vec<Vec<u8>>,
+    }
+
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        }
+    }
+
+    const PERIOD_FRAMES: usize = CHUNK_SAMPLES;
+    const REFERENCE_PERIOD_FRAMES: usize = PERIOD_FRAMES * echo::DECIMATION;
+    const ECHO_DELAY: usize = 800;
+
+    fn scene(periods: usize, playing: std::ops::Range<usize>) -> Scene {
+        let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
+        let mut probe = ReferenceConditioner::new(high_pass(), 0);
+        let mut decimated: Vec<f32> = Vec::new();
+        let (mut reference, mut microphone) = (Vec::new(), Vec::new());
+        for period in 0..periods {
+            let amplitude = if playing.contains(&period) { 0.2 * 32767.0 } else { 0.0 };
+            let bytes: Vec<u8> = (0..REFERENCE_PERIOD_FRAMES)
+                .flat_map(|_| {
+                    let value = (noise.next() * amplitude) as i16;
+                    [value.to_le_bytes(), value.to_le_bytes()].concat()
+                })
+                .collect();
+            decimated.extend(probe.push(&bytes));
+            reference.push(bytes);
+            let frames: Vec<(i16, i16)> = (0..PERIOD_FRAMES)
+                .map(|offset| {
+                    let time = period * PERIOD_FRAMES + offset;
+                    let echo = time.checked_sub(ECHO_DELAY).map_or(0.0, |earlier| f64::from(decimated[earlier]) * 0.1 * FULL_SCALE);
+                    ((echo + noise.next() * 20.0) as i16, 0)
+                })
+                .collect();
+            microphone.push(capture(&frames));
+        }
+        Scene { reference, microphone }
+    }
+
+    fn run(conditioner: &mut Conditioner, scene: &Scene, loopback: &SharedLoopback, gain: i32) -> Vec<Vec<Chunk>> {
+        let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
+        scene
+            .reference
+            .iter()
+            .zip(&scene.microphone)
+            .map(|(reference_bytes, microphone_bytes)| {
+                echo::deliver(&mut reference, reference_bytes, loopback);
+                conditioner.push(microphone_bytes, gain)
+            })
+            .collect()
+    }
+
+    fn wake_bytes(pushes: &[Vec<Chunk>]) -> Vec<u8> {
+        pushes.iter().flatten().flat_map(|chunk| chunk.wake.0.iter().copied()).collect()
+    }
+
+    fn stream_bytes(pushes: &[Vec<Chunk>]) -> Vec<u8> {
+        pushes.iter().flatten().flat_map(|chunk| chunk.stream.iter().copied()).collect()
+    }
+
+    fn rms(bytes: &[u8]) -> f64 {
+        let samples = mono(bytes);
+        (samples.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+    }
+
+    fn linear_wake(loopback: &SharedLoopback) -> Conditioner {
+        Conditioner::with_linear_wake(EchoPath::linear_only(loopback.clone(), Vec::new()))
+    }
+
+    const PLAYING: std::ops::Range<usize> = 100..520;
+    const PERIODS: usize = 620;
+
+    #[test]
+    fn with_echo_cancellation_off_the_stream_is_byte_for_byte_the_plain_stream() {
+        let scene = scene(PERIODS, PLAYING);
+        for gain in [0, 12, 30] {
+            let loopback = SharedLoopback::default();
+            let linear = run(&mut linear_wake(&loopback), &scene, &loopback, gain);
+            let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), gain);
+            let per_push = |pushes: &[Vec<Chunk>]| -> Vec<Vec<Vec<u8>>> {
+                pushes.iter().map(|chunks| chunks.iter().map(|chunk| chunk.stream.clone()).filter(|stream| !stream.is_empty()).collect()).collect()
+            };
+            assert!(!stream_bytes(&plain).is_empty());
+            assert_eq!(per_push(&linear), per_push(&plain));
+            assert_ne!(wake_bytes(&linear), wake_bytes(&plain));
+        }
+    }
+
+    #[test]
+    fn with_echo_cancellation_on_the_stream_stays_the_suppressed_output() {
+        let scene = scene(PERIODS, PLAYING);
+        let (shared, separate) = (SharedLoopback::default(), SharedLoopback::default());
+        let before = run(&mut Conditioner::with_echo(EchoPath::new(Preset::Balanced, shared.clone(), Vec::new())), &scene, &shared, 12);
+        let after = run(&mut Conditioner::with_linear_wake(EchoPath::new(Preset::Balanced, separate.clone(), Vec::new())), &scene, &separate, 12);
+        let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), 12);
+        assert_eq!(stream_bytes(&after), stream_bytes(&before));
+        assert_ne!(stream_bytes(&before), stream_bytes(&plain));
+        assert_ne!(wake_bytes(&after), wake_bytes(&before));
+    }
+
+    #[test]
+    fn the_wake_path_equals_the_plain_path_while_the_reference_is_silent() {
+        let scene = scene(PERIODS, 0..0);
+        let loopback = SharedLoopback::default();
+        let linear = run(&mut linear_wake(&loopback), &scene, &loopback, 12);
+        let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), 12);
+        assert_eq!(wake_bytes(&linear), wake_bytes(&plain));
+        assert_eq!(linear.iter().flatten().filter(|chunk| !chunk.wake.0.is_empty()).count(), plain.iter().flatten().count());
+    }
+
+    #[test]
+    fn the_wake_path_follows_the_linear_output_while_the_reference_plays() {
+        let scene = scene(PERIODS, PLAYING);
+        let loopback = SharedLoopback::default();
+        let heard = run(&mut linear_wake(&loopback), &scene, &loopback, 12);
+        let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), 12);
+        let tail = |pushes: &[Vec<Chunk>]| wake_bytes(&pushes[PLAYING.end - 100..PLAYING.end]);
+        let (cancelled, raw) = (rms(&tail(&heard)), rms(&tail(&plain)));
+        assert!(cancelled < raw / 4.0, "{cancelled} {raw}");
+        assert_eq!(wake_bytes(&heard[..PLAYING.start - 5]), wake_bytes(&plain[..PLAYING.start - 5]));
+    }
+
+    #[test]
+    fn the_wake_path_is_the_linear_output_sample_for_sample_in_steady_playback() {
+        let scene = scene(PERIODS, PLAYING);
+        let loopback = SharedLoopback::default();
+        let heard = mono(&wake_bytes(&run(&mut linear_wake(&loopback), &scene, &loopback, 12)));
+        let reference_loopback = SharedLoopback::default();
+        let mut path = EchoPath::linear_only(reference_loopback.clone(), Vec::new());
+        path.record_linear();
+        let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
+        let mut input = high_pass();
+        let mut settle = SETTLE_SAMPLES;
+        let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        let mut linear = Vec::new();
+        for (reference_bytes, microphone_bytes) in scene.reference.iter().zip(&scene.microphone) {
+            echo::deliver(&mut reference, reference_bytes, &reference_loopback);
+            let mut normalised = Vec::new();
+            for frame in microphone_bytes.chunks_exact(frame_bytes) {
+                let mean = MICROPHONE_CHANNELS.iter().map(|&channel| sample(frame, channel)).sum::<f64>() / 2.0 * CAPTURE_TO_OUTPUT;
+                let filtered = input.run(mean);
+                if settle > 0 {
+                    settle -= 1;
+                } else {
+                    normalised.push(filtered as f32 / FULL_SCALE as f32);
+                }
+            }
+            path.push(&normalised);
+            let samples = path.take_linear();
+            let end = path.linear_end() as usize;
+            if linear.len() < end {
+                linear.resize(end, f32::NAN);
+            }
+            linear[end - samples.len()..end].copy_from_slice(&samples);
+        }
+        let mut expected = Conditioner::new();
+        let mut sections = output_high_pass();
+        for value in &linear {
+            let filtered = filter(&mut sections, if value.is_nan() { 0.0 } else { value * FULL_SCALE as f32 });
+            expected.wake.emit(filtered, factor(WAKE_GAIN_DB));
+        }
+        let rendered = mono(&expected.wake.pending);
+        let window = (PLAYING.end - 200) * CHUNK_SAMPLES..(PLAYING.end - 100) * CHUNK_SAMPLES;
+        let largest = window.clone().map(|index| (i32::from(heard[index]) - i32::from(rendered[index])).abs()).max().unwrap();
+        assert!(largest <= 2, "{largest}");
+        assert!(window.map(|index| i32::from(heard[index]).abs()).max().unwrap() > 50);
+    }
+
+    #[test]
+    fn a_loopback_that_ends_returns_the_wake_path_to_the_plain_microphone() {
+        let scene = scene(PERIODS, PLAYING);
+        let loopback = SharedLoopback::default();
+        let mut conditioner = linear_wake(&loopback);
+        let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
+        let ending = PLAYING.start + 300;
+        let mut pushes = Vec::new();
+        for (period, (reference_bytes, microphone_bytes)) in scene.reference.iter().zip(&scene.microphone).enumerate() {
+            if period == ending {
+                echo::read_reference(std::io::Cursor::new(Vec::new()), ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES), &loopback);
+            } else if period < ending {
+                echo::deliver(&mut reference, reference_bytes, &loopback);
+            }
+            pushes.push(conditioner.push(microphone_bytes, 12));
+        }
+        let plain = run(&mut Conditioner::new(), &scene, &SharedLoopback::default(), 12);
+        let (heard, expected) = (mono(&wake_bytes(&pushes)), mono(&wake_bytes(&plain)));
+        assert_eq!(heard.len(), expected.len());
+        let settled = (ending + 3) * CHUNK_SAMPLES;
+        assert_eq!(heard[settled..], expected[settled..]);
+        assert_eq!(stream_bytes(&pushes), stream_bytes(&plain));
+        assert!(conditioner.echo.is_none());
     }
 }

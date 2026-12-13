@@ -215,6 +215,7 @@ pub struct Capture {
     reference: Option<Reference>,
     watcher: Option<JoinHandle<()>>,
     test_input: Option<Arc<AtomicBool>>,
+    listening: bool,
 }
 
 fn spawn_reader(
@@ -250,6 +251,10 @@ impl Capture {
         self.test_input.is_some()
     }
 
+    pub fn listening(&self) -> bool {
+        self.listening
+    }
+
     pub fn start_test_input(&self) {
         if let Some(feeding) = &self.test_input {
             feeding.store(true, Ordering::SeqCst);
@@ -265,6 +270,7 @@ impl Capture {
     pub fn open(
         gain: impl Fn() -> i32 + Send + 'static,
         echo_cancellation: Option<Preset>,
+        listening: bool,
         injection: Option<measure::Injection>,
         meter: Meter,
         deliver: impl Fn(Chunk) -> bool + Send + 'static,
@@ -276,15 +282,16 @@ impl Capture {
             let feeding = Arc::new(AtomicBool::new(injection == measure::Injection::WakeWord));
             let input = InjectedInput::new(file, feeding.clone(), stopping.clone());
             let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, deliver, ended, stopping.clone())?;
-            return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding) });
+            return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding), listening });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
         let arguments = ["-q", "-D", CAPTURE_DEVICE, "-t", "raw", "-f", "S32_LE", "-r", &rate, "-c", &channels, "-F", echo::PERIOD_MICROSECONDS, "-B", echo::BUFFER_MICROSECONDS];
+        let echo_wanted = echo_cancellation.is_some() || listening;
         let mut child = Command::new("arecord")
             .args(&arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if echo_cancellation.is_some() { Stdio::piped() } else { Stdio::inherit() })
+            .stderr(if echo_wanted { Stdio::piped() } else { Stdio::inherit() })
             .spawn()?;
         let Some(stdout) = child.stdout.take() else {
             stop(&mut child);
@@ -293,7 +300,7 @@ impl Capture {
         let mut conditioner = Conditioner::new();
         let mut reference = None;
         let mut watcher = None;
-        if let Some(preset) = echo_cancellation {
+        if echo_wanted {
             let microphone_overrun = Arc::new(AtomicBool::new(false));
             if let Some(stderr) = child.stderr.take() {
                 match echo::watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone()) {
@@ -306,15 +313,20 @@ impl Capture {
             }
             match open_reference() {
                 Ok((opened, loopback, reference_overrun)) => {
-                    conditioner = Conditioner::with_echo(EchoPath::new(preset, loopback, vec![microphone_overrun, reference_overrun]));
+                    let overruns = vec![microphone_overrun, reference_overrun];
+                    let path = match echo_cancellation {
+                        Some(preset) => EchoPath::new(preset, loopback, overruns),
+                        None => EchoPath::linear_only(loopback, overruns),
+                    };
+                    conditioner = if listening { Conditioner::with_linear_wake(path) } else { Conditioner::with_echo(path) };
                     reference = Some(opened);
                 }
-                Err(error) => crate::log_warning!("voice: cannot open the speaker loopback, echo cancellation off: {error}"),
+                Err(error) => crate::log_warning!("voice: cannot open the speaker loopback, echo cancellation off and the wake word hears the plain microphone: {error}"),
             }
         }
         let stopping = Arc::new(AtomicBool::new(false));
         match spawn_reader(stdout, conditioner.metered(meter), gain, deliver, ended, stopping.clone()) {
-            Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None }),
+            Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None, listening }),
             Err(error) => {
                 stop(&mut child);
                 if let Some(watcher) = watcher {
