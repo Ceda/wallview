@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::audio::{record, SAMPLE_RATE, VOICE_FORMAT};
+use super::fillers::Skip;
 use super::sounds::Thinking;
 use crate::media::{Speaker, Tuning};
 
@@ -40,7 +41,6 @@ const CLOSED: u8 = 2;
 
 pub enum Feed {
     Answer(Vec<u8>),
-    #[cfg_attr(not(test), allow(dead_code))]
     Filler(Arc<[i16]>),
     EndWith(Vec<u8>),
     FadeOut(Ended),
@@ -78,12 +78,16 @@ pub struct Report {
     pub trimmed: usize,
     pub underruns: u32,
     pub ended: Option<Ended>,
+    pub filler: Option<(String, String)>,
+    pub filler_written: Option<Instant>,
+    pub filler_cut: bool,
+    pub filler_skip: Option<Skip>,
 }
 
 impl Report {
     pub fn json(&self) -> Value {
         let milliseconds = |samples: usize| samples * 1000 / SAMPLE_RATE as usize;
-        json!({
+        let mut report = json!({
             "set": self.set,
             "pacing": "proc",
             "queued_ms_at_handover": self.queued_at_handover.map(milliseconds),
@@ -92,7 +96,17 @@ impl Report {
             "answer_delay_ms": self.queued_at_handover.map(|queued| milliseconds(queued.saturating_sub(self.trimmed))),
             "underruns": self.underruns,
             "ended": self.ended.map(Ended::label),
-        })
+            "filler": null,
+            "filler_cut": self.filler_cut,
+        });
+        match self.filler.as_ref().filter(|_| self.filler_written.is_some()) {
+            Some((text, key)) => {
+                report["filler"] = json!(text);
+                report["filler_key"] = json!(key);
+            }
+            None => report["filler_skip"] = json!(self.filler_skip.unwrap_or(Skip::NotDue).label()),
+        }
+        report
     }
 }
 
@@ -171,6 +185,7 @@ enum State {
 pub struct Output {
     pub stream: Vec<u8>,
     pub answer: Vec<u8>,
+    pub filler: bool,
 }
 
 pub struct Writer {
@@ -188,6 +203,7 @@ pub struct Writer {
     trimmed: usize,
     partial: Option<u8>,
     ended: Option<Ended>,
+    filler_cut: bool,
 }
 
 fn clamped(value: f32) -> [u8; 2] {
@@ -224,6 +240,7 @@ impl Writer {
             trimmed: 0,
             partial: None,
             ended: None,
+            filler_cut: false,
         }
     }
 
@@ -297,6 +314,7 @@ impl Writer {
     pub fn render(&mut self, now: Instant) -> Output {
         self.limit(now);
         let mut stream = Vec::with_capacity(BLOCK * 2);
+        let filler = self.filler.is_some();
         for _ in 0..BLOCK {
             let sample = self.prelude_sample();
             let fade = match &mut self.state {
@@ -305,7 +323,7 @@ impl Writer {
             };
             stream.extend_from_slice(&clamped(sample * fade));
         }
-        Output { stream, answer: Vec::new() }
+        Output { stream, answer: Vec::new(), filler }
     }
 
     fn whole_samples(&mut self, data: Vec<u8>) -> Vec<u8> {
@@ -353,16 +371,17 @@ impl Writer {
                 return Output::default();
             }
             self.ended = Some(Ended::Answer);
+            self.filler_cut |= self.filler.is_some();
             self.hand_over();
         }
-        Output { stream: self.mix(data.clone()), answer: data }
+        Output { stream: self.mix(data.clone()), answer: data, filler: false }
     }
 
     pub fn feed(&mut self, feed: Feed, queued: usize) -> Output {
         match feed {
             Feed::Answer(data) => return self.answer(data, queued),
             Feed::Filler(clip) => {
-                if matches!(self.state, State::Prelude) && self.filler.is_none() && !clip.is_empty() {
+                if matches!(self.state, State::Prelude) && self.trim_budget.is_none() && self.filler.is_none() && !clip.is_empty() {
                     self.gap = 0;
                     self.gain = Ramp::new(self.gain.gain(), 0.0, DUCK);
                     self.filler = Some((clip, 0));
@@ -373,7 +392,7 @@ impl Writer {
                     self.ended = Some(Ended::Error);
                     self.hand_over();
                 }
-                return Output { stream: self.mix(tone), answer: Vec::new() };
+                return Output { stream: self.mix(tone), ..Output::default() };
             }
             Feed::FadeOut(ended) => {
                 if matches!(self.state, State::Prelude) {
@@ -393,7 +412,7 @@ impl Writer {
                 self.ended.get_or_insert(Ended::RunEnd);
                 Output::default()
             }
-            State::Handover(fade) => Output { stream: self.mix(vec![0; (fade.length - fade.done) * 2]), answer: Vec::new() },
+            State::Handover(fade) => Output { stream: self.mix(vec![0; (fade.length - fade.done) * 2]), ..Output::default() },
             State::Passing | State::Closing(_) => Output::default(),
         }
     }
@@ -481,7 +500,12 @@ impl<'a, W: Write> Outlet<'a, W> {
         let tuned = self.tuning.process(&output.stream);
         self.sink.write_all(&tuned)?;
         let now = Instant::now();
-        self.shared.report.lock().unwrap().first_write.get_or_insert(now);
+        let mut report = self.shared.report.lock().unwrap();
+        report.first_write.get_or_insert(now);
+        if output.filler {
+            report.filler_written.get_or_insert(now);
+        }
+        drop(report);
         record(&mut self.stream_tap, &tuned);
         if !output.answer.is_empty() {
             let _ = self.first_written.set(now);
@@ -511,6 +535,7 @@ fn note(shared: &Shared, writer: &Writer) {
     let mut report = shared.report.lock().unwrap();
     report.queued_at_handover = writer.queued_at_handover;
     report.trimmed = writer.trimmed;
+    report.filler_cut = writer.filler_cut;
     if let Some(ended) = writer.ended {
         report.ended = Some(ended);
     }
@@ -962,6 +987,40 @@ mod tests {
         let (_, ended) = stalled(vec![Feed::FadeOut(Ended::SwitchedOff)], false, 0);
         assert_eq!(ended, Some(Ended::SwitchedOff));
         assert_eq!(Report { ended, ..Report::default() }.json()["ended"], "switched_off");
+    }
+
+    #[test]
+    fn the_report_names_a_filler_once_it_was_written_and_says_when_the_answer_cut_it() {
+        let shared = Shared::new("wood");
+        let speaker = Speaker::default();
+        speaker.set_tuned(false);
+        let first_written = OnceLock::new();
+        shared.report.lock().unwrap().filler = Some(("Moment.".into(), "0123456789abcdef".into()));
+        let before = shared.report.lock().unwrap().json();
+        assert!(before["filler"].is_null() && before.get("filler_key").is_none());
+        assert_eq!(before["filler_skip"], "not_due");
+        let (sender, received) = mpsc::channel();
+        sender.send(Feed::Filler(vec![5000; 16_000].into())).unwrap();
+        sender.send(Feed::Answer(bytes(1000, 1600))).unwrap();
+        drop(sender);
+        let mut sink = Vec::new();
+        let mut outlet = Outlet::new(&mut sink, &speaker, None, &first_written, &shared);
+        let mut depth = || Depth { device: Device::Running { delay: 0 }, piped: Some(0) };
+        drive(Writer::new(thinking(), Instant::now()), &received, &AtomicBool::new(false), &mut depth, &mut outlet).unwrap();
+        let report = shared.report.lock().unwrap();
+        assert!(report.filler_written.is_some() && report.filler_cut);
+        let json = report.json();
+        assert_eq!((&json["filler"], &json["filler_key"], &json["filler_cut"]), (&json!("Moment."), &json!("0123456789abcdef"), &json!(true)));
+        assert!(json.get("filler_skip").is_none());
+    }
+
+    #[test]
+    fn no_filler_starts_once_the_answer_is_being_trimmed() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Answer(bytes(0, 100)), 640);
+        writer.feed(Feed::Filler(vec![5000; 1600].into()), 0);
+        assert!(writer.filler.is_none() && !writer.render(now).filler);
     }
 
     #[test]

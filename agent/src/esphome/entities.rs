@@ -102,6 +102,10 @@ pub const JOIN_ZIGBEE_NETWORK: u32 = 75;
 pub const LEAVE_ZIGBEE_NETWORK: u32 = 76;
 pub const SOUND_SET: u32 = 77;
 pub const THINKING_SOUND: u32 = 78;
+pub const FILLER_WORDS: u32 = 79;
+pub const VOICE_FILLERS_USE: u32 = 80;
+pub const VOICE_FILLERS_PUT: u32 = 81;
+pub const VOICE_FILLERS_COMMIT: u32 = 82;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -357,7 +361,27 @@ pub fn list(device: &Device) -> Vec<Encoded> {
             ListEntitiesServicesResponse { name: name.into(), key, args: Vec::new(), supports_response: supports_response as i32, ..Default::default() },
         ));
     }
+    messages.extend(voice_filler_services());
     messages
+}
+
+fn voice_filler_services() -> Vec<Encoded> {
+    use ServiceArgType::{Int, String as Text};
+    let status = SupportsResponseType::SupportsResponseStatus;
+    [
+        ("voice_fillers_use", VOICE_FILLERS_USE, &[("key", Text), ("key_2", Text), ("wake_word", Text), ("wake_word_2", Text)][..], SupportsResponseType::SupportsResponseOnly),
+        ("voice_fillers_put", VOICE_FILLERS_PUT, &[("key", Text), ("index", Int), ("count", Int), ("text", Text), ("audio", Text)][..], status),
+        ("voice_fillers_commit", VOICE_FILLERS_COMMIT, &[("key", Text), ("count", Int), ("language", Text)][..], status),
+    ]
+    .into_iter()
+    .map(|(name, key, arguments, supports_response)| {
+        let args = arguments.iter().map(|&(name, kind)| ListEntitiesServicesArgument { name: name.into(), r#type: kind as i32, ..Default::default() }).collect();
+        encode(
+            message_type::LIST_ENTITIES_SERVICES,
+            ListEntitiesServicesResponse { name: name.into(), key, args, supports_response: supports_response as i32, ..Default::default() },
+        )
+    })
+    .collect()
 }
 
 fn incident_entities() -> Vec<Encoded> {
@@ -882,6 +906,17 @@ fn voice_entities_with(sound_sets: Vec<String>) -> Vec<Encoded> {
         encode(
             message_type::LIST_ENTITIES_SWITCH,
             ListEntitiesSwitchResponse {
+                object_id: "filler_words".into(),
+                key: FILLER_WORDS,
+                name: "Filler words".into(),
+                icon: "mdi:comment-processing-outline".into(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_SWITCH,
+            ListEntitiesSwitchResponse {
                 object_id: "speaker_tuning".into(),
                 key: SPEAKER_TUNING,
                 name: "Speaker tuning".into(),
@@ -1026,6 +1061,7 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
             SelectStateResponse { key: SOUND_SET, state: device.voice.sound_set().label().into(), missing_state: false, ..Default::default() },
         ),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: THINKING_SOUND, state: device.voice.thinking_sound(), ..Default::default() }),
+        encode(message_type::SWITCH_STATE, SwitchStateResponse { key: FILLER_WORDS, state: device.voice.filler_words(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SPEAKER_TUNING, state: device.voice.speaker_tuning(), ..Default::default() }),
         encode(
             message_type::NUMBER_STATE,
@@ -1424,6 +1460,7 @@ pub fn handle_switch(device: &Device, data: &[u8], keyed: bool) {
         SOUND_SENSOR => device.sound.set_enabled(command.state),
         FOLLOW_UP => device.voice.set_follow_up(command.state),
         THINKING_SOUND => device.voice.set_thinking_sound(command.state),
+        FILLER_WORDS => device.voice.set_filler_words(command.state),
         SPEAKER_TUNING => {
             device.voice.set_speaker_tuning(command.state);
             device.media.speaker().set_tuned(device.voice.speaker_tuning());
@@ -1588,6 +1625,37 @@ mod tests {
         assert_eq!((thinking.object_id.as_str(), thinking.name.as_str()), ("thinking_sound", "Thinking sound"));
         assert_eq!(thinking.entity_category, EntityCategory::Config as i32);
         assert_eq!(switch_setting(THINKING_SOUND, true), None);
+    }
+
+    #[test]
+    fn filler_words_are_a_config_switch_and_three_actions() {
+        let switch = voice_entities()
+            .into_iter()
+            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SWITCH)
+            .filter_map(|(_, bytes)| ListEntitiesSwitchResponse::decode(bytes.as_slice()).ok())
+            .find(|entity| entity.key == FILLER_WORDS)
+            .unwrap();
+        assert_eq!((switch.object_id.as_str(), switch.name.as_str()), ("filler_words", "Filler words"));
+        assert_eq!(switch.entity_category, EntityCategory::Config as i32);
+        assert_eq!(switch_setting(FILLER_WORDS, true), None);
+        let shape: Vec<String> = voice_filler_services()
+            .into_iter()
+            .map(|(_, bytes)| ListEntitiesServicesResponse::decode(bytes.as_slice()).unwrap())
+            .map(|service| {
+                let arguments: Vec<String> = service.args.iter().map(|argument| format!("{}:{}", argument.name, argument.r#type)).collect();
+                format!("{}({}) {}", service.name, arguments.join(","), service.supports_response)
+            })
+            .collect();
+        let only = SupportsResponseType::SupportsResponseOnly as i32;
+        let status = SupportsResponseType::SupportsResponseStatus as i32;
+        assert_eq!(
+            shape,
+            [
+                format!("voice_fillers_use(key:3,key_2:3,wake_word:3,wake_word_2:3) {only}"),
+                format!("voice_fillers_put(key:3,index:1,count:1,text:3,audio:3) {status}"),
+                format!("voice_fillers_commit(key:3,count:1,language:3) {status}"),
+            ]
+        );
     }
 
     fn sound_set_options(custom_valid: bool) -> Vec<String> {
