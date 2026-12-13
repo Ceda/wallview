@@ -40,7 +40,10 @@ impl Decimator {
         let length = self.filter.len();
         self.history[self.position] = sample;
         self.history[self.position + length] = sample;
-        self.position = (self.position + 1) % length;
+        self.position += 1;
+        if self.position == length {
+            self.position = 0;
+        }
         self.phase = (self.phase + 1) % DECIMATION;
         if self.phase != 0 {
             return None;
@@ -468,7 +471,7 @@ mod tests {
                 continue;
             }
             let expected: f64 = filter.iter().enumerate().map(|(tap, weight)| weight * if tap <= index { input[index - tap] } else { 0.0 }).sum();
-            assert_eq!(output, Some(expected), "{index}");
+            assert_eq!(output.map(f64::to_bits), Some(expected.to_bits()), "{index}");
         }
     }
 
