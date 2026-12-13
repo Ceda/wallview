@@ -278,6 +278,46 @@ pub fn event_from(response: &VoiceAssistantEventResponse) -> Event {
     }
 }
 
+struct CountedRun {
+    run: u64,
+    model: String,
+    started: bool,
+    speech: bool,
+}
+
+impl CountedRun {
+    fn begin(woken_by: Option<String>, run: Option<u64>, listener: Option<&Listener>) -> Option<CountedRun> {
+        listener.filter(|listener| listener.counting())?;
+        Some(CountedRun { run: run?, model: woken_by?, started: false, speech: false })
+    }
+
+    fn event(&mut self, listener: &mut Listener, run: u64, event_type: i32, spoken: bool) {
+        if run != self.run {
+            return;
+        }
+        match event_type {
+            EVENT_RUN_START if !self.started => {
+                self.started = true;
+                listener.run_started(&self.model);
+            }
+            EVENT_STT_END => self.speech |= spoken,
+            _ => {}
+        }
+    }
+
+    fn end(self, listener: &mut Listener, run: u64, failed: bool) {
+        if run == self.run && self.started && self.speech && !failed {
+            listener.run_heard_speech(&self.model);
+        }
+    }
+}
+
+struct PendingWake {
+    id: String,
+    phrase: String,
+    heard: Instant,
+}
+
 struct Worker {
     sender: Sender,
     device: Device,
@@ -290,7 +330,8 @@ struct Worker {
     capture_mode: Mode,
     listener: Option<Listener>,
     listener_for: Option<(Vec<String>, Sensitivity)>,
-    pending_wake: Option<(String, Instant)>,
+    pending_wake: Option<PendingWake>,
+    counted_run: Option<CountedRun>,
     conversation_wake_word: String,
     levels: Levels,
     speech: SpeechDetector,
@@ -340,6 +381,7 @@ impl Worker {
             listener: None,
             listener_for: None,
             pending_wake: None,
+            counted_run: None,
             conversation_wake_word: String::new(),
             levels: Levels::new(),
             speech: SpeechDetector::new(),
@@ -507,6 +549,9 @@ impl Worker {
 
     fn finish_run(&mut self) {
         if let Some(run) = self.run.take() {
+            if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
+                counted.end(listener, run.id(), run.failed());
+            }
             crate::log_info!("voice: {}", run.finish());
         }
     }
@@ -533,12 +578,16 @@ impl Worker {
         let Some(run) = &mut self.run else {
             return;
         };
+        let run_id = run.id();
+        let mut spoken = false;
         match response.event_type {
             EVENT_ERROR => run.fail(&event_value(response, "code")),
             EVENT_RUN_START => run.mark(Stage::RunStart, now),
             EVENT_STT_END => {
                 run.mark(Stage::SttEnd, now);
-                run.set_stt_text(event_value(response, "text"));
+                let text = event_value(response, "text");
+                spoken = !text.trim().is_empty();
+                run.set_stt_text(text);
             }
             EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),
             EVENT_TTS_START => {
@@ -548,6 +597,9 @@ impl Worker {
             EVENT_TTS_STREAM_START => run.mark(Stage::TtsStream, now),
             EVENT_RUN_END => run.mark(Stage::RunEnd, now),
             _ => {}
+        }
+        if let (Some(counted), Some(listener)) = (&mut self.counted_run, &mut self.listener) {
+            counted.event(listener, run_id, response.event_type, spoken);
         }
     }
 
@@ -776,7 +828,7 @@ impl Worker {
         if let Some(capture) = &self.capture {
             capture.pause_test_input();
         }
-        self.pending_wake = Some((detection.phrase, now));
+        self.pending_wake = Some(PendingWake { id: detection.id, phrase: detection.phrase, heard: now });
         actions
     }
 
@@ -784,9 +836,7 @@ impl Worker {
         if mode != Mode::PanelWakeWord {
             self.listener = None;
             self.listener_for = None;
-            return;
-        }
-        if self.listener.as_ref().is_some_and(Listener::counting) {
+            self.counted_run = None;
             return;
         }
         let active = self.device.voice.wake_words();
@@ -795,12 +845,19 @@ impl Worker {
             return;
         }
         self.listener_for = Some((active.clone(), sensitivity));
+        if let Some(listener) = self.listener.as_mut().filter(|listener| listener.counting()) {
+            crate::log_notice!("voice: wake word settings changed while counting, applied to the runs at once: {}", active.join(", "));
+            warn_unloaded(listener, &active);
+            listener.configure(active, sensitivity);
+            return;
+        }
         self.listener = None;
+        self.counted_run = None;
         let directory = Path::new(listener::MODEL_DIRECTORY);
         let counter = measure::wake_count_files().map(|(counts, flag)| Counter::new(counts, flag));
         let ids = match counter {
             Some(_) => listener::installed_wake_words(directory).into_iter().map(|word| word.id).collect(),
-            None => active,
+            None => active.clone(),
         };
         let (words, problems) = listener::load(directory, &ids, sensitivity);
         for problem in problems {
@@ -810,9 +867,12 @@ impl Worker {
             return;
         }
         if counter.is_some() {
-            crate::log_notice!("voice: counting wake words only for a test, no run starts on a detection");
+            crate::log_notice!("voice: counting wake words for a test, every installed model is counted, a detection by an active wake word starts a run as usual (none with injected test input)");
         }
-        let mut listener = Listener::new(words, counter);
+        let mut listener = Listener::new(words, counter, active.clone());
+        if listener.counting() {
+            warn_unloaded(&listener, &active);
+        }
         crate::log_info!("voice: listening on the panel for {}", listener.ids().join(", "));
         if let Some(capture) = &self.capture {
             listener.restart(SETTLE_SAMPLES as u64, capture.injected());
@@ -1011,14 +1071,16 @@ impl Worker {
                 self.cue_after_chime = false;
                 let press = self.pending_press.take();
                 let wake = self.pending_wake.take();
+                let mut woken_by = None;
                 let mut wake_word_phrase = String::new();
                 if flags & FLAG_USE_WAKE_WORD == 0 {
                     self.pending_error_tone = false;
                     let (trigger, origin) = match (wake, press) {
-                        (Some((phrase, heard)), _) => {
-                            self.conversation_wake_word = phrase.clone();
-                            wake_word_phrase = phrase;
-                            (Trigger::PanelWakeWord, heard)
+                        (Some(wake), _) => {
+                            self.conversation_wake_word = wake.phrase.clone();
+                            wake_word_phrase = wake.phrase;
+                            woken_by = Some(wake.id);
+                            (Trigger::PanelWakeWord, wake.heard)
                         }
                         (None, Some(press)) => {
                             self.conversation_wake_word.clear();
@@ -1033,6 +1095,7 @@ impl Worker {
                     if let (Some(run), Some(capture), Trigger::PanelWakeWord) = (&mut self.run, &self.capture, trigger) {
                         run.set_injected(capture.injected());
                     }
+                    self.counted_run = CountedRun::begin(woken_by, self.run.as_ref().map(Run::id), self.listener.as_ref());
                 } else {
                     self.finish_run();
                 }
@@ -1191,6 +1254,12 @@ impl Worker {
                 self.pipeline.microphone_failed(now)
             }
         }
+    }
+}
+
+fn warn_unloaded(listener: &Listener, active: &[String]) {
+    for id in active.iter().filter(|id| !listener.ids().contains(id)) {
+        crate::log_warning!("voice: cannot load the wake word {id}: it is not among the counted models, no run starts on it");
     }
 }
 
@@ -1455,6 +1524,92 @@ mod tests {
         assert_eq!(event_from(&response(98, &[])), Event::TtsStreamStart);
         assert_eq!(event_from(&response(99, &[])), Event::TtsStreamEnd);
         assert_eq!(event_from(&response(3, &[])), Event::Other);
+    }
+
+    struct CountedFixture {
+        directory: std::path::PathBuf,
+        listener: Listener,
+    }
+
+    impl CountedFixture {
+        fn new(name: &str) -> CountedFixture {
+            let directory = std::env::temp_dir().join(format!("wallview-counted-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("wake-count"), "").unwrap();
+            let listener = listener::counting_for_test(directory.join("wake-counts.json"), directory.join("wake-count"), &["okay_nabu"], &["okay_nabu"]);
+            CountedFixture { directory, listener }
+        }
+
+        fn runs(&self) -> (u64, u64) {
+            let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(self.directory.join("wake-counts.json")).unwrap()).unwrap();
+            (report["runs"]["started"].as_u64().unwrap(), report["runs"]["with_speech"].as_u64().unwrap())
+        }
+    }
+
+    impl Drop for CountedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    fn counted(fixture: &CountedFixture, run: u64) -> CountedRun {
+        CountedRun::begin(Some("okay_nabu".into()), Some(run), Some(&fixture.listener)).unwrap()
+    }
+
+    #[test]
+    fn a_wake_word_run_counts_once_at_run_start_and_with_speech_when_it_ends_with_text() {
+        let mut fixture = CountedFixture::new("speech");
+        let mut run = counted(&fixture, 7);
+        assert_eq!(fixture.runs(), (0, 0));
+        run.event(&mut fixture.listener, 7, EVENT_RUN_START, false);
+        run.event(&mut fixture.listener, 7, EVENT_RUN_START, false);
+        assert_eq!(fixture.runs(), (1, 0));
+        run.event(&mut fixture.listener, 7, EVENT_STT_END, true);
+        assert_eq!(fixture.runs(), (1, 0));
+        run.end(&mut fixture.listener, 7, false);
+        assert_eq!(fixture.runs(), (1, 1));
+    }
+
+    #[test]
+    fn a_run_home_assistant_never_started_or_that_ended_in_error_counts_no_speech() {
+        let mut fixture = CountedFixture::new("refused");
+        let mut refused = counted(&fixture, 1);
+        refused.event(&mut fixture.listener, 1, EVENT_STT_END, true);
+        refused.end(&mut fixture.listener, 1, false);
+        assert_eq!(fixture.runs(), (0, 0));
+        let mut silent = counted(&fixture, 2);
+        silent.event(&mut fixture.listener, 2, EVENT_RUN_START, false);
+        silent.event(&mut fixture.listener, 2, EVENT_STT_END, true);
+        silent.end(&mut fixture.listener, 2, true);
+        assert_eq!(fixture.runs(), (1, 0));
+        let mut empty = counted(&fixture, 3);
+        empty.event(&mut fixture.listener, 3, EVENT_RUN_START, false);
+        empty.event(&mut fixture.listener, 3, EVENT_STT_END, false);
+        empty.end(&mut fixture.listener, 3, false);
+        assert_eq!(fixture.runs(), (2, 0));
+    }
+
+    #[test]
+    fn events_of_another_run_are_ignored() {
+        let mut fixture = CountedFixture::new("other");
+        let mut run = counted(&fixture, 5);
+        run.event(&mut fixture.listener, 6, EVENT_RUN_START, false);
+        assert_eq!(fixture.runs(), (0, 0));
+        run.event(&mut fixture.listener, 5, EVENT_RUN_START, false);
+        run.event(&mut fixture.listener, 5, EVENT_STT_END, true);
+        run.end(&mut fixture.listener, 6, false);
+        assert_eq!(fixture.runs(), (1, 0));
+    }
+
+    #[test]
+    fn a_listen_button_run_or_a_listener_that_does_not_count_is_not_counted() {
+        let fixture = CountedFixture::new("button");
+        assert!(CountedRun::begin(None, Some(9), Some(&fixture.listener)).is_none());
+        assert!(CountedRun::begin(Some("okay_nabu".into()), None, Some(&fixture.listener)).is_none());
+        let quiet = Listener::new(Vec::new(), None, vec!["okay_nabu".into()]);
+        assert!(CountedRun::begin(Some("okay_nabu".into()), Some(9), Some(&quiet)).is_none());
+        assert!(CountedRun::begin(Some("okay_nabu".into()), Some(9), None).is_none());
     }
 
     #[test]
