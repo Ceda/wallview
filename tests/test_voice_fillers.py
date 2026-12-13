@@ -106,11 +106,13 @@ class FakeTTS(TextToSpeechEntity):
         self.failures = 0
         self.hang: asyncio.Event | None = None
         self.speed = 1
+        self.unstable = False
 
     @property
     def default_options(self) -> dict[str, Any]:
         """Return the options the engine adds itself."""
-        return {"speed": self.speed}
+        unstable = self.unstable and len(self.spoken) < 40
+        return {"speed": object() if unstable else self.speed}
 
     async def async_get_tts_audio(
         self, message: str, language: str, options: dict[str, Any]
@@ -575,6 +577,27 @@ async def test_no_filler_words(
     )
     await _settle(hass)
     assert not speech.spoken
+
+
+async def test_options_that_differ_on_every_read(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an engine that names no stable voice is never asked to speak."""
+    speech.unstable = True
+    await _setup(hass, wallview_entry)
+    await _update_pipeline(hass, tts_voice="antonin")
+    hass.states.async_set("assist_satellite.panel", "listening")
+    hass.states.async_set("assist_satellite.panel", "idle")
+    await _settle(hass)
+
+    assert [(use["key"], use["key_2"]) for use in panel.uses] == [("", "")]
+    assert not speech.spoken
+    assert not panel.puts
+    assert caplog.text.count("its default options differ on every read") == 1
 
 
 async def test_selects(

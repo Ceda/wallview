@@ -258,6 +258,7 @@ class VoiceFillers:
         self._unusable: set[str] = set()
         self._uncached: set[str] = set()
         self._reported: set[str] = set()
+        self._unstable: set[str] = set()
         self._generation_lock = asyncio.Lock()
         self._last_synthesis = 0.0
         self._watching_pipelines = False
@@ -508,7 +509,11 @@ class VoiceFillers:
         options: dict[str, Any],
         filler_language: str,
     ) -> str | None:
-        """Return the key of a voice with the engine's present default options."""
+        """Return the key of a voice with the engine's present default options.
+
+        None for an engine whose options give another key on every read, which
+        would be synthesized without end.
+        """
         try:
             engine = get_engine_instance(self.hass, engine_id)
         except (AttributeError, KeyError) as error:
@@ -516,12 +521,19 @@ class VoiceFillers:
             return None
         if engine is None:
             return None
-        return _key(
-            engine_id,
-            language,
-            {**(engine.default_options or {}), **options},
-            filler_language,
+        reads = [{**(engine.default_options or {}), **options} for _ in range(2)]
+        key, again = (
+            _key(engine_id, language, read, filler_language) for read in reads
         )
+        if key != again:
+            if engine_id not in self._unstable:
+                self._unstable.add(engine_id)
+                _LOGGER.warning(
+                    "No filler words with %s: its default options differ on every read",
+                    engine_id,
+                )
+            return None
+        return key
 
     @callback
     def _async_current(self, panel: Panel) -> tuple[Use, Voice | None]:
