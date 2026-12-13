@@ -120,7 +120,13 @@ class FillerSet:
     """The synthesized phrases of one key."""
 
     clips: tuple[Clip, ...]
+    rejected: dict[str, str]
     generated: float
+
+    @property
+    def expired(self) -> bool:
+        """Return whether the audio is too old to push."""
+        return time.monotonic() - self.generated >= SET_LIFETIME_SECONDS
 
 
 @dataclass(frozen=True)
@@ -138,7 +144,7 @@ NO_LIMITS: Final = Limits(0, 0, 0, 0)
 
 @dataclass
 class Attempts:
-    """Failed synthesis attempts of one key."""
+    """How often the set of one key was synthesized, or failed to."""
 
     count: int = 0
     retry_at: float = 0.0
@@ -194,6 +200,11 @@ def _parse_answer(answer: object) -> tuple[list[str], Limits] | None:
     except (KeyError, ValueError):
         return None
     return [key for key in held if isinstance(key, str)], limits
+
+
+def _summary(clips: list[Clip], rejected: dict[str, str]) -> dict[str, Any]:
+    """Return a synthesis result for the diagnostics."""
+    return {"accepted": [clip.text for clip in clips], "rejected": dict(rejected)}
 
 
 def _fitting(clips: tuple[Clip, ...], limits: Limits) -> list[Clip]:
@@ -288,15 +299,22 @@ class VoiceFillers:
     @callback
     def async_regenerate(self, entry: ConfigEntry | None) -> None:
         """Synthesize and push the sets of one panel, or of all, again."""
-        panels = [
-            panel
+        targets = [
+            (panel, self._async_current(panel)[1])
             for entry_id, panel in self._panels.items()
             if entry is None or entry.entry_id == entry_id
         ]
-        for panel in panels:
+        keys = {voice.key for _, voice in targets if voice is not None}
+        interrupted = [
+            panel
+            for panel in self._panels.values()
+            if panel.supply is not None
+            and not panel.supply.done()
+            and panel.supply_key in keys
+        ]
+        for panel in interrupted:
             self._async_cancel_supply(panel)
-        for panel in panels:
-            _, voice = self._async_current(panel)
+        for panel, voice in targets:
             if voice is None:
                 continue
             self._sets.pop(voice.key, None)
@@ -305,7 +323,9 @@ class VoiceFillers:
             self._reported.discard(voice.key)
             self._uncached.add(voice.key)
             panel.forced_key = voice.key
-        for panel in panels:
+        requested = [panel for panel, _ in targets]
+        requested += [panel for panel in interrupted if panel not in requested]
+        for panel in requested:
             self._async_request(panel, reconnected=True)
 
     def diagnostics(self, entry: ConfigEntry) -> dict[str, Any]:
@@ -462,13 +482,6 @@ class VoiceFillers:
         filler_language = primary_subtag(pipeline.tts_language)
         if pipeline.tts_language is None or filler_language not in LANGUAGES:
             return None
-        try:
-            engine = get_engine_instance(self.hass, pipeline.tts_engine)
-        except (AttributeError, KeyError) as error:
-            self._async_warn(error)
-            return None
-        if engine is None:
-            return None
         options: dict[str, Any] = {
             tts.ATTR_PREFERRED_FORMAT: "wav",
             tts.ATTR_PREFERRED_SAMPLE_RATE: 16000,
@@ -477,14 +490,36 @@ class VoiceFillers:
         }
         if pipeline.tts_voice is not None:
             options[tts.ATTR_VOICE] = pipeline.tts_voice
-        key = _key(
-            pipeline.tts_engine,
-            pipeline.tts_language,
-            {**(engine.default_options or {}), **options},
-            filler_language,
+        key = self._async_key(
+            pipeline.tts_engine, pipeline.tts_language, options, filler_language
         )
+        if key is None:
+            return None
         return Voice(
             key, pipeline.tts_engine, pipeline.tts_language, options, filler_language
+        )
+
+    @callback
+    def _async_key(
+        self,
+        engine_id: str,
+        language: str,
+        options: dict[str, Any],
+        filler_language: str,
+    ) -> str | None:
+        """Return the key of a voice with the engine's present default options."""
+        try:
+            engine = get_engine_instance(self.hass, engine_id)
+        except (AttributeError, KeyError) as error:
+            self._async_warn(error)
+            return None
+        if engine is None:
+            return None
+        return _key(
+            engine_id,
+            language,
+            {**(engine.default_options or {}), **options},
+            filler_language,
         )
 
     @callback
@@ -629,8 +664,11 @@ class VoiceFillers:
 
     async def _async_supply(self, panel: Panel, voice: Voice) -> None:
         """Push the set of a voice, synthesizing it first if needed."""
+        if (filler_set := await self._async_set(panel, voice)) is None:
+            return
+        panel.generation = _summary(list(filler_set.clips), filler_set.rejected)
         failures = 0
-        while (filler_set := await self._async_set(panel, voice)) is not None:
+        while not filler_set.expired:
             clips = _fitting(filler_set.clips, panel.limits)
             if sum(clip.pool == POOL_ANY for clip in clips) < MIN_ANY:
                 _LOGGER.warning(
@@ -647,9 +685,6 @@ class VoiceFillers:
                     panel.entry.title,
                     error,
                 )
-                if time.monotonic() - filler_set.generated >= SET_LIFETIME_SECONDS:
-                    self._sets.pop(voice.key, None)
-                    return
                 delay = CALL_RETRY_SECONDS[min(failures, len(CALL_RETRY_SECONDS) - 1)]
                 failures += 1
                 try:
@@ -662,8 +697,8 @@ class VoiceFillers:
             if voice.key not in panel.held:
                 panel.held.append(voice.key)
             panel.forced_key = ""
-            self._async_prune()
-            return
+            break
+        self._async_prune()
 
     async def _async_push(self, panel: Panel, voice: Voice, clips: list[Clip]) -> None:
         """Send a set file by file while the panel is idle, then complete it."""
@@ -739,17 +774,15 @@ class VoiceFillers:
         self._sets = {
             key: filler_set
             for key, filler_set in self._sets.items()
-            if key in waiting
-            and time.monotonic() - filler_set.generated < SET_LIFETIME_SECONDS
+            if key in waiting and not filler_set.expired
         }
 
     async def _async_set(self, panel: Panel, voice: Voice) -> FillerSet | None:
         """Return the set of a voice, shared between panels, or None to give up."""
         while voice.key not in self._unusable:
             async with self._generation_lock:
-                if (cached := self._sets.get(voice.key)) is not None and (
-                    time.monotonic() - cached.generated < SET_LIFETIME_SECONDS
-                ):
+                cached = self._sets.get(voice.key)
+                if cached is not None and not cached.expired:
                     return cached
                 attempts = self._attempts.setdefault(voice.key, Attempts())
                 if attempts.count >= MAX_GENERATION_ATTEMPTS:
@@ -775,10 +808,19 @@ class VoiceFillers:
                         delay = GENERATION_RETRY_SECONDS[attempts.count - 1]
                         attempts.retry_at = time.monotonic() + delay
                     else:
-                        if filler_set is not None:
-                            self._sets[voice.key] = filler_set
-                            self._attempts.pop(voice.key, None)
-                            self._uncached.discard(voice.key)
+                        attempts.count += 1
+                        if filler_set is None:
+                            return None
+                        if voice.key != self._async_key(
+                            voice.engine,
+                            voice.language,
+                            voice.options,
+                            voice.filler_language,
+                        ):
+                            self.hass.loop.call_soon(self._async_request_all)
+                            return None
+                        self._sets[voice.key] = filler_set
+                        self._uncached.discard(voice.key)
                         return filler_set
             await asyncio.sleep(delay)
         return None
@@ -798,20 +840,17 @@ class VoiceFillers:
             finally:
                 self._last_synthesis = time.monotonic()
             try:
-                audio = prepare(data)
+                audio = await self.hass.async_add_executor_job(prepare, data)
             except RejectedAudioError as error:
                 rejected[text] = str(error)
                 continue
             clips.append(Clip(text, pool, audio))
-        panel.generation = {
-            "accepted": [clip.text for clip in clips],
-            "rejected": rejected,
-        }
         if rejected and voice.key not in self._reported:
             self._reported.add(voice.key)
             _LOGGER.info("Left out filler words: %s", rejected)
         if sum(clip.pool == POOL_ANY for clip in clips) < MIN_ANY:
             self._unusable.add(voice.key)
+            panel.generation = _summary(clips, rejected)
             _LOGGER.warning(
                 "The voice of %s gives too few usable filler words: %s",
                 panel.entry.title,
@@ -820,7 +859,7 @@ class VoiceFillers:
             return None
         if not any(clip.pool == POOL_QUESTION for clip in clips):
             _LOGGER.debug("No filler word for questions of %s", panel.entry.title)
-        return FillerSet(tuple(clips), time.monotonic())
+        return FillerSet(tuple(clips), rejected, time.monotonic())
 
     async def _async_synthesize(self, voice: Voice, text: str) -> bytes:
         """Return a phrase as the pipeline's text-to-speech renders it."""

@@ -3,13 +3,15 @@
 from array import array
 import asyncio
 import base64
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Generator
 from datetime import timedelta
 import io
 import json
 import logging
 import math
 from pathlib import Path
+import re
+import struct
 from typing import Any
 from unittest.mock import patch
 import wave
@@ -53,6 +55,7 @@ pytestmark = pytest.mark.parametrize("expected_lingering_timers", [True])
 ACTION = "wallview_bbcc00_voice_fillers_"
 CZECH = LANGUAGES["cs"]
 SECOND_MAC = "02:00:aa:bb:cc:01"
+KEY = re.compile("[0-9a-f]{16}")
 
 
 def _wav(
@@ -114,16 +117,19 @@ class FakeTTS(TextToSpeechEntity):
     ) -> TtsAudioType:
         """Return the tone of a phrase."""
         self.spoken.append(message)
+        audio = self.audio.get(message, _wav())
         if self.hang is not None:
             await self.hang.wait()
         if self.failures:
             self.failures -= 1
             raise HomeAssistantError("The engine failed")
-        return "wav", self.audio.get(message, _wav())
+        return "wav", audio
 
 
 class FakePanel:
-    """The filler word actions of one panel."""
+    """The filler word actions of one panel, noting what the agent would refuse."""
+
+    violations: list[str]
 
     def __init__(self, hass: HomeAssistant, name: str = ACTION) -> None:
         """Register the panel's actions."""
@@ -132,6 +138,9 @@ class FakePanel:
         self.uses: list[dict[str, Any]] = []
         self.puts: list[dict[str, Any]] = []
         self.commits: list[dict[str, Any]] = []
+        self.incoming: dict[int, tuple[str, int]] = {}
+        self.incoming_set: tuple[str, int] | None = None
+        self.put_attempts = 0
         self.held: list[str] = []
         self.answer: dict[str, Any] = {
             "protocol": 1,
@@ -157,8 +166,19 @@ class FakePanel:
                 else SupportsResponse.NONE,
             )
 
+    def _check(self, condition: object, what: str) -> None:
+        """Note a call that breaks the protocol, and accept it to avoid retries."""
+        if not condition:
+            self.violations.append(what)
+
     async def use(self, call: ServiceCall) -> dict[str, Any]:
         """Answer with the held keys."""
+        for name in ("key", "key_2"):
+            key = call.data[name]
+            self._check(key == "" or KEY.fullmatch(key), f"use: {name}")
+        self._check(isinstance(call.data["questions"], bool), "use: questions")
+        for name in ("wake_word", "wake_word_2"):
+            self._check(isinstance(call.data[name], str), f"use: {name}")
         self.uses.append(dict(call.data))
         if self.use_failures:
             self.use_failures -= 1
@@ -167,15 +187,51 @@ class FakePanel:
 
     async def put(self, call: ServiceCall) -> None:
         """Take one file."""
+        self.put_attempts += 1
         if self.put_failures:
             self.put_failures -= 1
+            self.incoming = {}
             raise HomeAssistantError("the filler word store is busy")
+        key, index, count = (call.data[name] for name in ("key", "index", "count"))
+        self._check(KEY.fullmatch(key), "put: key")
+        self._check(1 <= count <= 24 and 0 <= index < count, "put: index or count")
+        self._check(call.data["pool"] in ("any", "question"), "put: pool")
+        text = call.data["text"]
+        self._check(1 <= len(text) <= 40 and text.isprintable(), "put: text")
+        size = len(base64.b64decode(call.data["audio"], validate=True))
+        self._check(6400 <= size <= 32000 and size % 2 == 0, "put: audio")
+        if index == 0 or self.incoming_set != (key, count):
+            self.incoming = {}
+            self.incoming_set = (key, count)
+        self.incoming[index] = (call.data["pool"], size)
+        total = sum(size for _, size in self.incoming.values())
+        self._check(total <= 524288, "put: set size")
         self.puts.append(dict(call.data))
         if self.on_put is not None:
             self.on_put()
 
     async def commit(self, call: ServiceCall) -> None:
         """Complete a set."""
+        key, count = call.data["key"], call.data["count"]
+        self._check(KEY.fullmatch(key), "commit: key")
+        self._check(
+            self.incoming_set == (key, count) and len(self.incoming) == count,
+            "commit: files",
+        )
+        pools = [pool for pool, _ in self.incoming.values()]
+        self._check(pools.count("any") >= 2, "commit: any pool")
+        language = call.data["language"]
+        self._check(re.fullmatch("[A-Za-z0-9-]{1,16}", language), "commit: language")
+        rule = json.loads(call.data["rule"])
+        self._check(set(rule) == {"first", "second", "whole"}, "commit: rule")
+        self._check(
+            all(
+                len(words) <= 32 and all(len(word) <= 24 for word in words)
+                for words in rule.values()
+            ),
+            "commit: rule words",
+        )
+        self.incoming = {}
         self.commits.append(dict(call.data))
         self.held.append(call.data["key"])
 
@@ -186,6 +242,15 @@ async def _no_conversion(
     """Stand in for ffmpeg, the fake engine already gives the wanted format."""
     async for chunk in data:
         yield chunk
+
+
+@pytest.fixture(autouse=True)
+def protocol(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Fail a test whose integration broke the protocol of any panel."""
+    violations: list[str] = []
+    monkeypatch.setattr(FakePanel, "violations", violations, raising=False)
+    yield
+    assert not violations
 
 
 @pytest.fixture(autouse=True)
@@ -268,6 +333,30 @@ def _add_entities(
         hass.states.async_set(entity.entity_id, state)
 
 
+def _add_second_panel(
+    hass: HomeAssistant,
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+) -> tuple[FakePanel, MockConfigEntry, dr.DeviceEntry]:
+    """Add another panel with its ESPHome entry, device and actions."""
+    esphome = MockConfigEntry(
+        domain="esphome", unique_id=SECOND_MAC, data={"device_name": "wallview-bbcc01"}
+    )
+    esphome.add_to_hass(hass)
+    _add_entities(hass, entity_registry, esphome, SECOND_MAC, "hall")
+    device = device_registry.async_get_or_create(
+        config_entry_id=esphome.entry_id,
+        connections={(dr.CONNECTION_NETWORK_MAC, SECOND_MAC)},
+    )
+    fake = FakePanel(hass, "wallview_bbcc01_voice_fillers_")
+    fake.register()
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=SECOND_MAC, title=f"{TITLE} 2", version=2
+    )
+    entry.add_to_hass(hass)
+    return fake, entry, device
+
+
 async def _update_pipeline(hass: HomeAssistant, **changes: Any) -> None:
     """Change the preferred pipeline."""
     await async_update_pipeline(hass, async_get_pipeline(hass), **changes)
@@ -341,7 +430,7 @@ async def test_set_is_synthesized_and_pushed(
             "accepted": [text for text, _ in CZECH.texts],
             "rejected": {},
         },
-        "attempts": 0,
+        "attempts": 1,
         "push_error": None,
     }
 
@@ -723,24 +812,88 @@ async def test_push_is_retried_at_a_reconnect(
     assert len(speech.spoken) == len(CZECH.texts)
 
 
-async def test_old_audio_is_dropped(
+async def test_refused_set_is_not_synthesized_without_end(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    panel_device: dr.DeviceEntry,
+    wallview_entry: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test a refused set is dropped when it expires, and made a few times only."""
+    monkeypatch.setattr(voice_fillers, "SET_LIFETIME_SECONDS", 0.3)
+    monkeypatch.setattr(voice_fillers, "CALL_RETRY_SECONDS", (0.5,))
+    monkeypatch.setattr(voice_fillers, "MAX_GENERATION_ATTEMPTS", 2)
+    panel.put_failures = 1000
+    await _setup(hass, wallview_entry)
+
+    assert panel.put_attempts == 1
+    assert _state(hass, wallview_entry)["attempts"] == 1
+
+    for _ in range(3):
+        hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
+        await _settle(hass)
+    assert panel.put_attempts == 2
+    assert _state(hass, wallview_entry)["attempts"] == 2
+    assert not panel.commits
+
+
+@pytest.mark.parametrize("change", ["pipeline", "default_options"])
+async def test_voice_changed_during_synthesis(
     hass: HomeAssistant,
     speech: FakeTTS,
     panel: FakePanel,
     wallview_entry: MockConfigEntry,
-    monkeypatch: pytest.MonkeyPatch,
+    change: str,
 ) -> None:
-    """Test a set that could not be pushed for an hour is forgotten."""
-    monkeypatch.setattr(voice_fillers, "SET_LIFETIME_SECONDS", 0)
-    panel.put_failures = 1
-    await _setup(hass, wallview_entry)
+    """Test a set of a voice that changed meanwhile never reaches the panel."""
+    speech.hang = asyncio.Event()
+    assert await hass.config_entries.async_setup(wallview_entry.entry_id)
+    await _until(lambda: speech.spoken)
 
-    assert not panel.commits
-
-    hass.states.async_set("assist_satellite.panel", "listening")
-    hass.states.async_set("assist_satellite.panel", "idle")
+    if change == "pipeline":
+        await _update_pipeline(hass, tts_voice="antonin")
+    else:
+        speech.speed = 2
+    speech.hang.set()
     await _settle(hass)
-    assert panel.uses == panel.uses[:1]
+
+    old, new = (use["key"] for use in panel.uses)
+    assert old != new
+    assert {put["key"] for put in panel.puts} == {new}
+    assert [commit["key"] for commit in panel.commits] == [new]
+
+
+async def test_regenerate_while_another_panel_synthesizes(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test a regenerated panel gets no audio synthesized before the request."""
+    speech.hang = asyncio.Event()
+    assert await hass.config_entries.async_setup(wallview_entry.entry_id)
+    await _until(lambda: speech.spoken)
+    second, entry, device = _add_second_panel(hass, entity_registry, device_registry)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await _until(lambda: second.uses)
+
+    speech.audio = {text: _wav(amplitude=0.2) for text, _ in CZECH.texts}
+    hass.data[DATA_TTS_MANAGER].mem_cache.clear()
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_REGENERATE_VOICE_FILLERS,
+        {"device_id": device.id},
+        blocking=True,
+    )
+    speech.hang.set()
+    await _settle(hass)
+
+    fresh = base64.b64encode(prepare(_wav(amplitude=0.2))).decode()
+    assert {put["audio"] for put in panel.puts + second.puts} == {fresh}
+    assert len(panel.commits) == len(second.commits) == 1
 
 
 async def test_missing_actions_and_unload(
@@ -896,20 +1049,11 @@ async def test_two_panels_share_a_set(
     speech: FakeTTS,
     panel: FakePanel,
     entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
     wallview_entry: MockConfigEntry,
 ) -> None:
     """Test one voice is synthesized once for two panels."""
-    esphome = MockConfigEntry(
-        domain="esphome", unique_id=SECOND_MAC, data={"device_name": "wallview-bbcc01"}
-    )
-    esphome.add_to_hass(hass)
-    _add_entities(hass, entity_registry, esphome, SECOND_MAC, "hall")
-    second = FakePanel(hass, "wallview_bbcc01_voice_fillers_")
-    second.register()
-    entry = MockConfigEntry(
-        domain=DOMAIN, unique_id=SECOND_MAC, title=f"{TITLE} 2", version=2
-    )
-    entry.add_to_hass(hass)
+    second, entry, _ = _add_second_panel(hass, entity_registry, device_registry)
 
     assert await hass.config_entries.async_setup(wallview_entry.entry_id)
     await _settle(hass)
@@ -917,6 +1061,9 @@ async def test_two_panels_share_a_set(
     assert len(panel.commits) == len(second.commits) == 1
     assert panel.puts == second.puts
     assert len(speech.spoken) == len(CZECH.texts)
+    generation = _state(hass, wallview_entry)["generation"]
+    assert generation == _state(hass, entry)["generation"]
+    assert generation["accepted"] == [text for text, _ in CZECH.texts]
 
 
 async def test_pipelines_that_cannot_be_watched(
@@ -1023,6 +1170,34 @@ def test_primary_subtag() -> None:
 def _samples(audio: bytes) -> array[int]:
     """Return the samples of prepared audio."""
     return array("h", audio)
+
+
+def _streamed(data: bytes) -> bytes:
+    """Return a WAV as ffmpeg writes it to a pipe, its sizes unknown."""
+    with wave.open(io.BytesIO(data)) as file:
+        frames = file.readframes(file.getnframes())
+    unknown = b"\xff\xff\xff\xff"
+    return b"".join(
+        (
+            b"RIFF",
+            unknown,
+            b"WAVEfmt ",
+            struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16),
+            b"LIST",
+            struct.pack("<I", 26),
+            b"INFOISFT",
+            struct.pack("<I", 14),
+            b"Lavf61.7.100\x00\x00",
+            b"data",
+            unknown,
+            frames,
+        )
+    )
+
+
+def test_streamed_wav() -> None:
+    """Test the WAV Home Assistant's conversion streams is read to its end."""
+    assert prepare(_streamed(_wav())) == prepare(_wav())
 
 
 def test_trim_and_fade() -> None:
