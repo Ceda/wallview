@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,9 @@ LOWEST_PARTIAL_HZ = 1500.0
 HIGHEST_PARTIAL_HZ = 6500.0
 CLEAN_BAND_HZ = 1250.0
 ONE_SHOT_FADE_S = 0.004
+COMPARE_LIMIT_LSB = 2
+THINKING_START_FLOOR_DBFS = -60.0
+THINKING_START_LEAD_S = 0.002
 
 C5, E5, G5, A5, C6 = 523.25, 659.26, 783.99, 880.0, 1046.5
 E4, G4 = 329.63, 392.0
@@ -298,10 +302,18 @@ def fade_out(signal, seconds):
     return out
 
 
+def thinking_skip(start):
+    floor = 10 ** (THINKING_START_FLOOR_DBFS / 20.0) * 32768.0
+    audible = np.nonzero(np.abs(start.astype(np.float64)) > floor)[0]
+    first = int(audible[0]) if len(audible) else 0
+    return max(first - int(round(THINKING_START_LEAD_S * RATE)), 0)
+
+
 def thinking_preview(rendered, seconds):
     count = int(round(seconds * RATE))
     loops = int(math.ceil(count / len(rendered["loop"]))) + 1
-    stream = np.concatenate([rendered["start"]] + [rendered["loop"]] * loops).astype(np.float64)
+    start = rendered["start"][thinking_skip(rendered["start"]):]
+    stream = np.concatenate([start] + [rendered["loop"]] * loops).astype(np.float64)
     return fade_out(stream[:count], 0.025)
 
 
@@ -345,7 +357,7 @@ def compare(directory, rendered):
         worst = max(worst, difference)
         print(f"{relative}: max difference {difference} LSB")
     print(f"worst {worst} LSB")
-    return worst
+    return worst <= COMPARE_LIMIT_LSB
 
 
 def main():
@@ -356,7 +368,8 @@ def main():
     parser.add_argument("--compare", help="directory with WAVs written by the agent's write_wavs test, same layout")
     arguments = parser.parse_args()
     recipes = {name: build() for name, build in SETS.items()}
-    Path(arguments.recipes).write_text(json.dumps({"rate": RATE, "fade_s": ONE_SHOT_FADE_S, "sets": recipes}, separators=(",", ":")) + "\n")
+    if not arguments.compare:
+        Path(arguments.recipes).write_text(json.dumps({"rate": RATE, "fade_s": ONE_SHOT_FADE_S, "sets": recipes}, separators=(",", ":")) + "\n")
     rendered = {name: labelled(render_set(recipe)) for name, recipe in recipes.items()}
     rendered["legacy"] = legacy()
     if arguments.wavs:
@@ -380,7 +393,8 @@ def main():
                 print(f"  {label:16s} {row}")
     if arguments.compare:
         by_name = {(name, label): samples for name, rows in rendered.items() for label, samples in rows.items()}
-        compare(arguments.compare, by_name)
+        if not compare(arguments.compare, by_name):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -257,6 +257,15 @@ fn format_settings(settings: &Settings) -> String {
     )
 }
 
+fn prepare_restored_sounds(set: SoundSet) {
+    if set == SoundSet::Classic {
+        return;
+    }
+    if let Err(error) = thread::Builder::new().name("voice-sounds".into()).spawn(move || sounds::prepare(set)) {
+        crate::log_warning!("voice: cannot render the sound set, the Classic sounds play: {error}");
+    }
+}
+
 fn parse_mute(read: io::Result<String>) -> bool {
     match read {
         Ok(text) => text.trim() != "off",
@@ -306,7 +315,7 @@ pub struct Voice {
 impl Voice {
     pub fn load() -> Self {
         let settings = fs::read_to_string(SETTINGS_FILE).map_or_else(|_| Settings::default(), |text| parse_settings(&text));
-        sounds::sounds(settings.sound_set);
+        prepare_restored_sounds(settings.sound_set);
         if !storage::ready() {
             crate::log_notice!("voice: the microphone counts as muted until storage is ready");
             let voice = Voice::new(settings, true, MuteFile::Unread);
@@ -503,12 +512,9 @@ impl Voice {
         self.shared.settings.lock().unwrap().sound_set
     }
 
-    pub fn set_sound_set(&self, set: SoundSet) {
-        self.update(|settings| settings.sound_set = set);
-    }
-
     pub fn choose_sound_set(&self, set: SoundSet) {
-        self.set_sound_set(set);
+        sounds::prepare(set);
+        self.update(|settings| settings.sound_set = set);
         self.shared.previews.fetch_add(1, Ordering::SeqCst);
     }
 

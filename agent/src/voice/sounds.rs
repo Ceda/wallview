@@ -71,15 +71,19 @@ pub enum Sound {
     Tick,
 }
 
+pub struct Thinking {
+    pub start: Arc<[i16]>,
+    pub looped: Arc<[i16]>,
+    pub skip: usize,
+}
+
 pub struct Sounds {
     pub wake: Arc<[i16]>,
     pub follow_up: Arc<[i16]>,
     pub error: Arc<[i16]>,
     pub chime: Arc<[i16]>,
     pub tick: Arc<[i16]>,
-    pub thinking_start: Arc<[i16]>,
-    pub thinking_loop: Arc<[i16]>,
-    pub thinking_skip: usize,
+    pub thinking: Option<Thinking>,
 }
 
 impl Sounds {
@@ -94,37 +98,77 @@ impl Sounds {
     }
 }
 
-pub fn sounds(set: SoundSet) -> &'static Sounds {
-    static RENDERED: [OnceLock<Sounds>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    RENDERED[set.index()].get_or_init(|| render(set))
+struct Cache {
+    cells: [OnceLock<Sounds>; 4],
+}
+
+impl Cache {
+    const fn new() -> Cache {
+        Cache { cells: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()] }
+    }
+
+    fn get(&self, set: SoundSet) -> Option<&Sounds> {
+        self.cells[set.index()].get()
+    }
+
+    fn render(&self, set: SoundSet) -> &Sounds {
+        self.cells[set.index()].get_or_init(|| render(set))
+    }
+
+    fn prepare(&self, set: SoundSet) {
+        self.render(set);
+        if set == SoundSet::Classic {
+            self.render(SoundSet::Wood);
+        }
+    }
+
+    fn available(&self, set: SoundSet) -> &Sounds {
+        self.get(set).unwrap_or_else(|| self.render(SoundSet::Classic))
+    }
+
+    fn thinking(&self, set: SoundSet) -> Option<&Thinking> {
+        let source = if set == SoundSet::Classic { SoundSet::Wood } else { set };
+        self.get(source)?.thinking.as_ref()
+    }
+
+    fn preview(&self, set: SoundSet) -> Option<Vec<i16>> {
+        let sounds = self.get(set)?;
+        let thinking = self.thinking(set)?;
+        let mut out: Vec<i16> = Vec::new();
+        out.extend_from_slice(&sounds.wake);
+        out.resize(out.len() + seconds(PREVIEW_WAKE_GAP), 0);
+        let thinking_length = seconds(PREVIEW_THINKING);
+        let mut played: Vec<i16> = thinking.start[thinking.skip..].to_vec();
+        while played.len() < thinking_length {
+            played.extend_from_slice(&thinking.looped);
+        }
+        played.truncate(thinking_length);
+        fade_out(&mut played, seconds(PREVIEW_THINKING_FADE));
+        out.extend_from_slice(&played);
+        out.resize(out.len() + seconds(PREVIEW_GAP) * 2, 0);
+        out.extend_from_slice(&sounds.follow_up);
+        out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
+        out.extend_from_slice(&sounds.error);
+        out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
+        let mut chime = sounds.chime[..seconds(PREVIEW_CHIME).min(sounds.chime.len())].to_vec();
+        fade_out(&mut chime, seconds(PREVIEW_CHIME_FADE));
+        out.extend_from_slice(&chime);
+        Some(out)
+    }
+}
+
+static CACHE: Cache = Cache::new();
+
+pub fn prepare(set: SoundSet) {
+    CACHE.prepare(set);
 }
 
 pub fn pcm(set: SoundSet, sound: Sound) -> Vec<u8> {
-    to_bytes(sounds(set).samples(sound))
+    to_bytes(CACHE.available(set).samples(sound))
 }
 
-pub fn preview(set: SoundSet) -> Vec<u8> {
-    let sounds = sounds(set);
-    let mut out: Vec<i16> = Vec::new();
-    out.extend_from_slice(&sounds.wake);
-    out.resize(out.len() + seconds(PREVIEW_WAKE_GAP), 0);
-    let thinking_length = seconds(PREVIEW_THINKING);
-    let mut thinking: Vec<i16> = sounds.thinking_start[sounds.thinking_skip..].to_vec();
-    while thinking.len() < thinking_length {
-        thinking.extend_from_slice(&sounds.thinking_loop);
-    }
-    thinking.truncate(thinking_length);
-    fade_out(&mut thinking, seconds(PREVIEW_THINKING_FADE));
-    out.extend_from_slice(&thinking);
-    out.resize(out.len() + seconds(PREVIEW_GAP) * 2, 0);
-    out.extend_from_slice(&sounds.follow_up);
-    out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
-    out.extend_from_slice(&sounds.error);
-    out.resize(out.len() + seconds(PREVIEW_FOLLOW_UP_GAP), 0);
-    let mut chime = sounds.chime[..seconds(PREVIEW_CHIME).min(sounds.chime.len())].to_vec();
-    fade_out(&mut chime, seconds(PREVIEW_CHIME_FADE));
-    out.extend_from_slice(&chime);
-    to_bytes(&out)
+pub fn preview(set: SoundSet) -> Option<Vec<u8>> {
+    CACHE.preview(set).map(|samples| to_bytes(&samples))
 }
 
 fn seconds(value: f64) -> usize {
@@ -145,13 +189,12 @@ fn to_bytes(samples: &[i16]) -> Vec<u8> {
 }
 
 fn from_bytes(bytes: &[u8]) -> Arc<[i16]> {
-    bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()
+    bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
 }
 
 fn render(set: SoundSet) -> Sounds {
     match set {
         SoundSet::Classic => {
-            let thinking = sounds(SoundSet::Wood);
             let cue = from_bytes(&audio::cue());
             Sounds {
                 wake: cue.clone(),
@@ -159,9 +202,7 @@ fn render(set: SoundSet) -> Sounds {
                 error: from_bytes(&audio::error_tone()),
                 chime: from_bytes(&audio::chime()),
                 tick: from_bytes(&audio::tick()),
-                thinking_start: thinking.thinking_start.clone(),
-                thinking_loop: thinking.thinking_loop.clone(),
-                thinking_skip: thinking.thinking_skip,
+                thinking: None,
             }
         }
         _ => recipe_sounds(set.as_str()),
@@ -173,17 +214,15 @@ fn recipe_sounds(name: &str) -> Sounds {
     let fade = recipes["fade_s"].as_f64().expect("the recipes give the fade");
     let set = &recipes["sets"][name];
     let one_shot = |sound: &str| Arc::<[i16]>::from(Spec::read(&set[sound]).expect("the embedded recipe is valid").render_one_shot(fade));
-    let thinking = Spec::read(&set["thinking"]).expect("the embedded recipe is valid").render_loop();
-    let skip = thinking_skip(&thinking.0);
+    let (start, looped) = Spec::read(&set["thinking"]).expect("the embedded recipe is valid").render_loop();
+    let skip = thinking_skip(&start);
     Sounds {
         wake: one_shot("wake"),
         follow_up: one_shot("follow_up"),
         error: one_shot("error"),
         chime: one_shot("chime"),
         tick: one_shot("tick"),
-        thinking_start: thinking.0.into(),
-        thinking_loop: thinking.1.into(),
-        thinking_skip: skip,
+        thinking: Some(Thinking { start: start.into(), looped: looped.into(), skip }),
     }
 }
 
@@ -419,6 +458,16 @@ mod tests {
     const NULL_TEST_LIMIT: i32 = 2;
     const FFT_SIZE: usize = 1 << 17;
 
+    fn sounds(set: SoundSet) -> &'static Sounds {
+        prepare(set);
+        CACHE.get(set).unwrap()
+    }
+
+    fn thinking(set: SoundSet) -> &'static Thinking {
+        prepare(set);
+        CACHE.thinking(set).unwrap()
+    }
+
     fn recipes() -> Value {
         serde_json::from_str(RECIPES).unwrap()
     }
@@ -491,8 +540,8 @@ mod tests {
             let lengths = [
                 ("wake", rendered.wake.len()),
                 ("follow_up", rendered.follow_up.len()),
-                ("thinking", rendered.thinking_start.len()),
-                ("thinking", rendered.thinking_loop.len()),
+                ("thinking", thinking(set).start.len()),
+                ("thinking", thinking(set).looped.len()),
                 ("error", rendered.error.len()),
                 ("chime", rendered.chime.len()),
                 ("tick", rendered.tick.len()),
@@ -516,7 +565,7 @@ mod tests {
                 ("error", &rendered.error, false),
                 ("chime", &rendered.chime, false),
                 ("tick", &rendered.tick, false),
-                ("thinking", &rendered.thinking_loop, true),
+                ("thinking", &thinking(set).looped, true),
             ];
             for (name, samples, circular) in cases {
                 let target = recipes["sets"][set.as_str()][name]["level"][1].as_f64().unwrap();
@@ -545,8 +594,8 @@ mod tests {
                 ("error", &rendered.error),
                 ("chime", &rendered.chime),
                 ("tick", &rendered.tick),
-                ("thinking start", &rendered.thinking_start),
-                ("thinking loop", &rendered.thinking_loop),
+                ("thinking start", &thinking(set).start),
+                ("thinking loop", &thinking(set).looped),
             ];
             for (name, samples) in cases {
                 let low = low_band_db(samples);
@@ -558,10 +607,9 @@ mod tests {
     #[test]
     fn a_thinking_loop_wraps_without_a_step() {
         for set in GENERATED {
-            let rendered = sounds(set);
-            let wrap = step(rendered.thinking_loop[0], *rendered.thinking_loop.last().unwrap());
+            let wrap = step(thinking(set).looped[0], *thinking(set).looped.last().unwrap());
             assert!(wrap < LOOP_WRAP_LIMIT, "{}: wrap step {wrap}", set.label());
-            let inner = rendered.thinking_loop.windows(2).map(|pair| step(pair[0], pair[1])).max().unwrap();
+            let inner = thinking(set).looped.windows(2).map(|pair| step(pair[0], pair[1])).max().unwrap();
             assert!(wrap * 10 < inner, "{}: wrap {wrap}, largest inner step {inner}", set.label());
         }
     }
@@ -584,35 +632,33 @@ mod tests {
             for sound in [Sound::Wake, Sound::FollowUp, Sound::Error, Sound::Chime, Sound::Tick] {
                 assert_eq!(&again.samples(sound)[..], &rendered.samples(sound)[..], "{} {sound:?}", set.label());
             }
-            assert_eq!(&again.thinking_start[..], &rendered.thinking_start[..]);
-            assert_eq!(&again.thinking_loop[..], &rendered.thinking_loop[..]);
-            assert_eq!(again.thinking_skip, rendered.thinking_skip);
+            let again = again.thinking.unwrap();
+            assert_eq!(&again.start[..], &thinking(set).start[..]);
+            assert_eq!(&again.looped[..], &thinking(set).looped[..]);
+            assert_eq!(again.skip, thinking(set).skip);
         }
     }
 
     #[test]
     fn a_thinking_start_skips_its_silent_lead_and_keeps_two_milliseconds() {
         for set in GENERATED {
-            let rendered = sounds(set);
             let floor = 10f64.powf(THINKING_START_FLOOR_DBFS / 20.0) * 32768.0;
-            let first = rendered.thinking_start.iter().position(|sample| (*sample as f64).abs() > floor).unwrap();
-            assert_eq!(rendered.thinking_skip + seconds(THINKING_START_LEAD), first, "{}", set.label());
-            assert!(rendered.thinking_start[..rendered.thinking_skip].iter().all(|sample| (*sample as f64).abs() <= floor));
+            let first = thinking(set).start.iter().position(|sample| (*sample as f64).abs() > floor).unwrap();
+            assert_eq!(thinking(set).skip + seconds(THINKING_START_LEAD), first, "{}", set.label());
+            assert!(thinking(set).start[..thinking(set).skip].iter().all(|sample| (*sample as f64).abs() <= floor));
         }
     }
 
     #[test]
-    fn classic_is_the_sounds_of_today_and_the_thinking_loop_of_wood() {
+    fn classic_is_the_sounds_of_today_and_has_no_thinking_loop_of_its_own() {
         let classic = sounds(SoundSet::Classic);
         assert_eq!(pcm(SoundSet::Classic, Sound::Wake), audio::cue());
         assert_eq!(pcm(SoundSet::Classic, Sound::FollowUp), audio::cue());
         assert_eq!(pcm(SoundSet::Classic, Sound::Error), audio::error_tone());
         assert_eq!(pcm(SoundSet::Classic, Sound::Chime), audio::chime());
         assert_eq!(pcm(SoundSet::Classic, Sound::Tick), audio::tick());
-        let wood = sounds(SoundSet::Wood);
-        assert_eq!(&classic.thinking_start[..], &wood.thinking_start[..]);
-        assert_eq!(&classic.thinking_loop[..], &wood.thinking_loop[..]);
-        assert_eq!(classic.thinking_skip, wood.thinking_skip);
+        assert!(classic.thinking.is_none());
+        assert!(std::ptr::eq(thinking(SoundSet::Classic), thinking(SoundSet::Wood)));
     }
 
     #[test]
@@ -638,7 +684,7 @@ mod tests {
     #[test]
     fn the_preview_has_every_sound_and_ends_inside_the_chime() {
         for set in SoundSet::ALL {
-            let preview = mono(&preview(set));
+            let preview = mono(&preview(set).unwrap());
             let rendered = sounds(set);
             let expected = rendered.wake.len() + seconds(PREVIEW_WAKE_GAP) + seconds(PREVIEW_THINKING) + 2 * seconds(PREVIEW_GAP) + rendered.follow_up.len() + seconds(PREVIEW_FOLLOW_UP_GAP)
                 + rendered.error.len() + seconds(PREVIEW_FOLLOW_UP_GAP) + seconds(PREVIEW_CHIME);
@@ -652,11 +698,41 @@ mod tests {
     #[test]
     fn the_preview_fades_the_thinking_and_the_chime_without_a_step() {
         let rendered = sounds(SoundSet::Wood);
-        let preview = mono(&preview(SoundSet::Wood));
+        let preview = mono(&preview(SoundSet::Wood).unwrap());
         let thinking_end = rendered.wake.len() + seconds(PREVIEW_WAKE_GAP) + seconds(PREVIEW_THINKING);
         let tail = &preview[thinking_end - 8..thinking_end];
         assert!(tail.iter().all(|sample| sample.unsigned_abs() < 64), "{tail:?}");
         assert!(preview[thinking_end..thinking_end + 2 * seconds(PREVIEW_GAP)].iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn nothing_but_prepare_renders_a_set() {
+        let cache = Cache::new();
+        assert!(cache.get(SoundSet::Glass).is_none());
+        let fallback = to_bytes(cache.available(SoundSet::Glass).samples(Sound::Wake));
+        assert_eq!(fallback, audio::cue());
+        assert!(cache.get(SoundSet::Glass).is_none());
+        assert!(cache.get(SoundSet::Wood).is_none());
+        assert!(cache.preview(SoundSet::Glass).is_none());
+        assert!(cache.preview(SoundSet::Classic).is_none());
+        assert!(cache.thinking(SoundSet::Glass).is_none());
+        cache.prepare(SoundSet::Glass);
+        assert!(cache.get(SoundSet::Glass).is_some());
+        assert!(cache.get(SoundSet::Wood).is_none());
+        assert!(cache.preview(SoundSet::Glass).is_some());
+        assert_ne!(to_bytes(cache.available(SoundSet::Glass).samples(Sound::Wake)), audio::cue());
+    }
+
+    #[test]
+    fn the_classic_preview_waits_for_the_thinking_loop_of_wood() {
+        let cache = Cache::new();
+        cache.render(SoundSet::Classic);
+        assert!(cache.preview(SoundSet::Classic).is_none());
+        cache.prepare(SoundSet::Classic);
+        let preview = cache.preview(SoundSet::Classic).unwrap();
+        assert!(!preview.is_empty());
+        let wood = cache.thinking(SoundSet::Wood).unwrap();
+        assert!(std::ptr::eq(cache.thinking(SoundSet::Classic).unwrap(), wood));
     }
 
     #[test]
@@ -689,8 +765,8 @@ mod tests {
             write(set.as_str(), "error", &rendered.error);
             write(set.as_str(), "chime", &rendered.chime);
             write(set.as_str(), "tick", &rendered.tick);
-            write(set.as_str(), "thinking-start", &rendered.thinking_start);
-            write(set.as_str(), "thinking-loop", &rendered.thinking_loop);
+            write(set.as_str(), "thinking-start", &thinking(set).start);
+            write(set.as_str(), "thinking-loop", &thinking(set).looped);
         }
         let classic = sounds(SoundSet::Classic);
         write("legacy", "wake", &classic.wake);
