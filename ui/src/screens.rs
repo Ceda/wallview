@@ -566,7 +566,12 @@ fn active_card(canvas: &mut Canvas, view: &View, active: usize, top: f32) -> f32
     if active == 0 {
         y += 7.0;
         canvas.icon(&INFO, left, y, 17.0, rgb(WARNING_TEXT), 2.0);
-        canvas.text(&plain(strings.wifi_note), note_style, Frame::new(left + 23.0, y, width - 23.0, 1), colors(WARNING_TEXT));
+        canvas.text(
+            &spans(strings.wifi_note, &[("band", &strings.decimal(2.4, 1))]),
+            note_style,
+            Frame::new(left + 23.0, y, width - 23.0, 1),
+            colors(WARNING_TEXT),
+        );
     }
     top + height
 }
@@ -649,7 +654,7 @@ fn in_range(canvas: &mut Canvas, view: &View, top: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strings::ENGLISH;
+    use crate::strings::Language;
 
     fn at(hour: u32, minute: u32) -> LocalTime {
         LocalTime { hour, minute, weekday: 4, day: 11, month: 11 }
@@ -685,7 +690,7 @@ mod tests {
 
     #[test]
     fn the_dashboard_problem_names_the_first_reason_that_applies() {
-        let strings = &ENGLISH;
+        let strings = Language::ENGLISH.strings();
         let error = Facts { browser_page: Some("error".into()), home_assistant_connected: true, ..Facts::default() };
         let reason = |facts: &Facts| dashboard_problem_reason(facts, strings);
         assert_eq!(reason(&error), strings.dashboard_problem_page);
