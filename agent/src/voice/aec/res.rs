@@ -333,8 +333,10 @@ mod tests {
         let mut random = XorShift32(0x1234_5678);
         run_noise(&mut res, &mut random, 1e-3, 400, false);
         let before = mean_noise(&res);
+        let tracker = (res.noise_count, res.noise_minimum, res.smoothed_power);
         run_noise(&mut res, &mut random, 1e-1, 400, true);
         assert_eq!(mean_noise(&res), before);
+        assert_eq!((res.noise_count, res.noise_minimum, res.smoothed_power), tracker);
         run_noise(&mut res, &mut random, 1e-3, 30, false);
         let after = 10.0 * (mean_noise(&res) / before).log10();
         assert!(after.abs() < 3.0, "{after}");
