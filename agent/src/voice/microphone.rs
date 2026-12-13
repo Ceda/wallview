@@ -1661,20 +1661,24 @@ mod tests {
         assert_eq!(sources, [0, 1, 0]);
     }
 
-    fn shifted(scene: &Scene, hops: usize) -> Scene {
-        let rechunk = |parts: &[Vec<u8>], skip: usize, size: usize| -> Vec<Vec<u8>> {
-            let bytes: Vec<u8> = parts.concat();
-            bytes[skip..].chunks_exact(size).map(<[u8]>::to_vec).collect()
-        };
-        let microphone_frame = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
-        let reference_frame = 4;
-        Scene {
-            reference: rechunk(&scene.reference, hops * HOP * echo::DECIMATION * reference_frame, REFERENCE_PERIOD_FRAMES * reference_frame),
-            microphone: rechunk(&scene.microphone, hops * HOP * microphone_frame, PERIOD_FRAMES * microphone_frame),
-        }
+    fn silenced(scene: &Scene, frames: usize) -> Scene {
+        let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        let mut left = frames * frame_bytes;
+        let microphone = scene
+            .microphone
+            .iter()
+            .map(|period| {
+                let mut period = period.clone();
+                let zeroed = left.min(period.len());
+                period[..zeroed].fill(0);
+                left -= zeroed;
+                period
+            })
+            .collect();
+        Scene { reference: scene.reference.clone(), microphone }
     }
 
-    fn suppressor_view(scene: &Scene, reference_late_by: Option<usize>) -> Vec<(bool, f32)> {
+    fn suppressor_view(scene: &Scene, reference_late_by: Option<usize>) -> (Vec<(bool, f32)>, Vec<usize>) {
         let loopback = SharedLoopback::default();
         let mut conditioner = linear_wake(&loopback).suppressing(Some(Suppression::new(AtomicBool::new(true))));
         let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
@@ -1695,7 +1699,7 @@ mod tests {
             let suppressor = &conditioner.suppression.as_ref().unwrap().1;
             view.push((suppressor.playing(), suppressor.estimate(0).iter().sum()));
         }
-        view
+        (view, conditioner.suppression.as_ref().unwrap().1.restores().to_vec())
     }
 
     const REFERENCE_TIMINGS: [Option<usize>; 5] = [None, Some(0), Some(1), Some(2), Some(3)];
@@ -1706,7 +1710,7 @@ mod tests {
     fn the_suppressor_is_told_while_the_speaker_plays_and_for_half_a_second_after() {
         let scene = scene(PERIODS, PLAYING);
         for late in REFERENCE_TIMINGS {
-            let view = suppressor_view(&scene, late);
+            let (view, _) = suppressor_view(&scene, late);
             let first = view.iter().position(|&(playing, _)| playing).unwrap();
             assert!(first <= PLAYING.start + 1 + late.map_or(0, |reads| reads + 1), "{late:?} {first}");
             assert!(view[..PLAYING.start].iter().all(|&(playing, _)| !playing));
@@ -1718,16 +1722,19 @@ mod tests {
     #[test]
     fn the_plain_estimate_does_not_keep_what_it_learned_in_the_reads_before_the_flag_at_any_phase() {
         let scene = scene(SHORT_PERIODS, SHORT_PLAYING);
+        let mut phases = std::collections::BTreeSet::new();
         for hops in 0..8 {
-            let scene = shifted(&scene, hops);
+            let scene = silenced(&scene, SETTLE_SAMPLES + hops * HOP);
             for late in REFERENCE_TIMINGS {
-                let view = suppressor_view(&scene, late);
+                let (view, restores) = suppressor_view(&scene, late);
+                phases.extend(restores);
                 let before = view[SHORT_PLAYING.start - 2].1;
                 let flagged = view.iter().position(|&(playing, _)| playing).unwrap();
                 let worst = view[flagged..SHORT_PLAYING.end + 10].iter().map(|&(_, total)| total).fold(0.0, f32::max);
                 assert!(worst < 1.1 * before, "{hops} {late:?} {worst} {before}");
             }
         }
+        assert_eq!(phases.len(), 8, "{phases:?}");
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub struct Suppressor {
     was_playing: bool,
     snapshots: [Estimate; SNAPSHOTS],
     since_snapshot: usize,
+    #[cfg(test)]
+    restores: Vec<usize>,
     gain: Vec<f32>,
     fresh: bool,
     spectrum: Vec<Complex<f32>>,
@@ -82,6 +84,8 @@ impl Suppressor {
             was_playing: false,
             snapshots: std::array::from_fn(|_| Estimate::new()),
             since_snapshot: 0,
+            #[cfg(test)]
+            restores: Vec::new(),
             gain: vec![1.0; BINS],
             fresh: true,
             spectrum: vec![Complex::default(); BINS],
@@ -127,6 +131,11 @@ impl Suppressor {
     }
 
     #[cfg(test)]
+    pub fn restores(&self) -> &[usize] {
+        &self.restores
+    }
+
+    #[cfg(test)]
     pub fn playing(&self) -> bool {
         self.playing
     }
@@ -160,12 +169,14 @@ impl Suppressor {
         self.fft.forward(&self.scratch, &mut self.spectrum);
         let source = self.source;
         if self.playing && !self.was_playing {
+            #[cfg(test)]
+            self.restores.push(self.since_snapshot);
             let oldest = SNAPSHOTS - 1;
             self.noise[PLAIN].copy_from_slice(&self.snapshots[oldest].noise);
             self.learned[PLAIN] = self.snapshots[oldest].learned;
-            for index in 0..oldest {
-                let (kept, rest) = self.snapshots.split_at_mut(oldest);
-                kept[index].copy_from(&rest[0]);
+            let (kept, rest) = self.snapshots.split_at_mut(oldest);
+            for snapshot in kept {
+                snapshot.copy_from(&rest[0]);
             }
             self.since_snapshot = 0;
         }
