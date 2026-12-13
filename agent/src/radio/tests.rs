@@ -38,7 +38,7 @@ fn run_recording(chip: &mut Chip, target: Firmware, fallback: Option<Firmware>) 
     let mut markers = Vec::new();
     let mut guards = Vec::new();
     let outcome = {
-            let mut before = |payload: &Payload| {
+        let mut before = |payload: &Payload| {
             markers.push(payload.firmware);
             Ok(())
         };
@@ -239,6 +239,62 @@ fn a_fallback_marker_with_mode_off_is_finished_by_apply() {
     assert!(radio.can_recover(radio.state().marker_firmware));
     radio.apply();
     assert_eq!(radio.state().job, Some(super::Job::Resume(Firmware::OpenThreadRcp, Mode::Off)));
+}
+
+#[test]
+fn a_rejected_fallback_is_final() {
+    let mut chip = Chip::running(Firmware::ZigbeeNcp);
+    chip.faults.cut_uploads = 2;
+    chip.faults.guard_rejects = Some(Firmware::ZigbeeRouter);
+    let (outcome, markers, _) = run_recording(&mut chip, Firmware::OpenThreadRcp, Some(Firmware::ZigbeeRouter));
+    assert!(matches!(outcome, Outcome::Rejected { running: Running::Bootloader(_), .. }), "{outcome:?}");
+    assert_eq!(chip.uploads, 3);
+    assert_eq!(markers, vec![Firmware::ZigbeeRouter]);
+    assert!(chip.in_menu());
+    assert!(!chip.partial_started);
+}
+
+#[test]
+fn apply_with_an_off_marker_and_a_pending_mode_switches_to_the_pending_mode() {
+    let radio = radio(Mode::Off, &[Firmware::ZigbeeNcp]);
+    {
+        let mut state = radio.state();
+        state.marker = Some(Mode::Off);
+        state.marker_firmware = Some(Firmware::ZigbeeNcp);
+        state.running = Some(Running::Bootloader("1.12.00".into()));
+        state.pending = Some((Mode::ZigbeeCoordinator, Instant::now()));
+    }
+    radio.apply();
+    assert_eq!(radio.state().job, Some(super::Job::Switch(Mode::ZigbeeCoordinator)));
+}
+
+#[test]
+fn apply_with_an_off_marker_and_a_connected_host_queues_nothing() {
+    let radio = radio(Mode::Off, &[Firmware::OpenThreadRcp]);
+    {
+        let mut state = radio.state();
+        state.marker = Some(Mode::Off);
+        state.marker_firmware = Some(Firmware::OpenThreadRcp);
+        state.running = Some(Running::Bootloader("1.12.00".into()));
+    }
+    radio.set_client(true);
+    radio.apply();
+    assert_eq!(radio.state().job, None);
+    assert_eq!(radio.state().last_error, super::HOST_CONNECTED);
+}
+
+#[test]
+fn the_recovery_bridge_follows_the_off_markers_firmware() {
+    let state = |last_error: &str| State {
+        running: Some(Running::Bootloader("1.12.00".into())),
+        marker: Some(Mode::Off),
+        marker_firmware: Some(Firmware::ZigbeeNcp),
+        last_error: last_error.into(),
+        ..Default::default()
+    };
+    assert_eq!(radio(Mode::Off, &[Firmware::ZigbeeNcp]).bridge_kind(&state("")), None);
+    assert_eq!(radio(Mode::Off, &[]).bridge_kind(&state("")), Some(BridgeKind::Recovery));
+    assert_eq!(radio(Mode::Off, &[Firmware::ZigbeeNcp]).bridge_kind(&state("block 3 of 9 was not acknowledged")), Some(BridgeKind::Recovery));
 }
 
 #[test]

@@ -30,6 +30,7 @@ NO_REBOOT = "/run/wallview/no-reboot"
 DO_NOT_POWER_OFF = "Do not restart or power off the panel."
 MODE_FILE = "/data/wallview/radio-mode"
 FLASH_FILE = "/data/wallview/radio-flash"
+THREAD_PREVIEW_FILE = "/data/wallview/radio-thread-preview"
 FLOW_CONTROL_FILE = "/data/wallview/radio-flow-control"
 ZERO = base64.b64encode(bytes(32)).decode()
 GUARD_LINE = "wallview-guard family=80 swcapa0=00000002 swcapa1=00000000"
@@ -596,6 +597,28 @@ async def recovery_connection():
     return None
 
 
+async def resume_off_marker(chip, log_start):
+    deadline = time.monotonic() + 120
+    while "waiting for Apply radio mode" not in log_since(log_start) and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+    check("the agent leaves the silent radio alone and waits for Apply", "waiting for Apply radio mode" in log_since(log_start))
+    check("nothing was uploaded while the radio was silent", chip.uploads == 0, chip.uploads)
+    chip.state = "bootloader"
+    api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
+    await api.connect(login=True)
+    entities, _ = await api.list_entities_services()
+    home_assistant = HomeAssistant(api, entities)
+    api.button_command(home_assistant.keys["apply_radio_mode"])
+    await home_assistant.until("Apply installs the firmware the marker names", lambda: RCP_VERSION in (home_assistant.value("radio_running_firmware") or "") and home_assistant.value("radio_status") == "Ready", 120)
+    check("the marked image was uploaded once", chip.uploads == 1, chip.uploads)
+    check("the marked image is the one that runs", chip.flashed is not None and chip.flashed.rstrip(b"\xff") == chip.rcp_image.rstrip(b"\xff"))
+    check("the stored mode stays off", read(MODE_FILE) == "off" and home_assistant.value("radio_mode") == "Off", (read(MODE_FILE), home_assistant.value("radio_mode")))
+    check("the flash marker is removed", not os.path.exists(FLASH_FILE))
+    check("the last error is empty", (home_assistant.value("radio_last_error") or "") == "", home_assistant.value("radio_last_error"))
+    check("no partial image was started", not chip.partial_started)
+    await api.disconnect()
+
+
 async def recover(chip, log_start):
     api = APIClient("127.0.0.1", 6053, None, noise_psk=ZERO)
     await api.connect(login=True)
@@ -720,6 +743,23 @@ def main():
     agent = start_agent(FALLBACK_IMAGES)
     try:
         asyncio.run(fall_back(chip))
+    finally:
+        stop_agent(agent)
+    chip.state = "dead"
+    chip.application = "rcp"
+    chip.rejects = None
+    chip.uploads = 0
+    chip.flashed = None
+    with open(MODE_FILE, "w") as file:
+        file.write("off\n")
+    with open(FLASH_FILE, "w") as file:
+        file.write("openthread_rcp off\n")
+    with open(THREAD_PREVIEW_FILE, "w"):
+        pass
+    log_start = os.path.getsize(AGENT_LOG)
+    agent = start_agent(FALLBACK_IMAGES)
+    try:
+        asyncio.run(resume_off_marker(chip, log_start))
     finally:
         stop_agent(agent)
     sys.exit(0 if results and all(results) else 1)

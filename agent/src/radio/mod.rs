@@ -421,7 +421,9 @@ impl Radio {
             return;
         }
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
-        let resume = state.marker_firmware.filter(|_| state.pending.is_none() && target.needs().is_none() && state.marker.is_some());
+        let resume = state
+            .marker_firmware
+            .filter(|firmware| state.pending.is_none() && target.needs().is_none() && state.marker.is_some() && (*firmware != Firmware::OpenThreadRcp || self.thread_open));
         if let Some(firmware) = resume {
             if self.client_connected() {
                 state.last_error = HOST_CONNECTED.into();
@@ -835,6 +837,15 @@ impl Radio {
         Ok(Payload { firmware: image.firmware, name: file_name(image), data: image.read()? })
     }
 
+    fn mode_for(&self, firmware: Firmware) -> Mode {
+        let mode = self.mode();
+        if mode.needs() == Some(firmware) {
+            mode
+        } else {
+            Mode::Off
+        }
+    }
+
     fn record_flash(&self, firmware: Firmware, mode: Mode) -> Result<(), String> {
         storage::write_durably(FLASH_FILE, format!("{} {}\n", firmware.id(), mode.id()).as_bytes())
             .map_err(|error| format!("cannot record the flash in {FLASH_FILE}: {error}"))?;
@@ -863,7 +874,7 @@ impl Radio {
             &target,
             fallback.as_ref(),
             running,
-            &mut |payload| self.record_flash(payload.firmware, self.mode()),
+            &mut |payload| self.record_flash(payload.firmware, self.mode_for(payload.firmware)),
             &mut |step| {
                 hold.renew();
                 self.report(step);
