@@ -7,6 +7,7 @@ mod measure;
 mod microphone;
 mod pipeline;
 mod session;
+mod sounds;
 mod wake;
 
 use std::fs;
@@ -27,6 +28,7 @@ use aec::Preset;
 
 use listener::{installed_wake_words, InstalledWakeWord, MAX_ACTIVE_WAKE_WORDS};
 use session::Control;
+pub use sounds::SoundSet;
 pub use session::Session;
 
 const SETTINGS_FILE: &str = "/data/wallview/voice";
@@ -154,6 +156,7 @@ struct Settings {
     wake_words: Vec<String>,
     wake_word_mode: Option<Mode>,
     wake_sensitivity: Sensitivity,
+    sound_set: SoundSet,
 }
 
 impl Default for Settings {
@@ -169,6 +172,7 @@ impl Default for Settings {
             wake_words: vec![DEFAULT_WAKE_WORD.to_string()],
             wake_word_mode: None,
             wake_sensitivity: DEFAULT_SENSITIVITY,
+            sound_set: SoundSet::DEFAULT,
         }
     }
 }
@@ -222,6 +226,7 @@ fn parse_settings(text: &str) -> Settings {
             "wake-words" => settings.wake_words = clean_wake_words(value.split(',')),
             "wake-word-mode" => settings.wake_word_mode = Mode::from_key(value.trim()).filter(|mode| mode.listens_continuously()),
             "wake-sensitivity" => settings.wake_sensitivity = Sensitivity::from_key(value.trim()).unwrap_or(DEFAULT_SENSITIVITY),
+            "sound-set" => settings.sound_set = SoundSet::parse(value.trim()).unwrap_or(SoundSet::DEFAULT),
             _ => {}
         }
     }
@@ -236,7 +241,7 @@ fn parse_settings(text: &str) -> Settings {
 
 fn format_settings(settings: &Settings) -> String {
     format!(
-        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\n",
+        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\nsound-set={}\n",
         SETTINGS_VERSION,
         settings.mode.key(),
         settings.gain,
@@ -247,8 +252,18 @@ fn format_settings(settings: &Settings) -> String {
         if settings.follow_up { "on" } else { "off" },
         settings.wake_words.join(","),
         settings.wake_word_mode.map_or("", Mode::key),
-        settings.wake_sensitivity.key()
+        settings.wake_sensitivity.key(),
+        settings.sound_set.as_str()
     )
+}
+
+fn prepare_restored_sounds(set: SoundSet) {
+    if set == SoundSet::Classic {
+        return;
+    }
+    if let Err(error) = thread::Builder::new().name("voice-sounds".into()).spawn(move || sounds::prepare(set)) {
+        crate::log_warning!("voice: cannot render the sound set, the Classic sounds play: {error}");
+    }
 }
 
 fn parse_mute(read: io::Result<String>) -> bool {
@@ -286,6 +301,7 @@ struct Shared {
     panel_wake_word: OnceLock<bool>,
     status: Mutex<&'static str>,
     changes: AtomicU64,
+    previews: AtomicU64,
     presses: Mutex<Presses>,
     streaming: AtomicBool,
     session: Mutex<Option<Arc<Control>>>,
@@ -299,6 +315,7 @@ pub struct Voice {
 impl Voice {
     pub fn load() -> Self {
         let settings = fs::read_to_string(SETTINGS_FILE).map_or_else(|_| Settings::default(), |text| parse_settings(&text));
+        prepare_restored_sounds(settings.sound_set);
         if !storage::ready() {
             crate::log_notice!("voice: the microphone counts as muted until storage is ready");
             let voice = Voice::new(settings, true, MuteFile::Unread);
@@ -340,6 +357,7 @@ impl Voice {
                 panel_wake_word: OnceLock::new(),
                 status: Mutex::new(STATUS_DISCONNECTED),
                 changes: AtomicU64::new(0),
+                previews: AtomicU64::new(0),
                 presses: Mutex::new(Presses::default()),
                 streaming: AtomicBool::new(false),
                 session: Mutex::new(None),
@@ -488,6 +506,20 @@ impl Voice {
 
     pub fn wake_sensitivity(&self) -> Sensitivity {
         self.shared.settings.lock().unwrap().wake_sensitivity
+    }
+
+    pub fn sound_set(&self) -> SoundSet {
+        self.shared.settings.lock().unwrap().sound_set
+    }
+
+    pub fn choose_sound_set(&self, set: SoundSet) {
+        sounds::prepare(set);
+        self.update(|settings| settings.sound_set = set);
+        self.shared.previews.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn preview_requests(&self) -> u64 {
+        self.shared.previews.load(Ordering::SeqCst)
     }
 
     pub fn set_wake_sensitivity(&self, sensitivity: Sensitivity) {
@@ -682,7 +714,7 @@ pub fn listen(device: &Device) {
 pub fn play_volume_tick(device: &Device) {
     let media_playing = matches!(device.media.state(), crate::media::State::Playing | crate::media::State::Announcing);
     if !media_playing && !device.media.speaker().voice_active() {
-        session::play_aside(device, audio::tick());
+        session::play_aside(device, sounds::pcm(device.voice.sound_set(), sounds::Sound::Tick));
     }
 }
 
@@ -759,6 +791,7 @@ mod tests {
                 wake_words: vec!["okay_nabu".to_string()],
                 wake_word_mode: None,
                 wake_sensitivity: Sensitivity::Moderately,
+                sound_set: SoundSet::Classic,
             }
         );
         assert_eq!(parse_settings("mode=wake-word\ngain=12\n"), Settings { mode: Mode::WakeWord, gain: 12, wake_word_mode: Some(Mode::WakeWord), ..defaults.clone() });
@@ -785,7 +818,7 @@ mod tests {
         for mode in Mode::ALL {
             for wake_word_mode in [Some(Mode::WakeWord), Some(Mode::PanelWakeWord)] {
                 let wake_words = vec!["hey_jarvis".into(), "okay_nabu".into()];
-                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very };
+                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very, sound_set: SoundSet::Glass };
                 assert_eq!(parse_settings(&format_settings(&settings)), settings);
             }
         }
@@ -893,6 +926,21 @@ mod tests {
             voice.storage_ready(Ok(file.into()));
             assert_eq!(voice.muted(), chosen);
             assert!(voice.changes() > changes);
+        }
+    }
+
+    #[test]
+    fn the_sound_set_defaults_to_classic_and_unknown_values_fall_back_to_it() {
+        assert_eq!(Settings::default().sound_set, SoundSet::Classic);
+        assert_eq!(parse_settings("").sound_set, SoundSet::Classic);
+        assert_eq!(parse_settings("sound-set=bell\n").sound_set, SoundSet::Classic);
+        assert_eq!(parse_settings("sound-set=Wood\n").sound_set, SoundSet::Classic);
+        assert_eq!(parse_settings("sound-set=\n").sound_set, SoundSet::Classic);
+        assert!(format_settings(&Settings::default()).contains("\nsound-set=classic\n"));
+        for set in SoundSet::ALL {
+            let settings = Settings { sound_set: set, ..Settings::default() };
+            assert_eq!(parse_settings(&format_settings(&settings)).sound_set, set);
+            assert_eq!(parse_settings(&format!("sound-set={}\n", set.as_str())).sound_set, set);
         }
     }
 

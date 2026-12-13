@@ -24,6 +24,7 @@ use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
+use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
 
@@ -356,6 +357,8 @@ struct Worker {
     last_answer_audio: Instant,
     generation: u64,
     listen_requests: u64,
+    previews_seen: u64,
+    playback_preview: bool,
     conversation: Option<Claim>,
     run: Option<Run>,
     pending_press: Option<Instant>,
@@ -367,6 +370,7 @@ impl Worker {
     fn new(sender: Sender, device: Device, inbox: Inbox, control: Arc<Control>) -> Self {
         let now = Instant::now();
         let listen_requests = device.voice.open_session();
+        let previews_seen = device.voice.preview_requests();
         let mutings = device.voice.mutings();
         Worker {
             sender,
@@ -406,6 +410,8 @@ impl Worker {
             last_answer_audio: now,
             generation: 0,
             listen_requests,
+            previews_seen,
+            playback_preview: false,
             conversation: None,
             run: None,
             pending_press: None,
@@ -466,6 +472,10 @@ impl Worker {
                     self.error_tone();
                 }
                 actions.extend(started);
+            }
+            if self.device.voice.preview_requests() != self.previews_seen {
+                self.previews_seen = self.device.voice.preview_requests();
+                self.preview();
             }
             actions.extend(self.pipeline.tick(now, mode));
             actions.extend(self.feed_announcement(now));
@@ -654,6 +664,7 @@ impl Worker {
 
     fn playback_ended(&mut self, now: Instant, failure: Option<&str>) -> Vec<Action> {
         self.playback = None;
+        self.playback_preview = false;
         self.playback_chime = false;
         self.chime_held = false;
         if std::mem::take(&mut self.playback_announcement) {
@@ -673,9 +684,9 @@ impl Worker {
         }
         let actions = self.pipeline.playback_finished(now, answer);
         if std::mem::take(&mut self.pending_error_tone) {
-            self.play_sound(audio::error_tone(), true);
+            self.play_sound(self.sound(Sound::Error), true);
         } else if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if std::mem::take(&mut self.cue_after_chime) && self.pipeline.streaming() {
@@ -889,7 +900,8 @@ impl Worker {
     }
 
     fn play_cue(&mut self) {
-        self.play_sound(audio::cue(), true);
+        let sound = if self.pipeline.follow_up_run() { Sound::FollowUp } else { Sound::Wake };
+        self.play_sound(self.sound(sound), true);
         if self.playback.is_some() && !self.playback_answer {
             self.mark(Stage::Cue);
         }
@@ -997,11 +1009,11 @@ impl Worker {
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if !success {
-            self.play_sound(audio::error_tone(), true);
+            self.play_sound(self.sound(Sound::Error), true);
         }
         vec![Action::AnnouncementFinished { success }]
     }
@@ -1011,9 +1023,35 @@ impl Worker {
         if self.playback_answer || self.pipeline.announcing() {
             self.pending_chime = true;
         } else {
-            self.play_sound(audio::chime(), true);
+            self.play_sound(self.sound(Sound::Chime), true);
             self.playback_chime = self.playback.is_some();
         }
+    }
+
+    fn preview(&mut self) {
+        let media_playing = matches!(self.device.media.state(), crate::media::State::Playing | crate::media::State::Announcing);
+        let idle = self.run.is_none()
+            && (self.playback.is_none() || self.playback_preview)
+            && !self.pipeline.announcing()
+            && !self.pipeline.in_conversation()
+            && !media_playing
+            && !self.device.media.speaker().voice_active();
+        match (idle, sounds::preview(self.device.voice.sound_set())) {
+            (true, Some(preview)) => {
+                self.play_sound(preview, self.playback_preview);
+                self.playback_preview = self.playback.is_some();
+            }
+            (true, None) => crate::log_info!("voice: the sound set preview was skipped, the set is not ready"),
+            (false, _) => crate::log_info!("voice: the sound set preview was skipped, the panel is busy"),
+        }
+    }
+
+    fn stop_preview(&mut self) {
+        drop_preview(&mut self.playback_preview, &mut self.playback);
+    }
+
+    fn sound(&self, sound: Sound) -> Vec<u8> {
+        sounds::pcm(self.device.voice.sound_set(), sound)
     }
 
     fn play_sound(&mut self, sound: Vec<u8>, replace: bool) {
@@ -1036,7 +1074,7 @@ impl Worker {
     fn error_tone(&mut self) {
         let announcing = self.pipeline.announcing();
         match tone_timing(self.playback.is_some() || announcing, self.playback_answer || announcing) {
-            ToneTiming::Now => self.play_sound(audio::error_tone(), false),
+            ToneTiming::Now => self.play_sound(self.sound(Sound::Error), false),
             ToneTiming::Skip => crate::log_info!("voice: error tone skipped, the answer of this run is playing"),
             ToneTiming::AfterSound => self.pending_error_tone = true,
         }
@@ -1051,6 +1089,7 @@ impl Worker {
         self.generation += 1;
         let generation = self.generation;
         let inbox = self.inbox.clone();
+        self.playback_preview = false;
         self.playing_until = Instant::now();
         self.playback_finishing = false;
         let speaker = self.device.media.speaker().claim();
@@ -1066,6 +1105,9 @@ impl Worker {
     fn apply(&mut self, action: Action) -> std::io::Result<()> {
         match action {
             Action::Start { flags, conversation_id } => {
+                if flags & FLAG_USE_WAKE_WORD == 0 {
+                    self.stop_preview();
+                }
                 self.speech.clear();
                 self.pending_cue = false;
                 self.cue_after_chime = false;
@@ -1139,9 +1181,12 @@ impl Worker {
                     } else {
                         self.pending_cue = true;
                     }
-                } else if self.playback_chime && !self.chime_held {
-                    self.playback = None;
-                    self.playback_chime = false;
+                } else {
+                    self.stop_preview();
+                    if self.playback_chime && !self.chime_held {
+                        self.playback = None;
+                        self.playback_chime = false;
+                    }
                 }
                 Ok(())
             }
@@ -1284,7 +1329,7 @@ fn injected_capture_outlived(injected: bool, capture_mode: Mode, mode: Mode, run
 }
 
 pub fn play_error_tone(device: &Device) {
-    play_aside(device, audio::error_tone());
+    play_aside(device, sounds::pcm(device.voice.sound_set(), Sound::Error));
 }
 
 pub fn play_aside(device: &Device, sound: Vec<u8>) {
@@ -1331,6 +1376,15 @@ fn tone_timing(playing: bool, answer: bool) -> ToneTiming {
     }
 }
 
+fn drop_preview<T>(preview: &mut bool, playback: &mut Option<T>) -> bool {
+    let was_preview = std::mem::take(preview);
+    if was_preview && playback.is_some() {
+        *playback = None;
+        return true;
+    }
+    false
+}
+
 fn cue_plays(follow_up: bool, wake_sound: bool) -> bool {
     follow_up || wake_sound
 }
@@ -1339,6 +1393,26 @@ fn cue_plays(follow_up: bool, wake_sound: bool) -> bool {
 mod tests {
     use super::*;
     use crate::api::VoiceAssistantEventData;
+
+    #[test]
+    fn a_run_that_starts_without_a_cue_drops_the_preview_that_is_playing() {
+        let mut playback = Some(());
+        let mut preview = true;
+        assert!(drop_preview(&mut preview, &mut playback));
+        assert!(playback.is_none() && !preview);
+    }
+
+    #[test]
+    fn a_sound_that_is_not_the_preview_is_not_dropped() {
+        let mut playback = Some(());
+        let mut preview = false;
+        assert!(!drop_preview(&mut preview, &mut playback));
+        assert!(playback.is_some());
+        let mut preview = true;
+        let mut none: Option<()> = None;
+        assert!(!drop_preview(&mut preview, &mut none));
+        assert!(!preview);
+    }
 
     fn listening(mode: Mode, now: Instant) -> Pipeline {
         let mut pipeline = Pipeline::new(now);

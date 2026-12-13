@@ -97,6 +97,7 @@ pub const SOUND_SENSOR: u32 = 70;
 pub const SOUND_THRESHOLD: u32 = 71;
 pub const SOUND_HOLD: u32 = 72;
 pub const WAKE_WORD_SENSITIVITY: u32 = 73;
+pub const SOUND_SET: u32 = 77;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -848,6 +849,18 @@ fn voice_entities() -> Vec<Encoded> {
             },
         ),
         encode(
+            message_type::LIST_ENTITIES_SELECT,
+            ListEntitiesSelectResponse {
+                object_id: "sound_set".into(),
+                key: SOUND_SET,
+                name: "Sound set".into(),
+                icon: "mdi:music-note".into(),
+                options: voice::SoundSet::ALL.iter().map(|set| set.label().to_string()).collect(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
             message_type::LIST_ENTITIES_SWITCH,
             ListEntitiesSwitchResponse {
                 object_id: "speaker_tuning".into(),
@@ -988,6 +1001,10 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
         encode(
             message_type::SELECT_STATE,
             SelectStateResponse { key: WAKE_WORD_SENSITIVITY, state: device.voice.wake_sensitivity().label().into(), missing_state: false, ..Default::default() },
+        ),
+        encode(
+            message_type::SELECT_STATE,
+            SelectStateResponse { key: SOUND_SET, state: device.voice.sound_set().label().into(), missing_state: false, ..Default::default() },
         ),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SPEAKER_TUNING, state: device.voice.speaker_tuning(), ..Default::default() }),
         encode(
@@ -1316,6 +1333,11 @@ pub fn handle_select(device: &Device, data: &[u8], keyed: bool) {
             device.voice.set_wake_sensitivity(sensitivity);
         }
     }
+    if command.key == SOUND_SET {
+        if let Some(set) = voice::SoundSet::from_label(&command.state) {
+            device.voice.choose_sound_set(set);
+        }
+    }
 }
 
 fn select_setting(key: u32, state: &str) -> Option<Setting> {
@@ -1492,6 +1514,20 @@ mod tests {
         assert_eq!(select.options, ["Slightly sensitive", "Moderately sensitive", "Very sensitive"]);
         assert_eq!(select.entity_category, EntityCategory::Config as i32);
         assert_eq!(select_setting(WAKE_WORD_SENSITIVITY, "Very sensitive"), None);
+    }
+
+    #[test]
+    fn the_sound_set_is_a_config_select_that_lists_the_sets_in_order() {
+        let select = voice_entities()
+            .into_iter()
+            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SELECT)
+            .filter_map(|(_, bytes)| ListEntitiesSelectResponse::decode(bytes.as_slice()).ok())
+            .find(|entity| entity.key == SOUND_SET)
+            .unwrap();
+        assert_eq!((select.object_id.as_str(), select.name.as_str()), ("sound_set", "Sound set"));
+        assert_eq!(select.options, ["Wood", "Glass", "Air", "Classic"]);
+        assert_eq!(select.entity_category, EntityCategory::Config as i32);
+        assert_eq!(select_setting(SOUND_SET, "Wood"), None);
     }
 
     #[test]
