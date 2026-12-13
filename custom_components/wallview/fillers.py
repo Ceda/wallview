@@ -1,103 +1,39 @@
-"""Filler word texts and question rules, one entry per language."""
+"""Filler word texts, one universal list per language, and the expressive tag."""
 
-from dataclasses import dataclass
-from typing import Final
+from collections.abc import Mapping
+from typing import Any, Final
 
-POOL_ANY: Final = "any"
-POOL_QUESTION: Final = "question"
+EXPRESSIVE_TAG: Final = "[thoughtful]"
+TAG_MODELS: Final[dict[str, frozenset[str]]] = {
+    "elevenlabs": frozenset({"eleven_v3", "eleven_v4", "eleven_v4_turbo"}),
+}
 
-
-@dataclass(frozen=True)
-class FillerLanguage:
-    """The filler words of a language and the words that make a request a question.
-
-    A request is a question when its first word is in `whole`, or its first
-    word is in `first` and its second in `second`.
-    """
-
-    neutral: tuple[str, ...]
-    question: tuple[str, ...]
-    first: tuple[str, ...]
-    second: tuple[str, ...]
-    whole: tuple[str, ...] = ()
-
-    @property
-    def texts(self) -> tuple[tuple[str, str], ...]:
-        """Return every text with its pool."""
-        return (
-            *((text, POOL_ANY) for text in self.neutral),
-            *((text, POOL_QUESTION) for text in self.question),
-        )
-
-    @property
-    def rule(self) -> dict[str, list[str]]:
-        """Return the question rule as the panel takes it."""
-        return {
-            "first": list(self.first),
-            "second": list(self.second),
-            "whole": list(self.whole),
-        }
-
-
-LANGUAGES: Final[dict[str, FillerLanguage]] = {
-    "cs": FillerLanguage(
-        neutral=(
-            "Moment.",
-            "Momentík.",
-            "Chvilku.",
-            "Chviličku.",
-            "Chvilinku.",
-            "Vteřinku.",
-            "Sekundu.",
-            "Počkej.",
-            "Okamžik.",
-            "Malý moment.",
-            "Hned.",
-        ),
-        question=("Podívám se.", "Mrknu na to.", "Zjistím to."),
-        first=(
-            "kdo",
-            "kdy",
-            "kolik",
-            "jaký",
-            "jaká",
-            "jaké",
-            "jakého",
-            "jakou",
-            "jakém",
-            "jakým",
-            "jací",
-            "jakých",
-            "jakými",
-        ),
-        second=(
-            "je",
-            "jsou",
-            "bude",
-            "budou",
-            "byl",
-            "byla",
-            "bylo",
-            "byli",
-            "byly",
-        ),
+LANGUAGES: Final[dict[str, tuple[str, ...]]] = {
+    "cs": (
+        "Moment.",
+        "Momentík.",
+        "Chvilku.",
+        "Chviličku.",
+        "Chvilinku.",
+        "Vteřinku.",
+        "Sekundu.",
+        "Počkej.",
+        "Okamžik.",
+        "Malý moment.",
+        "Hned.",
+        "Podívám se na to.",
     ),
-    "en": FillerLanguage(
-        neutral=(
-            "One moment.",
-            "Just a moment.",
-            "One second.",
-            "Just a sec.",
-            "Hold on.",
-            "Hang on.",
-            "Give me a second.",
-            "A moment, please.",
-            "Right away.",
-        ),
-        question=("Let me check.", "Let me look.", "Let me find out."),
-        first=("who", "what", "when", "where", "which", "how"),
-        second=("is", "are", "was", "were", "will"),
-        whole=("what's", "who's", "when's", "where's", "how's"),
+    "en": (
+        "One moment.",
+        "Just a moment.",
+        "One second.",
+        "Just a sec.",
+        "Hold on.",
+        "Hang on.",
+        "Give me a second.",
+        "A moment, please.",
+        "Right away.",
+        "On it.",
     ),
 }
 
@@ -105,3 +41,19 @@ LANGUAGES: Final[dict[str, FillerLanguage]] = {
 def primary_subtag(language: str | None) -> str:
     """Return the primary subtag of a language code, in lowercase."""
     return (language or "").replace("_", "-").split("-")[0].lower()
+
+
+def audio_tag(platform: str | None, options: Mapping[str, Any]) -> str:
+    """Return the tag that makes a phrase sound thoughtful.
+
+    "" where the tag would be read aloud.
+    """
+    model = options.get("model")
+    if isinstance(model, str) and model in TAG_MODELS.get(platform or "", frozenset()):
+        return EXPRESSIVE_TAG
+    return ""
+
+
+def spoken(text: str, tag: str) -> str:
+    """Return the message sent to the engine."""
+    return f"{tag} {text}" if tag else text

@@ -6,7 +6,6 @@ import base64
 from collections.abc import AsyncGenerator, Callable, Generator
 from datetime import timedelta
 import io
-import json
 import logging
 import math
 from pathlib import Path
@@ -30,7 +29,12 @@ from custom_components.wallview.filler_audio import (
     RejectedAudioError,
     prepare,
 )
-from custom_components.wallview.fillers import LANGUAGES, primary_subtag
+from custom_components.wallview.fillers import (
+    LANGUAGES,
+    audio_tag,
+    primary_subtag,
+    spoken,
+)
 from custom_components.wallview.voice_fillers import DATA_FILLERS
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -96,7 +100,7 @@ class FakeTTS(TextToSpeechEntity):
     _attr_name = "Fake"
     _attr_default_language = "cs-CZ"
     _attr_supported_languages = ["cs-CZ", "en-US", "de-DE"]
-    _attr_supported_options = ["voice", "speed"]
+    _attr_supported_options = ["voice", "speed", "model"]
 
     def __init__(self) -> None:
         """Initialize the engine."""
@@ -106,13 +110,15 @@ class FakeTTS(TextToSpeechEntity):
         self.failures = 0
         self.hang: asyncio.Event | None = None
         self.speed = 1
+        self.model: str | None = None
         self.unstable = False
 
     @property
     def default_options(self) -> dict[str, Any]:
         """Return the options the engine adds itself."""
         unstable = self.unstable and len(self.spoken) < 40
-        return {"speed": object() if unstable else self.speed}
+        model = {} if self.model is None else {"model": self.model}
+        return {"speed": object() if unstable else self.speed, **model}
 
     async def async_get_tts_audio(
         self, message: str, language: str, options: dict[str, Any]
@@ -140,12 +146,12 @@ class FakePanel:
         self.uses: list[dict[str, Any]] = []
         self.puts: list[dict[str, Any]] = []
         self.commits: list[dict[str, Any]] = []
-        self.incoming: dict[int, tuple[str, int]] = {}
+        self.incoming: dict[int, int] = {}
         self.incoming_set: tuple[str, int] | None = None
         self.put_attempts = 0
         self.held: list[str] = []
         self.answer: dict[str, Any] = {
-            "protocol": 1,
+            "protocol": 2,
             "active": "",
             "max_files": 24,
             "min_file_bytes": MIN_BYTES,
@@ -175,10 +181,13 @@ class FakePanel:
 
     async def use(self, call: ServiceCall) -> dict[str, Any]:
         """Answer with the held keys."""
+        self._check(
+            set(call.data) == {"key", "key_2", "wake_word", "wake_word_2"},
+            "use: fields",
+        )
         for name in ("key", "key_2"):
             key = call.data[name]
             self._check(key == "" or KEY.fullmatch(key), f"use: {name}")
-        self._check(isinstance(call.data["questions"], bool), "use: questions")
         for name in ("wake_word", "wake_word_2"):
             self._check(isinstance(call.data[name], str), f"use: {name}")
         self.uses.append(dict(call.data))
@@ -194,10 +203,12 @@ class FakePanel:
             self.put_failures -= 1
             self.incoming = {}
             raise HomeAssistantError("the filler word store is busy")
+        self._check(
+            set(call.data) == {"key", "index", "count", "text", "audio"}, "put: fields"
+        )
         key, index, count = (call.data[name] for name in ("key", "index", "count"))
         self._check(KEY.fullmatch(key), "put: key")
         self._check(1 <= count <= 24 and 0 <= index < count, "put: index or count")
-        self._check(call.data["pool"] in ("any", "question"), "put: pool")
         text = call.data["text"]
         self._check(1 <= len(text) <= 40 and text.isprintable(), "put: text")
         size = len(base64.b64decode(call.data["audio"], validate=True))
@@ -205,8 +216,8 @@ class FakePanel:
         if index == 0 or self.incoming_set != (key, count):
             self.incoming = {}
             self.incoming_set = (key, count)
-        self.incoming[index] = (call.data["pool"], size)
-        total = sum(size for _, size in self.incoming.values())
+        self.incoming[index] = size
+        total = sum(self.incoming.values())
         self._check(total <= 524288, "put: set size")
         self.puts.append(dict(call.data))
         if self.on_put is not None:
@@ -214,25 +225,16 @@ class FakePanel:
 
     async def commit(self, call: ServiceCall) -> None:
         """Complete a set."""
+        self._check(set(call.data) == {"key", "count", "language"}, "commit: fields")
         key, count = call.data["key"], call.data["count"]
         self._check(KEY.fullmatch(key), "commit: key")
         self._check(
             self.incoming_set == (key, count) and len(self.incoming) == count,
             "commit: files",
         )
-        pools = [pool for pool, _ in self.incoming.values()]
-        self._check(pools.count("any") >= 2, "commit: any pool")
+        self._check(count >= 2, "commit: fewer than 2 files")
         language = call.data["language"]
         self._check(re.fullmatch("[A-Za-z0-9-]{1,16}", language), "commit: language")
-        rule = json.loads(call.data["rule"])
-        self._check(set(rule) == {"first", "second", "whole"}, "commit: rule")
-        self._check(
-            all(
-                len(words) <= 32 and all(len(word) <= 24 for word in words)
-                for words in rule.values()
-            ),
-            "commit: rule words",
-        )
         self.incoming = {}
         self.commits.append(dict(call.data))
         self.held.append(call.data["key"])
@@ -290,6 +292,25 @@ async def speech(hass: HomeAssistant, tmp_path: Path) -> AsyncGenerator[FakeTTS]
         yield engine
         if engine.hang is not None:
             engine.hang.set()
+
+
+@pytest.fixture
+def elevenlabs(
+    hass: HomeAssistant, speech: FakeTTS, entity_registry: er.EntityRegistry
+) -> None:
+    """Register the fake engine's entity as one of ElevenLabs.
+
+    Home Assistant gives an entity without a unique ID no registered entity ID,
+    and a new registry entry no ID that has a state.
+    """
+    state = hass.states.get(speech.entity_id)
+    assert state is not None
+    hass.states.async_remove(speech.entity_id)
+    entity = entity_registry.async_get_or_create(
+        "tts", "elevenlabs", "fake", suggested_object_id="fake"
+    )
+    assert entity.entity_id == speech.entity_id
+    hass.states.async_set(speech.entity_id, state.state, state.attributes)
 
 
 @pytest.fixture
@@ -394,7 +415,7 @@ async def test_set_is_synthesized_and_pushed(
     panel: FakePanel,
     wallview_entry: MockConfigEntry,
 ) -> None:
-    """Test a panel without the set gets every phrase and the question rule."""
+    """Test a panel without the set gets every phrase."""
     await _setup(hass, wallview_entry)
 
     [use] = panel.uses
@@ -404,34 +425,29 @@ async def test_set_is_synthesized_and_pushed(
     assert use == {
         "key": key,
         "key_2": key,
-        "questions": True,
         "wake_word": "Okay Nabu",
         "wake_word_2": "",
     }
-    assert speech.spoken == [text for text, _ in CZECH.texts]
-    assert [(put["text"], put["pool"]) for put in panel.puts] == list(CZECH.texts)
-    assert [put["index"] for put in panel.puts] == list(range(len(CZECH.texts)))
+    assert speech.spoken == list(CZECH)
+    assert [put["text"] for put in panel.puts] == list(CZECH)
+    assert [put["index"] for put in panel.puts] == list(range(len(CZECH)))
     for put in panel.puts:
         assert put["key"] == key
-        assert put["count"] == len(CZECH.texts)
+        assert put["count"] == len(CZECH)
         audio = base64.b64decode(put["audio"])
         assert audio == prepare(_wav())
         assert MIN_BYTES <= len(audio) <= MAX_BYTES
     [commit] = panel.commits
     assert commit["key"] == key
-    assert commit["count"] == len(CZECH.texts)
+    assert commit["count"] == len(CZECH)
     assert commit["language"] == "cs"
-    assert json.loads(commit["rule"]) == CZECH.rule
 
     diagnostics = await async_get_config_entry_diagnostics(hass, wallview_entry)
     assert diagnostics["voice_fillers"] == {
         "key": key,
         "key_2": key,
         "held": [key],
-        "generation": {
-            "accepted": [text for text, _ in CZECH.texts],
-            "rejected": {},
-        },
+        "generation": {"accepted": list(CZECH), "rejected": {}, "tag": ""},
         "attempts": 0,
         "push_error": None,
     }
@@ -459,7 +475,7 @@ async def test_reconnect_with_the_set_held(
     assert len(panel.uses) == 3
     assert panel.uses[0] == panel.uses[1] == panel.uses[2]
     assert len(panel.puts) == puts
-    assert len(speech.spoken) == len(CZECH.texts)
+    assert len(speech.spoken) == len(CZECH)
 
 
 @pytest.mark.usefixtures("speech")
@@ -530,16 +546,8 @@ async def test_voice_follows_the_pipeline(
     keys.append(await sent(4))
     await _update_pipeline(hass, tts_language="en-US")
     keys.append(await sent(5))
-    assert panel.uses[-1]["questions"] is False
     assert panel.commits[-1]["language"] == "en"
-    with patch.dict(
-        LANGUAGES,
-        {
-            "en": voice_fillers.LANGUAGES["en"].__class__(
-                ("One.", "Two.", "Three.", "Four."), (), (), ()
-            )
-        },
-    ):
+    with patch.dict(LANGUAGES, {"en": ("One.", "Two.", "Three.", "Four.")}):
         hass.states.async_set("assist_satellite.panel", "listening")
         hass.states.async_set("assist_satellite.panel", "idle")
         keys.append(await sent(6))
@@ -568,7 +576,6 @@ async def test_no_filler_words(
 
     [use] = panel.uses
     assert use["key"] == use["key_2"] == ""
-    assert use["questions"] is False
     assert not speech.spoken
     assert not panel.puts
 
@@ -629,7 +636,6 @@ async def test_selects(
     hass.states.async_set("select.panel_pipeline", "English")
     await _settle(hass)
     assert panel.uses[-1]["key"] == english
-    assert panel.uses[-1]["questions"] is False
     assert panel.commits[-1]["key"] == english
 
     hass.states.async_set("select.panel_pipeline", "Gone")
@@ -666,16 +672,14 @@ async def test_rejected_phrases(
     """Test phrases that are too long or silent are left out."""
     speech.audio["Moment."] = _wav(1.2)
     speech.audio["Chvilku."] = _wav(amplitude=0)
-    for text in CZECH.question:
-        speech.audio[text] = b"not audio"
+    speech.audio["Podívám se na to."] = b"not a WAV"
     await _setup(hass, wallview_entry)
 
-    assert panel.commits[0]["count"] == len(CZECH.neutral) - 2
-    assert {put["pool"] for put in panel.puts} == {"any"}
+    assert panel.commits[0]["count"] == len(CZECH) - 3
     rejected = _state(hass, wallview_entry)["generation"]["rejected"]
     assert rejected["Chvilku."] == "silence"
     assert rejected["Moment."].endswith("s long")
-    assert rejected["Mrknu na to."] == "not a PCM WAV file"
+    assert rejected["Podívám se na to."] == "not a PCM WAV file"
 
 
 @pytest.mark.parametrize(("usable", "committed"), [(3, 0), (4, 1)])
@@ -689,15 +693,15 @@ async def test_too_few_phrases(
     usable: int,
     committed: int,
 ) -> None:
-    """Test a set needs four neutral phrases, and is not tried again without."""
-    for text in CZECH.neutral[usable:]:
+    """Test a set needs four phrases, and is not tried again without."""
+    for text in CZECH[usable:]:
         speech.audio[text] = _wav(amplitude=0)
     await _setup(hass, wallview_entry)
     hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
     await _settle(hass)
 
     assert len(panel.commits) == committed
-    assert len(speech.spoken) == len(CZECH.texts)
+    assert len(speech.spoken) == len(CZECH)
     assert caplog.text.count("too few usable filler words") == 1 - committed
 
 
@@ -734,7 +738,7 @@ async def test_engine_attempts_are_limited(
     else:
         monkeypatch.setattr(voice_fillers, "SYNTHESIS_TIMEOUT", 0.05)
         speech.hang = asyncio.Event()
-        speech.audio = {text: _wav() for text, _ in CZECH.texts}
+        speech.audio = {text: _wav() for text in CZECH}
     assert await hass.config_entries.async_setup(wallview_entry.entry_id)
     await _until(lambda: _state(hass, wallview_entry)["attempts"] == 2)
     if speech.hang is not None:
@@ -789,7 +793,7 @@ async def test_push_pauses_while_the_panel_is_busy(
 
     hass.states.async_set("assist_satellite.panel", "idle")
     await _settle(hass)
-    assert len(panel.puts) == len(CZECH.texts)
+    assert len(panel.puts) == len(CZECH)
     assert panel.commits
 
 
@@ -809,8 +813,8 @@ async def test_push_is_retried_from_the_first_file(
     panel.on_put = fail_third
     await _setup(hass, wallview_entry)
 
-    assert [put["index"] for put in panel.puts] == [0, 1, *range(len(CZECH.texts))]
-    assert len(speech.spoken) == len(CZECH.texts)
+    assert [put["index"] for put in panel.puts] == [0, 1, *range(len(CZECH))]
+    assert len(speech.spoken) == len(CZECH)
     assert panel.commits
     assert _state(hass, wallview_entry)["push_error"] is None
 
@@ -834,7 +838,7 @@ async def test_push_is_retried_at_a_reconnect(
     await _settle(hass)
 
     assert panel.commits
-    assert len(speech.spoken) == len(CZECH.texts)
+    assert len(speech.spoken) == len(CZECH)
 
 
 async def test_refused_set_is_not_synthesized_without_end(
@@ -950,7 +954,7 @@ async def test_regenerate_while_another_panel_synthesizes(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await _until(lambda: second.uses)
 
-    speech.audio = {text: _wav(amplitude=0.2) for text, _ in CZECH.texts}
+    speech.audio = {text: _wav(amplitude=0.2) for text in CZECH}
     hass.data[DATA_TTS_MANAGER].mem_cache.clear()
     await hass.services.async_call(
         DOMAIN,
@@ -1022,7 +1026,7 @@ async def test_retry_is_cancelled(
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("protocol", 2), ("held", None), ("max_files", 0), ("max_set_bytes", None)],
+    [("protocol", 1), ("held", None), ("max_files", 0), ("max_set_bytes", None)],
 )
 async def test_unknown_protocol(
     hass: HomeAssistant,
@@ -1089,8 +1093,8 @@ async def test_regenerate(
     )
     await _settle(hass)
     assert [commit["key"] for commit in panel.commits] == [key, key]
-    assert len(panel.puts) == 2 * len(CZECH.texts)
-    assert len(speech.spoken) == 2 * len(CZECH.texts)
+    assert len(panel.puts) == 2 * len(CZECH)
+    assert len(speech.spoken) == 2 * len(CZECH)
 
     forget_recent_speech()
     await hass.services.async_call(
@@ -1098,7 +1102,7 @@ async def test_regenerate(
     )
     await _settle(hass)
     assert len(panel.commits) == 3
-    assert len(speech.spoken) == 3 * len(CZECH.texts)
+    assert len(speech.spoken) == 3 * len(CZECH)
 
     other = MockConfigEntry(domain="other")
     other.add_to_hass(hass)
@@ -1130,10 +1134,10 @@ async def test_two_panels_share_a_set(
 
     assert len(panel.commits) == len(second.commits) == 1
     assert panel.puts == second.puts
-    assert len(speech.spoken) == len(CZECH.texts)
+    assert len(speech.spoken) == len(CZECH)
     generation = _state(hass, wallview_entry)["generation"]
     assert generation == _state(hass, entry)["generation"]
-    assert generation["accepted"] == [text for text, _ in CZECH.texts]
+    assert generation["accepted"] == list(CZECH)
 
 
 async def test_pipelines_that_cannot_be_watched(
@@ -1221,14 +1225,86 @@ async def test_panel_leaves_esphome_during_a_push(
 
 @pytest.mark.parametrize("language", list(LANGUAGES))
 def test_texts(language: str) -> None:
-    """Test every language's phrases fit the panel."""
+    """Test every language's phrases fit the panel and any request."""
     texts = LANGUAGES[language]
-    assert 4 <= len(texts.neutral) <= 16
-    assert 1 <= len(texts.question) <= 8
-    assert all(1 <= len(text) <= 40 for text, _ in texts.texts)
-    for words in texts.rule.values():
-        assert len(words) <= 32
-        assert all(len(word) <= 24 and word == word.lower() for word in words)
+    assert 4 <= len(texts) <= 16
+    assert len(set(texts)) == len(texts)
+    assert all(1 <= len(text) <= 40 and not set("[]") & set(text) for text in texts)
+    assert "Podívám se na to." in LANGUAGES["cs"]
+    assert not {"Podívám se.", "Mrknu na to.", "Zjistím to."} & set(LANGUAGES["cs"])
+
+
+@pytest.mark.parametrize(
+    ("platform", "options", "tag"),
+    [
+        ("elevenlabs", {"model": "eleven_v3"}, "[thoughtful]"),
+        ("elevenlabs", {"model": "eleven_v4"}, "[thoughtful]"),
+        ("elevenlabs", {"model": "eleven_v4_turbo"}, "[thoughtful]"),
+        ("elevenlabs", {"model": "eleven_multilingual_v2"}, ""),
+        ("elevenlabs", {"model": "eleven_flash_v2_5"}, ""),
+        ("elevenlabs", {"model": "eleven_v3_conversational"}, ""),
+        ("elevenlabs", {}, ""),
+        ("elevenlabs", {"model": None}, ""),
+        ("google_translate", {"model": "eleven_v4_turbo"}, ""),
+        (None, {"model": "eleven_v4_turbo"}, ""),
+    ],
+)
+def test_audio_tag(platform: str | None, options: dict[str, Any], tag: str) -> None:
+    """Test only a model known to perform audio tags gets one."""
+    assert audio_tag(platform, options) == tag
+    assert spoken("Moment.", tag) == ("[thoughtful] Moment." if tag else "Moment.")
+
+
+@pytest.mark.usefixtures("elevenlabs")
+async def test_expressive_tag_with_a_tag_model(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test a model that performs audio tags gives a new, tagged set."""
+    speech.model = "eleven_multilingual_v2"
+    await _setup(hass, wallview_entry)
+    assert speech.spoken == list(CZECH)
+    plain = panel.commits[-1]["key"]
+
+    speech.model = "eleven_v4_turbo"
+    hass.states.async_set("assist_satellite.panel", "listening")
+    hass.states.async_set("assist_satellite.panel", "idle")
+    await _settle(hass)
+
+    assert panel.commits[-1]["key"] != plain
+    assert speech.spoken[len(CZECH) :] == [f"[thoughtful] {text}" for text in CZECH]
+    assert [put["text"] for put in panel.puts[len(CZECH) :]] == list(CZECH)
+    assert _state(hass, wallview_entry)["generation"]["tag"] == "[thoughtful]"
+
+
+@pytest.mark.usefixtures("elevenlabs")
+async def test_no_tag_without_the_model_option(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test ElevenLabs that names no model, as before HA 2026.12, gets no tag."""
+    await _setup(hass, wallview_entry)
+
+    assert speech.spoken == list(CZECH)
+    assert _state(hass, wallview_entry)["generation"]["tag"] == ""
+
+
+async def test_no_tag_for_another_engine(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Test another engine gets no tag, whatever its model is called."""
+    speech.model = "eleven_v4_turbo"
+    await _setup(hass, wallview_entry)
+
+    assert speech.spoken == list(CZECH)
+    assert _state(hass, wallview_entry)["generation"]["tag"] == ""
 
 
 def test_primary_subtag() -> None:
