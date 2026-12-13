@@ -971,14 +971,14 @@ impl Worker {
     fn preview(&mut self) {
         let media_playing = matches!(self.device.media.state(), crate::media::State::Playing | crate::media::State::Announcing);
         let idle = self.run.is_none()
-            && self.playback.is_none()
+            && (self.playback.is_none() || self.playback_preview)
             && !self.pipeline.announcing()
             && !self.pipeline.in_conversation()
             && !media_playing
             && !self.device.media.speaker().voice_active();
         match (idle, sounds::preview(self.device.voice.sound_set())) {
             (true, Some(preview)) => {
-                self.play_sound(preview, false);
+                self.play_sound(preview, self.playback_preview);
                 self.playback_preview = self.playback.is_some();
             }
             (true, None) => crate::log_info!("voice: the sound set preview was skipped, the set is not ready"),
