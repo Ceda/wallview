@@ -14,23 +14,21 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::fillers::{is_question, word, Bags, Filler, FillerSet, Pool, Random, Rule};
+use super::fillers::{Bag, Filler, FillerSet, Random};
 use crate::storage;
 
 const DIRECTORY: &str = "/data/wallview/voice-fillers";
 const INCOMING: &str = ".incoming";
 const MANIFEST: &str = "manifest.json";
 const RECENT: &str = "recent";
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const KEY_LENGTH: usize = 16;
 const MAX_FILES: usize = 24;
 const MIN_FILE_BYTES: usize = 6_400;
-const MAX_FILE_BYTES: usize = 32_000;
-const MAX_SET_BYTES: usize = 512 * 1024;
-const MIN_ANY: usize = 2;
+const MAX_FILE_BYTES: usize = 48_000;
+const MAX_SET_BYTES: usize = 768 * 1024;
+const MIN_FILES: usize = 4;
 const MAX_TEXT: usize = 40;
-const MAX_WORDS: usize = 32;
-const MAX_WORD: usize = 24;
 const MAX_LANGUAGE: usize = 16;
 const QUEUED_JOBS: usize = 4;
 const KEPT_PREVIOUS: usize = 2;
@@ -42,7 +40,6 @@ pub struct Put {
     key: String,
     index: usize,
     count: usize,
-    pool: Pool,
     text: String,
     audio: Vec<u8>,
 }
@@ -51,7 +48,6 @@ pub struct Commit {
     key: String,
     count: usize,
     language: String,
-    rule: Rule,
 }
 
 pub struct Pick {
@@ -63,7 +59,6 @@ pub struct Pick {
 struct Manifest {
     key: String,
     language: String,
-    rule: Rule,
     files: Vec<Entry>,
 }
 
@@ -71,7 +66,6 @@ struct Manifest {
 struct Entry {
     name: String,
     text: String,
-    pool: Pool,
     samples: usize,
     sha256: String,
 }
@@ -81,9 +75,9 @@ impl Manifest {
         let files: Vec<Value> = self
             .files
             .iter()
-            .map(|entry| json!({"name": entry.name, "text": entry.text, "pool": entry.pool.label(), "samples": entry.samples, "sha256": entry.sha256}))
+            .map(|entry| json!({"name": entry.name, "text": entry.text, "samples": entry.samples, "sha256": entry.sha256}))
             .collect();
-        json!({"protocol": PROTOCOL, "key": self.key, "language": self.language, "rule": self.rule.json(), "files": files})
+        json!({"protocol": PROTOCOL, "key": self.key, "language": self.language, "files": files})
     }
 
     fn from_json(value: &Value) -> Option<Manifest> {
@@ -95,7 +89,6 @@ impl Manifest {
             Some(Entry {
                 name: text(file, "name")?,
                 text: text(file, "text")?,
-                pool: Pool::parse(&text(file, "pool")?)?,
                 samples: usize::try_from(file.get("samples")?.as_u64()?).ok()?,
                 sha256: text(file, "sha256")?,
             })
@@ -103,7 +96,6 @@ impl Manifest {
         Some(Manifest {
             key: text(value, "key")?,
             language: text(value, "language")?,
-            rule: Rule::from_json(value.get("rule")?)?,
             files: value.get("files")?.as_array()?.iter().map(entry).collect::<Option<_>>()?,
         })
     }
@@ -116,7 +108,6 @@ pub struct Keys {
     pub key_2: String,
     pub wake_word: String,
     pub wake_word_2: String,
-    pub questions: bool,
 }
 
 impl Keys {
@@ -134,7 +125,7 @@ impl Keys {
 struct State {
     chosen: Option<Keys>,
     set: Option<Arc<FillerSet>>,
-    bags: Bags,
+    bag: Bag,
     random: Random,
     noticed: bool,
 }
@@ -143,13 +134,12 @@ pub fn valid_key(key: &str) -> bool {
     key.len() == KEY_LENGTH && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub fn parse_put(key: &str, index: i32, count: i32, pool: &str, text: &str, audio: &str) -> Result<Put, String> {
+pub fn parse_put(key: &str, index: i32, count: i32, text: &str, audio: &str) -> Result<Put, String> {
     if !valid_key(key) {
         return Err("the key is not 16 hexadecimal digits".into());
     }
     let count = usize::try_from(count).ok().filter(|count| (1..=MAX_FILES).contains(count)).ok_or_else(|| format!("the count is not 1 to {MAX_FILES}"))?;
     let index = usize::try_from(index).ok().filter(|index| *index < count).ok_or("the index is not below the count")?;
-    let pool = Pool::parse(pool).ok_or("the pool is not any or question")?;
     if !(1..=MAX_TEXT).contains(&text.chars().count()) || text.chars().any(char::is_control) {
         return Err(format!("the text is not 1 to {MAX_TEXT} characters"));
     }
@@ -161,10 +151,10 @@ pub fn parse_put(key: &str, index: i32, count: i32, pool: &str, text: &str, audi
     if !(MIN_FILE_BYTES..=MAX_FILE_BYTES).contains(&audio.len()) || !audio.len().is_multiple_of(2) {
         return Err(wrong_length());
     }
-    Ok(Put { key: key.into(), index, count, pool, text: text.into(), audio })
+    Ok(Put { key: key.into(), index, count, text: text.into(), audio })
 }
 
-pub fn parse_commit(key: &str, count: i32, language: &str, rule: &str) -> Result<Commit, String> {
+pub fn parse_commit(key: &str, count: i32, language: &str) -> Result<Commit, String> {
     if !valid_key(key) {
         return Err("the key is not 16 hexadecimal digits".into());
     }
@@ -172,15 +162,7 @@ pub fn parse_commit(key: &str, count: i32, language: &str, rule: &str) -> Result
     if language.len() > MAX_LANGUAGE || !language.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
         return Err(format!("the language is not at most {MAX_LANGUAGE} letters, digits or hyphens"));
     }
-    let mut rule = serde_json::from_str(rule).ok().as_ref().and_then(Rule::from_json).ok_or("the rule is not JSON of word lists")?;
-    let short = |list: &Vec<String>| list.len() <= MAX_WORDS && list.iter().all(|word| word.chars().count() <= MAX_WORD);
-    if ![&rule.first, &rule.second, &rule.whole].into_iter().all(short) {
-        return Err(format!("a rule list has more than {MAX_WORDS} words or a word over {MAX_WORD} characters"));
-    }
-    for known in [&mut rule.first, &mut rule.second, &mut rule.whole].into_iter().flatten() {
-        *known = word(known);
-    }
-    Ok(Commit { key: key.into(), count, language: language.into(), rule })
+    Ok(Commit { key: key.into(), count, language: language.into() })
 }
 
 fn file_name(index: usize) -> String {
@@ -234,12 +216,12 @@ fn read_set(directory: &Path, key: &str) -> Result<FillerSet, String> {
         if data.len() != entry.samples.saturating_mul(2) || !(MIN_FILE_BYTES..=MAX_FILE_BYTES).contains(&data.len()) || digest(&data) != entry.sha256 {
             return Err(format!("{} is not the stored audio", entry.name));
         }
-        files.push(Filler { text: entry.text, pool: entry.pool, samples: samples(&data) });
+        files.push(Filler { text: entry.text, samples: samples(&data) });
     }
-    if total > MAX_SET_BYTES || files.iter().filter(|file| file.pool == Pool::Any).count() < MIN_ANY {
+    if total > MAX_SET_BYTES || files.len() < MIN_FILES {
         return Err("the set is not complete".into());
     }
-    Ok(FillerSet { key: key.into(), files, rule: manifest.rule })
+    Ok(FillerSet { key: key.into(), files })
 }
 
 struct Incoming {
@@ -288,7 +270,7 @@ impl Store {
         }
         let name = file_name(put.index);
         fs::write(directory.join(&name), &put.audio).map_err(|error| format!("cannot store the file: {error}"))?;
-        let entry = Entry { name, text: put.text, pool: put.pool, samples: put.audio.len() / 2, sha256: digest(&put.audio) };
+        let entry = Entry { name, text: put.text, samples: put.audio.len() / 2, sha256: digest(&put.audio) };
         incoming.files.insert(put.index, (entry, put.audio.len()));
         Ok(())
     }
@@ -311,8 +293,8 @@ impl Store {
         if incoming.files.len() != incoming.count {
             return Err("files are missing".into());
         }
-        if incoming.files.values().filter(|(entry, _)| entry.pool == Pool::Any).count() < MIN_ANY {
-            return Err(format!("fewer than {MIN_ANY} files are in the any pool"));
+        if incoming.count < MIN_FILES {
+            return Err(format!("fewer than {MIN_FILES} files"));
         }
         let free = (self.free)(&self.directory).map_err(|error| format!("cannot read the free space: {error}"))?;
         if free < MIN_FREE_BYTES {
@@ -321,7 +303,6 @@ impl Store {
         let manifest = Manifest {
             key: commit.key.clone(),
             language: commit.language,
-            rule: commit.rule,
             files: incoming.files.values().map(|(entry, _)| entry.clone()).collect(),
         };
         let count = manifest.files.len();
@@ -372,7 +353,7 @@ impl Store {
             Ok(set) => {
                 let mut state = self.state.lock().unwrap();
                 state.set = Some(Arc::new(set));
-                state.bags = Bags::default();
+                state.bag = Bag::default();
             }
             Err(error) => {
                 crate::log_warning!("voice: removing the unusable filler set {key}: {error}");
@@ -486,7 +467,7 @@ impl Default for Fillers {
     fn default() -> Self {
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos() as u64);
         let (jobs, received) = mpsc::sync_channel(QUEUED_JOBS);
-        let state = State { chosen: None, set: None, bags: Bags::default(), random: Random::new(seed), noticed: false };
+        let state = State { chosen: None, set: None, bag: Bag::default(), random: Random::new(seed), noticed: false };
         Fillers { state: Arc::new(Mutex::new(state)), jobs, waiting: Arc::new(Mutex::new(Some(received))) }
     }
 }
@@ -541,9 +522,9 @@ impl Fillers {
         }
     }
 
-    pub fn pick(&self, wake_phrase: &str, request: &str) -> Option<Pick> {
+    pub fn pick(&self, wake_phrase: &str) -> Option<Pick> {
         let mut state = self.state.lock().unwrap();
-        let State { chosen, set, bags, random, noticed } = &mut *state;
+        let State { chosen, set, bag, random, noticed } = &mut *state;
         let keys = chosen.as_ref()?;
         let Some(set) = set.as_ref().filter(|set| keys.of(wake_phrase) == Some(set.key.as_str())) else {
             if !std::mem::replace(noticed, true) {
@@ -551,8 +532,7 @@ impl Fillers {
             }
             return None;
         };
-        let question = keys.questions && is_question(&set.rule, request);
-        let file = &set.files[bags.draw(set, question, random)?];
+        let file = &set.files[bag.draw(set, random)?];
         Some(Pick { key: set.key.clone(), text: file.text.clone(), samples: file.samples.clone() })
     }
 }
@@ -560,7 +540,6 @@ impl Fillers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voice::fillers::tests::english;
 
     const KEY: &str = "0123456789abcdef";
     const OTHER: &str = "1111111111111111";
@@ -589,27 +568,26 @@ mod tests {
 
         fn use_keys(&mut self, link: u64, key: &str, key_2: &str) -> Value {
             let (answered, answer) = mpsc::channel();
-            let keys = Keys { link, key: key.into(), key_2: key_2.into(), wake_word: "Okay Nabu".into(), wake_word_2: "Hey Jarvis".into(), questions: true };
+            let keys = Keys { link, key: key.into(), key_2: key_2.into(), wake_word: "Okay Nabu".into(), wake_word_2: "Hey Jarvis".into() };
             self.fillers.use_keys(keys, Box::new(move |result| answered.send(result).unwrap()));
             self.store.work(self.jobs.try_recv().unwrap());
             serde_json::from_slice(&answer.try_recv().unwrap().unwrap()).unwrap()
         }
 
-        fn put(&mut self, key: &str, index: i32, count: i32, pool: &str, bytes: usize) -> Result<Vec<u8>, String> {
+        fn put(&mut self, key: &str, index: i32, count: i32, bytes: usize) -> Result<Vec<u8>, String> {
             let audio = STANDARD.encode(vec![index as u8; bytes]);
-            self.store.put(parse_put(key, index, count, pool, &format!("Phrase {index}."), &audio))
+            self.store.put(parse_put(key, index, count, &format!("Phrase {index}."), &audio))
         }
 
         fn commit(&mut self, key: &str, count: i32) -> Result<Vec<u8>, String> {
-            let rule = english().json().to_string();
-            self.store.commit(parse_commit(key, count, "en", &rule))
+            self.store.commit(parse_commit(key, count, "en"))
         }
 
         fn set(&mut self, key: &str) {
-            for (index, pool) in ["any", "any", "question"].into_iter().enumerate() {
-                self.put(key, index as i32, 3, pool, MIN_FILE_BYTES).unwrap();
+            for index in 0..4 {
+                self.put(key, index, 4, MIN_FILE_BYTES).unwrap();
             }
-            self.commit(key, 3).unwrap();
+            self.commit(key, 4).unwrap();
         }
 
         fn held(&self) -> Vec<String> {
@@ -631,18 +609,17 @@ mod tests {
     fn a_pushed_set_is_stored_loaded_and_reported() {
         let mut fixture = Fixture::new("stored");
         let answer = fixture.use_keys(1, KEY, KEY);
-        assert_eq!(answer, json!({"protocol": 1, "held": [], "active": "", "max_files": 24, "min_file_bytes": 6400, "max_file_bytes": 32000, "max_set_bytes": 524288}));
-        assert!(fixture.fillers.pick("", "Turn on the light").is_none());
+        assert_eq!(answer, json!({"protocol": 2, "held": [], "active": "", "max_files": 24, "min_file_bytes": 6400, "max_file_bytes": 48000, "max_set_bytes": 786432}));
+        assert!(fixture.fillers.pick("").is_none());
         fixture.set(KEY);
         assert!(!fixture.incoming());
         let manifest = Manifest::from_json(&serde_json::from_str(&fs::read_to_string(fixture.directory.join(KEY).join(MANIFEST)).unwrap()).unwrap()).unwrap();
-        assert_eq!(manifest.files.iter().map(|entry| (entry.name.as_str(), entry.samples)).collect::<Vec<_>>(), [("01.raw", 3200), ("02.raw", 3200), ("03.raw", 3200)]);
+        assert_eq!(manifest.files.iter().map(|entry| (entry.name.as_str(), entry.samples)).collect::<Vec<_>>(), [("01.raw", 3200), ("02.raw", 3200), ("03.raw", 3200), ("04.raw", 3200)]);
         assert_eq!(manifest.files[1].sha256, digest(&[1; MIN_FILE_BYTES]));
         let answer = fixture.use_keys(2, KEY, "");
         assert_eq!((&answer["held"], &answer["active"]), (&json!([KEY]), &json!(KEY)));
-        let pick = fixture.fillers.pick("", "Turn on the light").unwrap();
+        let pick = fixture.fillers.pick("").unwrap();
         assert_eq!((pick.key.as_str(), pick.samples.len()), (KEY, 3200));
-        assert_ne!(pick.text, "Phrase 2.");
     }
 
     #[test]
@@ -650,18 +627,18 @@ mod tests {
         let mut fixture = Fixture::new("current");
         fixture.use_keys(1, KEY, OTHER);
         fixture.set(KEY);
-        assert!(fixture.fillers.pick("", "").is_some());
-        assert!(fixture.fillers.pick("Okay Nabu", "").is_some());
-        assert!(fixture.fillers.pick("Hey Jarvis", "").is_none(), "the second wake word has another voice");
-        assert!(fixture.fillers.pick("Alexa", "").is_none(), "a phrase Home Assistant has no select for");
+        assert!(fixture.fillers.pick("").is_some());
+        assert!(fixture.fillers.pick("Okay Nabu").is_some());
+        assert!(fixture.fillers.pick("Hey Jarvis").is_none(), "the second wake word has another voice");
+        assert!(fixture.fillers.pick("Alexa").is_none(), "a phrase Home Assistant has no select for");
         fixture.fillers.closed(2);
-        assert!(fixture.fillers.pick("", "").is_some());
+        assert!(fixture.fillers.pick("").is_some());
         fixture.fillers.closed(1);
-        assert!(fixture.fillers.pick("", "").is_none());
+        assert!(fixture.fillers.pick("").is_none());
         fixture.use_keys(3, OTHER, OTHER);
-        assert!(fixture.fillers.pick("", "").is_none());
+        assert!(fixture.fillers.pick("").is_none());
         fixture.use_keys(3, "", "");
-        assert!(fixture.fillers.pick("", "").is_none());
+        assert!(fixture.fillers.pick("").is_none());
     }
 
     #[test]
@@ -677,18 +654,18 @@ mod tests {
     #[test]
     fn a_new_push_replaces_one_that_was_interrupted() {
         let mut fixture = Fixture::new("interrupted");
-        for (index, count) in [(0, 3), (1, 3), (1, 2), (0, 2)] {
-            fixture.put(KEY, index, count, "any", MIN_FILE_BYTES).unwrap();
+        for (index, count) in [(0, 5), (1, 5), (2, 5), (3, 5), (1, 4), (0, 4)] {
+            fixture.put(KEY, index, count, MIN_FILE_BYTES).unwrap();
         }
-        assert_eq!(fixture.commit(KEY, 2).unwrap_err(), "files are missing");
-        for (index, count) in [(0, 3), (1, 3), (0, 3)] {
-            fixture.put(KEY, index, count, "any", MIN_FILE_BYTES).unwrap();
+        assert_eq!(fixture.commit(KEY, 4).unwrap_err(), "files are missing");
+        for (index, count) in [(0, 4), (1, 4), (2, 4), (0, 4)] {
+            fixture.put(KEY, index, count, MIN_FILE_BYTES).unwrap();
         }
-        assert_eq!(fixture.commit(KEY, 3).unwrap_err(), "files are missing");
-        for (index, count) in [(0, 3), (1, 2), (0, 2), (1, 2)] {
-            fixture.put(KEY, index, count, "any", MIN_FILE_BYTES).unwrap();
+        assert_eq!(fixture.commit(KEY, 4).unwrap_err(), "files are missing");
+        for (index, count) in [(0, 5), (1, 4), (0, 4), (1, 4), (2, 4), (3, 4)] {
+            fixture.put(KEY, index, count, MIN_FILE_BYTES).unwrap();
         }
-        fixture.commit(KEY, 2).unwrap();
+        fixture.commit(KEY, 4).unwrap();
         assert_eq!(fixture.held(), [KEY]);
     }
 
@@ -710,62 +687,86 @@ mod tests {
         let good = STANDARD.encode([0u8; MIN_FILE_BYTES]);
         let long_text = "a".repeat(MAX_TEXT + 1);
         let refused = [
-            parse_put("0123456789ABCDEF", 0, 3, "any", "a", &good),
-            parse_put("0123", 0, 3, "any", "a", &good),
-            parse_put(KEY, 3, 3, "any", "a", &good),
-            parse_put(KEY, -1, 3, "any", "a", &good),
-            parse_put(KEY, 0, 25, "any", "a", &good),
-            parse_put(KEY, 0, 3, "other", "a", &good),
-            parse_put(KEY, 0, 3, "any", "", &good),
-            parse_put(KEY, 0, 3, "any", &long_text, &good),
-            parse_put(KEY, 0, 3, "any", "a\nb", &good),
-            parse_put(KEY, 0, 3, "any", "a", "not base64!"),
-            parse_put(KEY, 0, 3, "any", "a", &STANDARD.encode([0u8; MIN_FILE_BYTES + 1])),
-            parse_put(KEY, 0, 3, "any", "a", &STANDARD.encode([0u8; MIN_FILE_BYTES - 2])),
-            parse_put(KEY, 0, 3, "any", "a", &STANDARD.encode([0u8; MAX_FILE_BYTES + 2])),
+            parse_put("0123456789ABCDEF", 0, 3, "a", &good),
+            parse_put("0123", 0, 3, "a", &good),
+            parse_put(KEY, 3, 3, "a", &good),
+            parse_put(KEY, -1, 3, "a", &good),
+            parse_put(KEY, 0, 25, "a", &good),
+            parse_put(KEY, 0, 3, "", &good),
+            parse_put(KEY, 0, 3, &long_text, &good),
+            parse_put(KEY, 0, 3, "a\nb", &good),
+            parse_put(KEY, 0, 3, "a", "not base64!"),
+            parse_put(KEY, 0, 3, "a", &STANDARD.encode([0u8; MIN_FILE_BYTES + 1])),
+            parse_put(KEY, 0, 3, "a", &STANDARD.encode([0u8; MIN_FILE_BYTES - 2])),
+            parse_put(KEY, 0, 3, "a", &STANDARD.encode([0u8; MAX_FILE_BYTES + 2])),
         ];
         for (number, put) in refused.into_iter().enumerate() {
-            fixture.put(KEY, 0, 3, "any", MIN_FILE_BYTES).unwrap();
+            fixture.put(KEY, 0, 3, MIN_FILE_BYTES).unwrap();
             assert!(fixture.store.put(put).is_err(), "{number}");
             assert!(!fixture.incoming() && fixture.store.incoming.is_none(), "{number}");
         }
         for index in 0..16 {
-            fixture.put(KEY, index, 24, "any", MAX_FILE_BYTES).unwrap();
+            fixture.put(KEY, index, 24, MAX_FILE_BYTES).unwrap();
         }
-        fixture.put(KEY, 15, 24, "any", MAX_FILE_BYTES).unwrap();
-        assert!(fixture.put(KEY, 16, 24, "any", MAX_FILE_BYTES).is_err());
+        fixture.put(KEY, 15, 24, MAX_FILE_BYTES).unwrap();
+        assert!(fixture.put(KEY, 16, 24, MAX_FILE_BYTES).is_err());
         assert!(!fixture.incoming());
+    }
+
+    #[test]
+    fn a_file_holds_up_to_one_and_a_half_seconds() {
+        let put = |bytes: usize| parse_put(KEY, 0, 4, "a", &STANDARD.encode(vec![0u8; bytes]));
+        assert!(put(48_000).is_ok());
+        assert!(put(48_002).is_err());
     }
 
     #[test]
     fn an_incomplete_set_is_not_committed() {
         let mut fixture = Fixture::new("incomplete");
-        assert!(fixture.commit(KEY, 3).is_err());
-        fixture.put(KEY, 0, 3, "any", MIN_FILE_BYTES).unwrap();
-        fixture.put(KEY, 1, 3, "any", MIN_FILE_BYTES).unwrap();
-        assert_eq!(fixture.commit(KEY, 3).unwrap_err(), "files are missing");
-        for (index, pool) in ["any", "question", "question"].into_iter().enumerate() {
-            fixture.put(KEY, index as i32, 3, pool, MIN_FILE_BYTES).unwrap();
+        assert!(fixture.commit(KEY, 4).is_err());
+        for index in 0..3 {
+            fixture.put(KEY, index, 4, MIN_FILE_BYTES).unwrap();
         }
-        assert!(fixture.commit(KEY, 3).unwrap_err().contains("any pool"));
-        fixture.put(KEY, 0, 1, "any", MIN_FILE_BYTES).unwrap();
+        assert_eq!(fixture.commit(KEY, 4).unwrap_err(), "files are missing");
+        for index in 0..3 {
+            fixture.put(KEY, index, 3, MIN_FILE_BYTES).unwrap();
+        }
+        assert_eq!(fixture.commit(KEY, 3).unwrap_err(), "fewer than 4 files");
+        fixture.put(KEY, 0, 1, MIN_FILE_BYTES).unwrap();
         assert!(fixture.commit(OTHER, 1).is_err());
         fixture.store.free = |_| Ok(MIN_FREE_BYTES - 1);
-        fixture.put(KEY, 0, 2, "any", MIN_FILE_BYTES).unwrap();
-        fixture.put(KEY, 1, 2, "any", MIN_FILE_BYTES).unwrap();
-        assert_eq!(fixture.commit(KEY, 2).unwrap_err(), "too little free space");
-        let words = |count: usize, length: usize| json!({"first": vec!["a".repeat(length); count], "second": []}).to_string();
-        assert!(parse_commit(KEY, 1, "en", &words(MAX_WORDS, MAX_WORD)).is_ok());
-        assert!(parse_commit(KEY, 1, "en", &words(MAX_WORDS + 1, 1)).is_err());
-        assert!(parse_commit(KEY, 1, "en", &words(1, MAX_WORD + 1)).is_err());
-        assert!(parse_commit(KEY, 1, "en", "words").is_err());
-        let rule = json!({"first": ["What’s"], "second": ["Is,"], "whole": ["Why?"]}).to_string();
-        let parsed = parse_commit(KEY, 1, "zh-Hant-TW", &rule).unwrap().rule;
-        assert_eq!((parsed.first, parsed.second, parsed.whole), (vec!["what's".to_string()], vec!["is".to_string()], vec!["why".to_string()]));
+        for index in 0..4 {
+            fixture.put(KEY, index, 4, MIN_FILE_BYTES).unwrap();
+        }
+        assert_eq!(fixture.commit(KEY, 4).unwrap_err(), "too little free space");
+        assert!(parse_commit(KEY, 4, "zh-Hant-TW").is_ok());
         for language in ["a".repeat(MAX_LANGUAGE + 1), "en_US".into(), "čeština".into()] {
-            assert!(parse_commit(KEY, 1, &language, &rule).is_err(), "{language}");
+            assert!(parse_commit(KEY, 4, &language).is_err(), "{language}");
         }
         assert!(fixture.held().is_empty() && !fixture.incoming());
+    }
+
+    #[test]
+    fn a_stored_manifest_has_no_pools_or_rule() {
+        let mut fixture = Fixture::new("plain");
+        fixture.set(KEY);
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(fixture.directory.join(KEY).join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(manifest["protocol"], 2);
+        assert!(manifest.get("rule").is_none());
+        assert!(manifest["files"].as_array().unwrap().iter().all(|file| file.get("pool").is_none()));
+    }
+
+    #[test]
+    fn a_protocol_1_set_is_removed_when_it_is_loaded() {
+        let mut fixture = Fixture::new("earlier");
+        fixture.set(KEY);
+        let path = fixture.directory.join(KEY).join(MANIFEST);
+        let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        manifest["protocol"] = json!(1);
+        fs::write(&path, manifest.to_string()).unwrap();
+        let answer = fixture.use_keys(1, KEY, KEY);
+        assert_eq!((&answer["held"], &answer["active"]), (&json!([]), &json!("")));
+        assert!(!fixture.directory.join(KEY).exists());
     }
 
     #[test]

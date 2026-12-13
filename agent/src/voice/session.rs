@@ -594,9 +594,9 @@ impl Worker {
         if self.run.is_none() {
             return;
         }
-        let Some(request) = self.filler.take_due(now).map(str::to_string) else {
+        if !self.filler.take_due(now) {
             return;
-        };
+        }
         let voice = &self.device.voice;
         if !voice.filler_words() || !voice.thinking_sound() {
             return self.filler.skip(Skip::Off);
@@ -604,7 +604,7 @@ impl Worker {
         let Some(playback) = self.playback.as_ref().filter(|playback| playback.preluding()) else {
             return self.filler.skip(Skip::Blocked);
         };
-        let Some(pick) = voice.fillers().pick(&self.run_wake_word, &request) else {
+        let Some(pick) = voice.fillers().pick(&self.run_wake_word) else {
             return self.filler.skip(Skip::NoSet);
         };
         playback.play_filler(pick.text, pick.key, pick.samples);
@@ -640,7 +640,7 @@ impl Worker {
                 run.mark(Stage::SttEnd, now);
                 let text = event_value(response, "text");
                 spoken = !text.trim().is_empty();
-                self.filler.stt_ended(now, text.clone());
+                self.filler.stt_ended(now);
                 run.set_stt_text(text);
             }
             EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),

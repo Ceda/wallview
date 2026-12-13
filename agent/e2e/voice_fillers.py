@@ -18,12 +18,10 @@ FILLER_TONE = 700
 ANSWER_TONE = 500
 FIRST_KEY = "0123456789abcdef"
 OTHER_KEY = "fedcba9876543210"
-RULE = {"first": ["who", "what", "when", "where", "which", "how"], "second": ["is", "are", "was", "were", "will"], "whole": ["what's"]}
-ANY = ["Moment.", "One second.", "Hold on."]
-QUESTION = "Let me check."
-FILLERS = [(text, "any", 0.5) for text in ANY] + [(QUESTION, "question", 1.0)]
+TEXTS = ["Moment.", "One second.", "Hold on.", "On it."]
+FILLERS = [(text, 0.5) for text in TEXTS[:3]] + [(TEXTS[3], 1.5)]
 LOCAL = 0.03
-SLOW = 1.3
+SLOW = 2.4
 
 failed = []
 
@@ -88,15 +86,15 @@ class Panel:
         return response
 
     async def use(self, key):
-        response = await self.call("voice_fillers_use", {"key": key, "key_2": key, "questions": True, "wake_word": "Okay Nabu", "wake_word_2": ""})
+        response = await self.call("voice_fillers_use", {"key": key, "key_2": key, "wake_word": "Okay Nabu", "wake_word_2": ""})
         return json.loads(response.response_data) if response.success else None
 
     async def push(self, key):
         results = []
-        for index, (text, pool, seconds) in enumerate(FILLERS):
+        for index, (text, seconds) in enumerate(FILLERS):
             audio = base64.b64encode(tone(FILLER_TONE, seconds)).decode()
-            results.append((await self.call("voice_fillers_put", {"key": key, "index": index, "count": len(FILLERS), "pool": pool, "text": text, "audio": audio})).success)
-        results.append((await self.call("voice_fillers_commit", {"key": key, "count": len(FILLERS), "language": "en", "rule": json.dumps(RULE)})).success)
+            results.append((await self.call("voice_fillers_put", {"key": key, "index": index, "count": len(FILLERS), "text": text, "audio": audio})).success)
+        results.append((await self.call("voice_fillers_commit", {"key": key, "count": len(FILLERS), "language": "en"})).success)
         return all(results)
 
     async def run(self, answer_after, request="Turn on the light", continued=False, follow_up=False):
@@ -159,16 +157,16 @@ async def pushed(panel):
         "the three actions are listed with their arguments",
         shapes
         == {
-            "voice_fillers_use": (SupportsResponseType.ONLY, ["key", "key_2", "questions", "wake_word", "wake_word_2"]),
-            "voice_fillers_put": (SupportsResponseType.STATUS, ["key", "index", "count", "pool", "text", "audio"]),
-            "voice_fillers_commit": (SupportsResponseType.STATUS, ["key", "count", "language", "rule"]),
+            "voice_fillers_use": (SupportsResponseType.ONLY, ["key", "key_2", "wake_word", "wake_word_2"]),
+            "voice_fillers_put": (SupportsResponseType.STATUS, ["key", "index", "count", "text", "audio"]),
+            "voice_fillers_commit": (SupportsResponseType.STATUS, ["key", "count", "language"]),
         },
     )
     wanted = [action for action in panel.actions if action.service == "esphome.wallview_voice_fillers_wanted"]
     check("the panel asks for filler words once", len(wanted) == 1 and wanted[0].is_event)
 
     answer = await panel.use(FIRST_KEY)
-    check("no set is held at first", answer == {"protocol": 1, "held": [], "active": "", "max_files": 24, "min_file_bytes": 6400, "max_file_bytes": 32000, "max_set_bytes": 524288})
+    check("no set is held at first", answer == {"protocol": 2, "held": [], "active": "", "max_files": 24, "min_file_bytes": 6400, "max_file_bytes": 48000, "max_set_bytes": 786432})
     _, record, filler, answered = await panel.run(SLOW)
     check("without a set only the thinking sound plays", outcome(record) == (None, "no_set") and filler == 0 and answered > 10)
 
@@ -178,7 +176,7 @@ async def pushed(panel):
 
     _, record, filler, answered = await panel.run(SLOW)
     text, _ = outcome(record)
-    check("a slow answer gets a filler for a command", text in ANY and record["prelude"]["filler_key"] == FIRST_KEY and record["prelude"]["filler_cut"] is False)
+    check("a slow answer gets a filler for a command", text in TEXTS and record["prelude"]["filler_key"] == FIRST_KEY and record["prelude"]["filler_cut"] is False)
     check("the filler is heard and the answer after it", filler >= 15 and answered > 10)
     timing = record["timing_ms"]
     check("the filler starts 400 ms after speech to text", 350 <= timing["filler"] - timing["stt_end"] <= 700)
@@ -188,10 +186,10 @@ async def pushed(panel):
 
     _, record, filler, answered = await panel.run(0.6, request="What is the time")
     text, _ = outcome(record)
-    check("the answer cuts a filler it overtakes", text in ANY + [QUESTION] and record["prelude"]["filler_cut"] is True and answered > 10)
+    check("the answer cuts a filler it overtakes", text in TEXTS and record["prelude"]["filler_cut"] is True and answered > 10)
 
     _, record, _, _ = await panel.run(SLOW, continued=True)
-    check("a run that asks back gets a filler", outcome(record)[0] in ANY)
+    check("a run that asks back gets a filler", outcome(record)[0] in TEXTS)
     flags, record, filler, _ = await panel.run(SLOW, follow_up=True)
     check("the follow-up run after it gets none", flags == 0 and record.get("mode") == "continue" and outcome(record) == (None, "blocked") and filler == 0)
 
@@ -215,15 +213,15 @@ async def restarted(panel):
     answer = await panel.use(FIRST_KEY)
     check("the set survived the restart", answer["held"] == [FIRST_KEY] and answer["active"] == FIRST_KEY)
     _, record, filler, _ = await panel.run(SLOW)
-    check("and plays again", outcome(record)[0] in ANY and filler >= 15)
+    check("and plays again", outcome(record)[0] in TEXTS and filler >= 15)
 
 
 async def unkeyed(panel):
     audio = base64.b64encode(tone(FILLER_TONE, 0.5)).decode()
     calls = {
-        "voice_fillers_use": {"key": FIRST_KEY, "key_2": FIRST_KEY, "questions": True, "wake_word": "", "wake_word_2": ""},
-        "voice_fillers_put": {"key": OTHER_KEY, "index": 0, "count": 1, "pool": "any", "text": ANY[0], "audio": audio},
-        "voice_fillers_commit": {"key": OTHER_KEY, "count": 1, "language": "en", "rule": json.dumps(RULE)},
+        "voice_fillers_use": {"key": FIRST_KEY, "key_2": FIRST_KEY, "wake_word": "", "wake_word_2": ""},
+        "voice_fillers_put": {"key": OTHER_KEY, "index": 0, "count": 1, "text": TEXTS[0], "audio": audio},
+        "voice_fillers_commit": {"key": OTHER_KEY, "count": 1, "language": "en"},
     }
     responses = [await panel.call(name, data) for name, data in calls.items()]
     check("without the panel's API key every action is refused", all(not response.success and "API key" in response.error_message for response in responses))
