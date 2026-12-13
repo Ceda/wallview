@@ -20,7 +20,7 @@ Mainline Linux 6.18 runs on an NSPanel Pro 86 (Gen1) with the original bootloade
 | Bluetooth RTL8723DS | `hci_uart` H5 + `btrtl` | works (vendor firmware from the panel's own `vendor` partition) |
 | Light/proximity sensor | `stk3310` | works |
 | Speaker (RK809 codec), microphones (PX30 PDM) | `rk817` codec, `rockchip_pdm` | works (playback; both PDM microphones measured with test signals, no person's speech recorded yet) |
-| Zigbee/Thread module EFR32MG21 | UART5 | Zigbee coordinator over the network (EZSP bridge in the agent, EmberZNet 9.1.1.2; used with the panel's radio for probing and flashing, no Zigbee network run through it yet); Thread RCP image tested, border router planned |
+| Zigbee/Thread module EFR32MG21 | UART5 | Zigbee coordinator over the network (EZSP bridge in the agent, EmberZNet 9.1.1.2; used with the panel's radio for probing and flashing, no Zigbee network run through it yet); Thread RCP image tested; the border router (`otbr-agent`) runs in Radio mode Thread, tested in the build VM only, so Thread is hidden in the select until the panel test |
 | Hardware watchdog | `dw_wdt` | works |
 
 | Phase | State |

@@ -122,6 +122,7 @@ PR #9 was closed because WebKit became the conservative fallback engine; its pat
 | Source | What it does | Status | Missing |
 |---|---|---|---|
 | `buildroot/external.mk`: `ENABLE_WPE_PLATFORM*` options and `WPEWEBKIT_TARGET_CONFIGURE` dependencies | Builds WPE WebKit with the WPEPlatform DRM backend. | not sent | a Buildroot option and patch; dependencies include `xkeyboard-config`, without which the browser crashed at start ([performance](performance.md)), today selected in our defconfig; Signed-off-by |
+| `buildroot/package/ot-br-posix` | Buildroot has no OpenThread Border Router package; ours builds `otbr-agent` and `ot-ctl` from a pinned commit with its submodules. | not sent | a generic package with options for the features instead of our fixed set, `DEVELOPERS` entry, `check-package`, test in `support/testing`; with `OTBR_REST` the pin links a system `libcjson` when `pkg-config` finds one in staging and its bundled cJSON otherwise (nothing selects `libcjson` today, so the bundled one is used; if a package ever selects it, the link changes without notice), so upstream needs `libcjson` as a dependency; Signed-off-by |
 | `buildroot/external.mk`: `-mno-outline-atomics` | Faster atomics on the Cortex-A35. | not for upstream: tuning for our CPU | |
 | `buildroot/board/wallview/*.fragment`, `post-build.sh`, `inittab-arm.sh` | BusyBox options and root file system changes. | not for upstream: product configuration | |
 
@@ -130,6 +131,7 @@ PR #9 was closed because WebKit became the conservative fallback engine; its pat
 | Project | Source | What it is | Status | Missing |
 |---|---|---|---|---|
 | Nabu Casa `silabs-firmware-builder` (pinned in `.github/workflows/radio-firmware.yml`) | `radio-firmware/manifests/*.yaml` | Board manifests for the panel's EFR32MG21: Zigbee coordinator, router, OpenThread RCP. The SDK patches they list are the builder's, not files of ours. | not sent | whether the builder takes third-party boards is unknown; test evidence for the router image unknown |
+| OpenThread Border Router (`ot-br-posix`, pinned in `buildroot/package/ot-br-posix`) | `buildroot/package/ot-br-posix/0001-do-not-treat-warnings-as-errors.patch` | Drops `-Werror` from the top-level compile options, which also cover the bundled OpenThread and mbedtls: with Buildroot's `-O2`, `_FORTIFY_SOURCE` and GCC 14, `mbedtls_xor()` inlined into `ctr_drbg_update_internal()` gives a false `-Warray-bounds` warning. | not for upstream: a distribution build setting; the false warning itself belongs to mbedtls and GCC | |
 
 Debian packages in the Chromium tree (`tools/build-chromium-root.sh`) are assembled without patches.
 
