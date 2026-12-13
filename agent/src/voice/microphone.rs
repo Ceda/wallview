@@ -17,9 +17,12 @@ pub const WAKE_GAIN_DB: i32 = 24;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct WakeChunk(pub Vec<u8>);
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Chunk {
-    pub wake: Vec<u8>,
+    pub wake: WakeChunk,
     pub stream: Vec<u8>,
 }
 
@@ -168,7 +171,7 @@ impl Conditioner {
         let mut chunks = Vec::new();
         while self.stream.pending.len() >= CHUNK_SAMPLES * 2 {
             let stream = self.stream.pending.drain(..CHUNK_SAMPLES * 2).collect();
-            let wake = self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect();
+            let wake = WakeChunk(self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect());
             chunks.push(Chunk { wake, stream });
         }
         chunks
@@ -233,7 +236,7 @@ mod tests {
         let second = capture(&vec![(0, 0); SAMPLE_RATE as usize]);
         let chunks = conditioner.push(&second, 0);
         assert_eq!(chunks.len(), (SAMPLE_RATE as usize - SETTLE_SAMPLES) / CHUNK_SAMPLES);
-        assert!(chunks.iter().all(|chunk| chunk.stream.len() == CHUNK_SAMPLES * 2 && chunk.wake.len() == CHUNK_SAMPLES * 2));
+        assert!(chunks.iter().all(|chunk| chunk.stream.len() == CHUNK_SAMPLES * 2 && chunk.wake.0.len() == CHUNK_SAMPLES * 2));
     }
 
     #[test]
@@ -374,15 +377,15 @@ mod tests {
         let peak = |chunk: &[u8]| mono(chunk).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap();
         let quiet = Conditioner::new().push(&tone(1000.0), 0);
         let last = quiet.last().unwrap();
-        let ratio = peak(&last.wake) as f32 / peak(&last.stream) as f32;
+        let ratio = peak(&last.wake.0) as f32 / peak(&last.stream) as f32;
         assert!((ratio - factor(WAKE_GAIN_DB)).abs() < 0.1, "{ratio}");
         let louder = Conditioner::new().push(&tone(1000.0), WAKE_GAIN_DB);
-        assert_eq!(quiet.iter().map(|chunk| &chunk.wake).collect::<Vec<_>>(), louder.iter().map(|chunk| &chunk.stream).collect::<Vec<_>>());
+        assert_eq!(quiet.iter().map(|chunk| &chunk.wake.0).collect::<Vec<_>>(), louder.iter().map(|chunk| &chunk.stream).collect::<Vec<_>>());
         let ceiling = (10f64.powf(crate::media::CEILING_DBFS / 20.0) * FULL_SCALE).round() as u16;
         let loud = Conditioner::new().push(&tone(3000.0), 0);
         assert!((2950..=3050).contains(&peak(&loud.last().unwrap().stream)));
-        let wake_peak = peak(&loud.last().unwrap().wake);
+        let wake_peak = peak(&loud.last().unwrap().wake.0);
         assert!(wake_peak <= ceiling && wake_peak + 2 >= ceiling, "{wake_peak} {ceiling}");
-        assert!(loud.iter().flat_map(|chunk| mono(&chunk.wake)).all(|sample| sample.unsigned_abs() <= ceiling));
+        assert!(loud.iter().flat_map(|chunk| mono(&chunk.wake.0)).all(|sample| sample.unsigned_abs() <= ceiling));
     }
 }
