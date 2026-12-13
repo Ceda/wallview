@@ -56,6 +56,7 @@ h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
 .chip.instant { transition: none; }
 .words { position: absolute; left: 50%; top: 354px; width: 420px; min-height: 60px; transform: translateX(-50%); display: flex; align-items: center; justify-content: center; text-align: center; color: var(--text-2); font-size: 24px; font-weight: 400; line-height: 33px; opacity: 0; transition: opacity 300ms cubic-bezier(0.4, 0, 1, 1); pointer-events: none; }
 .words.show { opacity: 1; transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.words.leaving { transition: opacity 100ms cubic-bezier(0.4, 0, 1, 1); }
 .chip svg { width: 30px; height: 30px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .badge { position: absolute; right: 12px; top: 12px; width: 36px; height: 36px; border-radius: 18px; background: rgba(15, 23, 42, 0.7); color: var(--accent); display: none; align-items: center; justify-content: center; pointer-events: none; }
 .badge svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -203,10 +204,10 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 const STRINGS = {
 	en: {
 		listening: "Listening", listening_again: "Listening again", thinking: "One moment", thinking_long: "Still working on it",
-		announcement: "Announcement", timer: "Timer finished", no_speech: "I didn't hear anything", not_understood: "Sorry, I didn't get that",
-		failed: "Something went wrong.\nTry again", unreachable: "Home\u00A0Assistant is not reachable", microphone_off: "Microphone is off",
+		announcement: "Announcement", timer: "Timer finished", no_speech: "I didn’t hear anything", not_understood: "Sorry, I didn’t get that",
+		failed: "Something went wrong.\nTry again", unreachable: "Home\u00A0Assistant unreachable", microphone_off: "Microphone is off",
 		microphone_failed: "Microphone unavailable", voice_off: "Voice assistant is off", busy: "Try again in a moment",
-		heard_1: "Turn on the kitchen light", heard_2: "And in the living room", heard_long: "What's the weather tomorrow",
+		heard_1: "Turn on the kitchen light", heard_2: "And in the living room", heard_long: "What’s the weather tomorrow",
 		date: "Saturday 6 December", clock_date: "Saturday 6 December", lights: "Lights", lights_state: "On · 60 %", blinds: "Blinds", blinds_state: "Open · 75 %",
 		media: "Media", media_state: "Paused", assistant: "Assistant", assistant_state: "Tap to talk"
 	},
@@ -244,11 +245,15 @@ const HALO = { core: 90, outer: 142, coreA: 0.18, coreMidA: 0.08, outerA: 0.09 }
 const NIGHT = { eyes: 0.4, glow: 0.3 };
 const TAP_GUARD = 150, WORDS_MS = 3000, WORDS_OUT = 300;
 const LEVEL = { wire: [-70, -10], in: [-54, -12], out: [-46, -10], shape: 1.35, lead: 50 };
-const EYE_SPRING = { w: 20, z: 0.9 };
-const SACCADE = { first: 250, dart: 160, holds: [900, 800, 1000, 850], dx: 21, lag: 16 };
-const BREATH = { amount: 0.02, period: 3600 };
+const EYE_SPRING = { w: 28, z: 0.85 };
+const SACCADE = { first: 250, dart: 190, holds: [1100, 1450, 950, 1600], targets: [21, -18, 10.5, -21], lag: 8, gap: 4.5, dip: 3.75 };
+const BREATH = { amount: 0.03, period: 3200 };
+const RISE = { y: -21, dur: 260 };
+const EXIT = { close: 120, fadeAt: 70, fade: 80, backdropAt: 120, backdrop: 150 };
+const SWAY = { dx: 6, at: 350 };
+const CHIME = { at: [0, 1033, 2066], peak: -14, decay: 300, until: 3100 };
 const BAND = { rest: 0.45, listening: 0.6, speaking: 0.3 };
-const FILLER = { at: 400, event: 20, rise: -10.5, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150, resume: 250 };
+const FILLER = { at: 400, event: 20, rise: -10.5, bob: 4.5, height: 0.08, width: 0.03, squint: 0.86, quiet: 150 };
 
 const query = new URLSearchParams(location.search);
 let seed = (parseInt(query.get("seed") ?? "1", 10) >>> 0) || 1;
@@ -360,7 +365,8 @@ let speaker = "–";
 let sleepNow = "none";
 let wokeFrom = null;
 let filler = null;
-let fillerFrozen = [0, 0];
+let frozenX = [0, 0];
+let frozenY = 0;
 let fillerPlayedLast = false;
 let fillerBlocked = false;
 let sacDir = 1;
@@ -384,7 +390,7 @@ let stateChip = null;
 let wordsUntil = 0;
 let shownEnd = null;
 let refusal = null;
-const since = { listening: 0, thinking: 0, timer: 0 };
+const since = { listening: 0, thinking: 0, timer: 0, sway: 0 };
 
 function later(ms, fn) { timers.push(setTimeout(fn, ms)); }
 function clearTimers() { timers.forEach(clearTimeout); timers = []; clearThink(); }
@@ -498,10 +504,23 @@ function showOverlay(opening) {
 	set("eyes", 1, 100, "enter", delay);
 	set("open", 1, 320, "spring", delay);
 	setGlow(opening === "sound" ? COLOR.violet : COLOR.cyan, 0.7, 320, delay);
+	set("glowA", 0.7, 260, "enter", delay);
 	return opening;
 }
+function freezeGaze(now) {
+	const glance = motionMode() === "full" ? value("glance", now) : 0;
+	const hold = value("hold", now);
+	const sway = swayX(now);
+	frozenX = [-1, 1].map((side, i) => glance * gazeX(now, side) + hold * frozenX[i] + sway);
+	frozenY = glance * saccadeDip(now) + hold * frozenY;
+	jump("glance", 0);
+	jump("sway", 0);
+	jump("hold", 1);
+}
 function resetPose(keepGlow, keep = []) {
-	const tilted = value("tilt", performance.now()) > 0.1;
+	const now = performance.now();
+	const tilted = value("tilt", now) > 0.1;
+	freezeGaze(now);
 	set("scale", 1, 240);
 	set("gx", 0, 240);
 	if (!keep.includes("gy")) set("gy", 0, 240);
@@ -514,12 +533,10 @@ function resetPose(keepGlow, keep = []) {
 	set("haloIn", 0, 200, "exit");
 	set("haloOut", 0, 200, "exit");
 	set("haloFixed", 0, 200, "exit");
-	set("glance", 0, 240);
 	set("bob", 0, 200);
-	set("sway", 0, 200);
 	set("levelH", 0, 200);
 	set("blinkOn", 0, 0);
-	set("hold", 0, 160);
+	set("hold", 0, 240);
 	set("fillerBob", 0, 200);
 	if (!keepGlow) setGlow(COLOR.cyan, 0.7, 300);
 	clearThink();
@@ -585,15 +602,14 @@ function enter(next) {
 	case "thinking": {
 		facts.phase = "thinking";
 		const now = performance.now();
-		if (prev !== "thinking") { since.thinking = now; thinkingAt = now; sacDir = 1; }
 		speaker = "thinking sound";
 		resetPose(true, ["gy"]);
 		setGlow(COLOR.blue, 0.7, 400);
 		const dip = params.gy.segs.find(seg => seg.to > 0 && seg.t0 + seg.dur > now);
-		if (dip) {
-			params.gy.segs = [dip];
-			set("gy", -21, 240, "enter", dip.t0 + dip.dur - now);
-		} else set("gy", -21, 240, "enter");
+		const riseAt = dip ? dip.t0 + dip.dur - now : 0;
+		if (dip) params.gy.segs = [dip];
+		set("gy", RISE.y, RISE.dur, "move", riseAt);
+		if (prev !== "thinking") { since.thinking = now + riseAt + span(RISE.dur); thinkingAt = now; sacDir = 1; }
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("glance", 1, 0);
@@ -622,8 +638,9 @@ function enter(next) {
 		since.timer = performance.now();
 		resetPose(true);
 		setGlow(COLOR.violet, 0.7, 400);
-		set("haloFixed", 0.3, 300, "enter");
-		set("sway", 1, 300);
+		set("haloFixed", 1, 300, "enter");
+		since.sway = since.timer + (opening ? SWAY.at : 0);
+		set("sway", 1, 300, "move", since.sway - since.timer);
 		stateChip = chipSpec("timer", "bell", TEXT2);
 		break;
 	case "error":
@@ -631,7 +648,8 @@ function enter(next) {
 		resetPose(true);
 		setGlow(COLOR.grey, 0.5, 300);
 		set("squint", 0.36, 240, "enter");
-		set("tilt", 15, 200, "enter", 140);
+		set("tilt", 15, 200, "move", motionMode() === "full" ? 90 : span(240));
+		set("gy", 9, 240);
 		set("grey", 1, 300);
 		break;
 	case "unreachable":
@@ -662,9 +680,9 @@ function enter(next) {
 	if (next !== "micoff" && next !== "voiceoff" && target("open") !== 1) set("open", 1, 200, "enter");
 	if (opening === "cut") settle();
 	if (next === "busy") {
-		const d = opening === "cut" ? span(180) : 0;
+		const d = opening === "cut" ? span(80) : 0;
 		set("squint", 0.72, 100, "enter", d);
-		set("squint", 0.82, 140, "move", d + span(100));
+		set("squint", 0.76, 140, "move", d + span(100));
 	}
 	markButtons();
 }
@@ -677,19 +695,26 @@ function leave() {
 	facts.phase = "idle";
 	state = "leaving";
 	speaker = "–";
+	const now = performance.now();
+	const mode = motionMode();
+	const closed = target("open") <= CLOSED + 0.001;
+	freezeGaze(now);
+	wordsEl.classList.add("leaving");
+	wordsEl.style.transition = mode === "static" ? "none" : "";
 	set("blinkOn", 0, 0);
-	set("open", CLOSED, 140, "exit");
-	set("eyes", 0, 100, "exit", span(140));
-	set("haloIn", 0, 140, "exit");
-	set("haloOut", 0, 140, "exit");
-	set("haloFixed", 0, 140, "exit");
-	set("glowA", 0, 140, "exit");
-	const wait = motionMode() === "static" ? 30 : 100;
+	set("tilt", 0, 100);
+	if (!closed) set("open", CLOSED, EXIT.close, "exit");
+	set("eyes", 0, EXIT.fade, "exit", closed || mode !== "full" ? 0 : EXIT.fadeAt);
+	set("haloIn", 0, EXIT.close, "exit");
+	set("haloOut", 0, EXIT.close, "exit");
+	set("haloFixed", 0, EXIT.close, "exit");
+	set("glowA", 0, EXIT.close, "exit");
+	const wait = mode === "static" ? 30 : EXIT.backdropAt;
 	if (wokeFrom) {
 		dash.classList.remove("off");
 		sleepClock.classList.remove("show");
 	}
-	set("backdrop", 0, 150, "move", wait);
+	set("backdrop", 0, EXIT.backdrop, "move", wait);
 	leaveTimer = setTimeout(() => {
 		hideNow();
 		if (!wokeFrom) return;
@@ -705,7 +730,7 @@ function leave() {
 			note("Back to " + SLEEP_NAME[back] + " 10 s after the run ended.");
 		}, Math.max(0, left));
 		note("The run woke the panel from " + SLEEP_NAME[back] + ": the dashboard shows, and the panel goes back to it 10 s after the run ended unless someone touches it.");
-	}, Math.max(span(140) + span(100), wait + span(150)) + 10);
+	}, wait + span(EXIT.backdrop) + 10);
 	markButtons();
 }
 function hideNow() {
@@ -713,8 +738,12 @@ function hideNow() {
 	state = "hidden";
 	screenEl.classList.add("hidden-overlay");
 	Object.keys(params).forEach(n => jump(n, target(n)));
-	["backdrop", "eyes", "glowA", "haloIn", "haloOut", "haloFixed"].forEach(n => jump(n, 0));
+	["backdrop", "eyes", "glowA", "haloIn", "haloOut", "haloFixed", "hold"].forEach(n => jump(n, 0));
 	jump("open", CLOSED);
+	frozenX = [0, 0];
+	frozenY = 0;
+	wordsEl.classList.remove("leaving");
+	wordsEl.style.transition = "";
 	stateChip = null;
 	refusal = null;
 	wordsUntil = 0;
@@ -799,28 +828,26 @@ function fillerWord(dur) {
 	if (fillerBlocked) { note("No filler word: this follow-up comes after a run that played one."); return; }
 	const now = performance.now();
 	const el = now - since.thinking - SACCADE.first;
-	const g = motionMode() === "full" ? value("glance", now) : 0;
-	fillerFrozen = [gazeX(now, -1) * g, gazeX(now, 1) * g];
+	freezeGaze(now);
 	if (el > 0) sacDir = -Math.sign(saccadeTarget(el)) * sacDir;
 	filler = { start: now + FILLER.event, end: now + FILLER.event + dur };
+	fillerVoice.reset(filler.start);
 	fillerPlayedLast = true;
 	speaker = "filler word; the thinking sound ducks to silence in 80 ms";
-	jump("glance", 0);
-	jump("hold", 1);
-	set("hold", 0, 160);
-	set("gy", FILLER.rise, 160);
-	set("squint", FILLER.squint, 200);
-	set("asym", 0, 200);
-	set("fillerBob", 1, 160);
+	set("hold", 0, 110, "enter");
+	set("gy", FILLER.rise, 110, "enter");
+	set("squint", FILLER.squint, 140);
+	set("asym", 0, 140);
+	set("fillerBob", 1, 80, "enter");
 	thinkTimers.push(setTimeout(() => { if (state === "thinking") speaker = "silence after the filler word"; }, FILLER.event + dur));
 	thinkTimers.push(setTimeout(() => {
 		if (state !== "thinking") return;
 		speaker = "thinking sound, back over 200 ms";
-		set("gy", -21, 300);
+		set("gy", RISE.y, 300);
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("fillerBob", 0, 200);
-		since.thinking = performance.now();
+		since.thinking = performance.now() + span(300);
 		jump("glance", 1);
 	}, FILLER.event + dur + FILLER.quiet));
 	note("Filler word " + FILLER.at + " ms after STT_END: the eyes centre and nod along with it, then go back to thinking.");
@@ -960,7 +987,7 @@ const RUNS = {
 
 function nod() {
 	if (motionMode() !== "full") return;
-	set("gy", 9, 90, "enter");
+	set("gy", 9, 90);
 	set("gy", 0, 160, "move", 90);
 }
 
@@ -1094,7 +1121,7 @@ function fromWire(raw, range) {
 function powerSum(a, b) { return 10 * Math.log10(Math.pow(10, a / 10) + Math.pow(10, b / 10)); }
 function speechEnvelope(peakDb, floorDb) {
 	let next = 0, words = [];
-	return now => {
+	const envelope = now => {
 		while (now > next) {
 			const syllables = 2 + Math.floor(rand() * 3);
 			let t0 = Math.max(next, now - 400);
@@ -1114,6 +1141,8 @@ function speechEnvelope(peakDb, floorDb) {
 		const floor = floorDb + (rand() - 0.5) * 4;
 		return a > 0.001 ? powerSum(floor, peakDb + 20 * Math.log10(a)) : floor;
 	};
+	envelope.reset = t => { next = t; words = []; };
+	return envelope;
 }
 const ROOM_DB = -52;
 const userVoice = speechEnvelope(-18, ROOM_DB);
@@ -1123,8 +1152,9 @@ const level = { inRaw: null, outRaw: null, inF: 0, outF: 0, inE: { x: 0, v: 0 },
 function sliderWire() { return Math.round(slider.value / 100 * 255); }
 function sampleLevels(now) {
 	const answering = answerPlaying && (state === "speaking" || state === "announcing");
+	const ringing = state === "timer" && now - since.timer < CHIME.until;
 	const saying = filler && state === "thinking" && now < filler.end + 64;
-	if (answering || saying) {
+	if (answering || saying || ringing) {
 		if (!level.outQ.length) level.outNext = now;
 		while (level.outNext <= now + LEVEL.lead + 32) {
 			level.outQ.push({ at: level.outNext, raw: outSource(level.outNext, answering) });
@@ -1144,8 +1174,14 @@ function sampleLevels(now) {
 		level.inRaw = null;
 	}
 }
+function chime(at) {
+	const t = at - since.timer;
+	let a = 0;
+	for (const s of CHIME.at) if (t >= s) a += Math.exp(-(t - s) / CHIME.decay) * Math.min(1, (t - s) / 10);
+	return a > 0.001 ? Math.max(-75, CHIME.peak + 20 * Math.log10(Math.min(1, a))) : -75;
+}
 function outSource(at, answering) {
-	const voice = answering ? answerVoice : at >= filler.start && at < filler.end ? fillerVoice : null;
+	const voice = answering ? answerVoice : state === "timer" ? chime : at >= filler.start && at < filler.end ? fillerVoice : null;
 	if (!voice) return null;
 	return opts.src === "speech" ? toWire(voice(at)) : opts.src === "slider" ? sliderWire() : 0;
 }
@@ -1189,31 +1225,38 @@ function blinkFactor(now, enabled) {
 	return 1;
 }
 
-function saccadeTarget(t) {
-	let at = 0, to = SACCADE.dx;
+function saccadeStep(t) {
+	let at = 0, from = 0;
 	for (let i = 0; ; i++) {
+		const to = SACCADE.targets[i % SACCADE.targets.length];
 		const hold = SACCADE.holds[i % SACCADE.holds.length];
-		if (t < at + SACCADE.dart + hold) return to;
-		at += SACCADE.dart + hold;
-		to = -to;
-	}
-}
-function saccade(t) {
-	if (t <= 0) return 0;
-	let at = 0, from = 0, to = SACCADE.dx;
-	for (let i = 0; ; i++) {
-		if (t < at + SACCADE.dart) return from + (to - from) * EASE.enter((t - at) / SACCADE.dart);
-		const hold = SACCADE.holds[i % SACCADE.holds.length];
-		if (t < at + SACCADE.dart + hold) return to;
+		if (t < at + SACCADE.dart + hold) return { from, to, p: Math.min(1, (t - at) / SACCADE.dart) };
 		at += SACCADE.dart + hold;
 		from = to;
-		to = -to;
 	}
+}
+function saccadeTarget(t) { return saccadeStep(t).to; }
+function saccade(t) {
+	if (t <= 0) return 0;
+	const s = saccadeStep(t);
+	return s.from + (s.to - s.from) * EASE.enter(s.p);
+}
+function saccadeDip(now) {
+	const t = now - since.thinking - SACCADE.first;
+	if (t <= 0) return 0;
+	const p = saccadeStep(t).p;
+	return p < 1 ? SACCADE.dip * Math.sin(Math.PI * p) : 0;
 }
 function gazeX(now, side) {
 	const t = now - since.thinking - SACCADE.first;
-	const lead = sacDir * saccade(t), trail = sacDir * saccade(t - SACCADE.lag);
-	return side * (lead - trail) >= 0 ? lead : trail;
+	const lead = sacDir * saccade(t);
+	const trail = sacDir * saccade(t - SACCADE.lag);
+	const split = Math.max(-SACCADE.gap, Math.min(SACCADE.gap, lead - trail));
+	return side * split >= 0 ? lead : lead - split;
+}
+function swayX(now) {
+	if (motionMode() !== "full" || now < since.sway) return 0;
+	return value("sway", now) * SWAY.dx * Math.sin((now - since.sway) / 1000 * 2 * Math.PI);
 }
 
 function capsule(c, x, y, w, h) {
@@ -1293,10 +1336,10 @@ function draw(now) {
 	const glowA = value("glowA", now) * value("dim", now) * eyes * (night ? NIGHT.glow : 1);
 
 	const haloIn = value("haloIn", now);
-	let halo = haloIn * (0.25 + 0.75 * inL) + value("haloOut", now) * (0.15 + 0.6 * outL) + value("haloFixed", now);
+	let halo = haloIn * (0.25 + 0.75 * inL) + value("haloOut", now) * (0.15 + 0.6 * outL) + value("haloFixed", now) * (0.2 + 0.45 * outL);
 	halo *= b * eyes;
 	if (night) halo = 0;
-	if (mode === "static") halo = Math.min(halo, haloIn * 0.4 + value("haloOut", now) * 0.3 + value("haloFixed", now));
+	if (mode === "static") halo = Math.min(halo, haloIn * 0.4 + value("haloOut", now) * 0.3 + value("haloFixed", now) * 0.3);
 	if (halo > 0.001) {
 		ctx.globalCompositeOperation = "lighter";
 		const core = ctx.createRadialGradient(CX, CY, 0, CX, CY, HALO.core);
@@ -1314,12 +1357,13 @@ function draw(now) {
 	}
 
 	const glance = full ? value("glance", now) : 0;
-	const sway = full ? value("sway", now) * 6 * Math.sin((now - since.timer) / 1000 * 2 * Math.PI) : 0;
+	const sway = swayX(now);
 	const bobAmt = value("bob", now);
 	const levelH = value("levelH", now);
 	const scale = value("scale", now);
 	const fillerBob = value("fillerBob", now);
-	const gy = value("gy", now) - (full ? 10.5 * outE * bobAmt + FILLER.bob * outE * fillerBob : 0);
+	const dip = (glance > 0.001 ? glance * saccadeDip(now) : 0) + value("hold", now) * frozenY;
+	const gy = value("gy", now) + dip - (full ? 10.5 * outE * bobAmt + FILLER.bob * outE * fillerBob : 0);
 	let heightGain = 1, widthGain = 1;
 	if (full) {
 		const breath = BREATH.amount * levelH * (1 - inE) * Math.sin((now - since.listening) / BREATH.period * 2 * Math.PI);
@@ -1343,7 +1387,7 @@ function draw(now) {
 	const hold = value("hold", now);
 	for (const side of [-1, 1]) {
 		const h = Math.max(9, EYE_H * scale * stretch * (squint - side * asym) * heightGain);
-		const x = CX + side * EYE_DX * scale + value("gx", now) + (glance > 0.001 ? glance * gazeX(now, side) : 0) + hold * fillerFrozen[(side + 1) / 2] + sway;
+		const x = CX + side * EYE_DX * scale + value("gx", now) + (glance > 0.001 ? glance * gazeX(now, side) : 0) + hold * frozenX[(side + 1) / 2] + sway;
 		const y = CY + gy;
 		ctx.save();
 		ctx.translate(x, y);
