@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::wake::detector::{Detection, Detector, Manifest, WakeWord};
+use super::Sensitivity;
 
 pub const MODEL_DIRECTORY: &str = "/usr/share/wallview/wake-words";
 pub const MAX_ACTIVE_WAKE_WORDS: usize = 2;
@@ -13,6 +14,17 @@ const HISTOGRAM_BINS: usize = 20;
 const MINUTE_SAMPLES: u64 = 16_000 * 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const MAX_INJECTED_DETECTIONS: usize = 10_000;
+const SENSITIVITY_CUTOFFS: [(&str, Cutoffs); 3] = [
+    ("okay_nabu", Cutoffs { slightly: 217, moderately: 176, very: 143 }),
+    ("hey_jarvis", Cutoffs { slightly: 247, moderately: 235, very: 212 }),
+    ("hey_mycroft", Cutoffs { slightly: 253, moderately: 242, very: 237 }),
+];
+
+struct Cutoffs {
+    slightly: u8,
+    moderately: u8,
+    very: u8,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstalledWakeWord {
@@ -41,12 +53,26 @@ pub fn installed_wake_words(directory: &Path) -> Vec<InstalledWakeWord> {
         .collect()
 }
 
-pub fn load(directory: &Path, ids: &[String]) -> (Vec<WakeWord>, Vec<String>) {
+fn sensitivity_cutoff(id: &str, sensitivity: Sensitivity) -> Option<u8> {
+    let (_, cutoffs) = SENSITIVITY_CUTOFFS.iter().find(|(model, _)| *model == id)?;
+    Some(match sensitivity {
+        Sensitivity::Slightly => cutoffs.slightly,
+        Sensitivity::Moderately => cutoffs.moderately,
+        Sensitivity::Very => cutoffs.very,
+    })
+}
+
+pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<WakeWord>, Vec<String>) {
     let mut words = Vec::new();
     let mut problems = Vec::new();
     for id in ids {
         match WakeWord::open(&directory.join(format!("{id}.json"))) {
-            Ok(word) => words.push(word),
+            Ok(mut word) => {
+                if let Some(cutoff) = sensitivity_cutoff(id, sensitivity) {
+                    word.set_cutoff(cutoff);
+                }
+                words.push(word);
+            }
             Err(problem) => problems.push(format!("{id}: {problem}")),
         }
     }
@@ -251,6 +277,15 @@ mod tests {
     const MANIFEST: &str = r#"{"type":"micro","wake_word":"Okay Nabu","model":"okay_nabu.tflite","trained_languages":["en","de"],"version":2,"micro":{"probability_cutoff":0.85,"feature_step_size":10,"sliding_window_size":5}}"#;
 
     #[test]
+    fn the_sensitivity_sets_voice_pe_cutoffs_for_known_models_only() {
+        let cutoffs = |id| Sensitivity::ALL.map(|sensitivity| sensitivity_cutoff(id, sensitivity));
+        assert_eq!(cutoffs("okay_nabu"), [Some(217), Some(176), Some(143)]);
+        assert_eq!(cutoffs("hey_jarvis"), [Some(247), Some(235), Some(212)]);
+        assert_eq!(cutoffs("hey_mycroft"), [Some(253), Some(242), Some(237)]);
+        assert_eq!(cutoffs("alexa"), [None, None, None]);
+    }
+
+    #[test]
     fn lists_only_complete_microwakeword_models() {
         let directory = scratch("installed");
         fs::write(directory.join("okay_nabu.json"), MANIFEST).unwrap();
@@ -261,7 +296,7 @@ mod tests {
         let installed = installed_wake_words(&directory);
         assert_eq!(installed, vec![InstalledWakeWord { id: "okay_nabu".into(), phrase: "Okay Nabu".into(), languages: vec!["en".into(), "de".into()] }]);
         assert!(installed_wake_words(&directory.join("absent")).is_empty());
-        let (words, problems) = load(&directory, &["okay_nabu".to_string(), "absent".to_string()]);
+        let (words, problems) = load(&directory, &["okay_nabu".to_string(), "absent".to_string()], Sensitivity::Slightly);
         assert!(words.is_empty());
         assert_eq!(problems.len(), 2);
         fs::remove_dir_all(&directory).unwrap();
@@ -274,7 +309,7 @@ mod tests {
 
     fn okay_nabu() -> Option<Vec<WakeWord>> {
         let directory = models()?;
-        let (words, problems) = load(&directory, &["okay_nabu".to_string()]);
+        let (words, problems) = load(&directory, &["okay_nabu".to_string()], Sensitivity::Slightly);
         assert!(problems.is_empty(), "{problems:?}");
         Some(words)
     }
@@ -309,7 +344,7 @@ mod tests {
         let report: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(report["input"], "file");
         assert_eq!(report["minutes"], 1);
-        assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.847);
+        assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.851);
         assert_eq!(report["models"]["okay_nabu"]["detections"], 0);
         assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([0]));
         let histogram: Vec<u64> = serde_json::from_value(report["models"]["okay_nabu"]["highest_per_minute"].clone()).unwrap();

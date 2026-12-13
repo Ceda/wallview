@@ -96,6 +96,7 @@ pub const SOUND_PRESENCE: u32 = 69;
 pub const SOUND_SENSOR: u32 = 70;
 pub const SOUND_THRESHOLD: u32 = 71;
 pub const SOUND_HOLD: u32 = 72;
+pub const WAKE_WORD_SENSITIVITY: u32 = 73;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -835,6 +836,18 @@ fn voice_entities() -> Vec<Encoded> {
             },
         ),
         encode(
+            message_type::LIST_ENTITIES_SELECT,
+            ListEntitiesSelectResponse {
+                object_id: "wake_word_sensitivity".into(),
+                key: WAKE_WORD_SENSITIVITY,
+                name: "Wake word sensitivity".into(),
+                icon: "mdi:ear-hearing".into(),
+                options: voice::Sensitivity::ALL.iter().map(|sensitivity| sensitivity.label().to_string()).collect(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
             message_type::LIST_ENTITIES_SWITCH,
             ListEntitiesSwitchResponse {
                 object_id: "speaker_tuning".into(),
@@ -972,6 +985,10 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: MICROPHONE_MUTE, state: device.voice.muted(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: WAKE_SOUND, state: device.voice.wake_sound(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: FOLLOW_UP, state: device.voice.follow_up(), ..Default::default() }),
+        encode(
+            message_type::SELECT_STATE,
+            SelectStateResponse { key: WAKE_WORD_SENSITIVITY, state: device.voice.wake_sensitivity().label().into(), missing_state: false, ..Default::default() },
+        ),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SPEAKER_TUNING, state: device.voice.speaker_tuning(), ..Default::default() }),
         encode(
             message_type::NUMBER_STATE,
@@ -1294,6 +1311,11 @@ pub fn handle_select(device: &Device, data: &[u8], keyed: bool) {
     if command.key == UPDATE_CHANNEL {
         device.update.set_channel(&command.state);
     }
+    if command.key == WAKE_WORD_SENSITIVITY {
+        if let Some(sensitivity) = voice::Sensitivity::from_label(&command.state) {
+            device.voice.set_wake_sensitivity(sensitivity);
+        }
+    }
 }
 
 fn select_setting(key: u32, state: &str) -> Option<Setting> {
@@ -1456,6 +1478,20 @@ mod tests {
         assert_eq!(mute.entity_category, EntityCategory::None as i32);
         assert_eq!(select_setting(VOICE_ASSISTANT, "Wake word"), None);
         assert_eq!(switch_setting(WAKE_SOUND, true), None);
+    }
+
+    #[test]
+    fn the_wake_word_sensitivity_is_a_config_select_with_voice_pe_options() {
+        let select = voice_entities()
+            .into_iter()
+            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SELECT)
+            .filter_map(|(_, bytes)| ListEntitiesSelectResponse::decode(bytes.as_slice()).ok())
+            .find(|entity| entity.key == WAKE_WORD_SENSITIVITY)
+            .unwrap();
+        assert_eq!((select.object_id.as_str(), select.name.as_str()), ("wake_word_sensitivity", "Wake word sensitivity"));
+        assert_eq!(select.options, ["Slightly sensitive", "Moderately sensitive", "Very sensitive"]);
+        assert_eq!(select.entity_category, EntityCategory::Config as i32);
+        assert_eq!(select_setting(WAKE_WORD_SENSITIVITY, "Very sensitive"), None);
     }
 
     #[test]
