@@ -106,6 +106,41 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sensitivity {
+    Slightly,
+    Moderately,
+    Very,
+}
+
+impl Sensitivity {
+    pub const ALL: [Sensitivity; 3] = [Sensitivity::Slightly, Sensitivity::Moderately, Sensitivity::Very];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sensitivity::Slightly => "Slightly sensitive",
+            Sensitivity::Moderately => "Moderately sensitive",
+            Sensitivity::Very => "Very sensitive",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Sensitivity> {
+        Sensitivity::ALL.into_iter().find(|sensitivity| sensitivity.label() == label)
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Sensitivity::Slightly => "slightly",
+            Sensitivity::Moderately => "moderately",
+            Sensitivity::Very => "very",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Sensitivity> {
+        Sensitivity::ALL.into_iter().find(|sensitivity| sensitivity.key() == key)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Settings {
     mode: Mode,
@@ -117,6 +152,7 @@ struct Settings {
     follow_up: bool,
     wake_words: Vec<String>,
     wake_word_mode: Option<Mode>,
+    wake_sensitivity: Sensitivity,
 }
 
 impl Default for Settings {
@@ -131,6 +167,7 @@ impl Default for Settings {
             follow_up: false,
             wake_words: vec![DEFAULT_WAKE_WORD.to_string()],
             wake_word_mode: None,
+            wake_sensitivity: Sensitivity::Slightly,
         }
     }
 }
@@ -183,6 +220,7 @@ fn parse_settings(text: &str) -> Settings {
             "follow-up" => settings.follow_up = value.trim() == "on",
             "wake-words" => settings.wake_words = clean_wake_words(value.split(',')),
             "wake-word-mode" => settings.wake_word_mode = Mode::from_key(value.trim()).filter(|mode| mode.listens_continuously()),
+            "wake-sensitivity" => settings.wake_sensitivity = Sensitivity::from_key(value.trim()).unwrap_or(Sensitivity::Slightly),
             _ => {}
         }
     }
@@ -197,7 +235,7 @@ fn parse_settings(text: &str) -> Settings {
 
 fn format_settings(settings: &Settings) -> String {
     format!(
-        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\n",
+        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\n",
         SETTINGS_VERSION,
         settings.mode.key(),
         settings.gain,
@@ -207,7 +245,8 @@ fn format_settings(settings: &Settings) -> String {
         echo_cancellation_key(settings.echo_cancellation),
         if settings.follow_up { "on" } else { "off" },
         settings.wake_words.join(","),
-        settings.wake_word_mode.map_or("", Mode::key)
+        settings.wake_word_mode.map_or("", Mode::key),
+        settings.wake_sensitivity.key()
     )
 }
 
@@ -444,6 +483,14 @@ impl Voice {
 
     pub fn wake_words(&self) -> Vec<String> {
         self.shared.settings.lock().unwrap().wake_words.clone()
+    }
+
+    pub fn wake_sensitivity(&self) -> Sensitivity {
+        self.shared.settings.lock().unwrap().wake_sensitivity
+    }
+
+    pub fn set_wake_sensitivity(&self, sensitivity: Sensitivity) {
+        self.update(|settings| settings.wake_sensitivity = sensitivity);
     }
 
     pub fn set_wake_words<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
@@ -710,6 +757,7 @@ mod tests {
                 follow_up: false,
                 wake_words: vec!["okay_nabu".to_string()],
                 wake_word_mode: None,
+                wake_sensitivity: Sensitivity::Slightly,
             }
         );
         assert_eq!(parse_settings("mode=wake-word\ngain=12\n"), Settings { mode: Mode::WakeWord, gain: 12, wake_word_mode: Some(Mode::WakeWord), ..defaults.clone() });
@@ -736,7 +784,7 @@ mod tests {
         for mode in Mode::ALL {
             for wake_word_mode in [Some(Mode::WakeWord), Some(Mode::PanelWakeWord)] {
                 let wake_words = vec!["hey_jarvis".into(), "okay_nabu".into()];
-                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode };
+                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very };
                 assert_eq!(parse_settings(&format_settings(&settings)), settings);
             }
         }
@@ -744,6 +792,25 @@ mod tests {
             let settings = Settings { echo_cancellation: preset, ..Settings::default() };
             assert_eq!(parse_settings(&format_settings(&settings)), settings);
         }
+        for wake_sensitivity in Sensitivity::ALL {
+            let settings = Settings { wake_sensitivity, ..Settings::default() };
+            assert_eq!(parse_settings(&format_settings(&settings)), settings);
+        }
+    }
+
+    #[test]
+    fn the_wake_word_sensitivity_defaults_to_slightly_sensitive() {
+        assert_eq!(parse_settings("version=2
+mode=panel-wake-word
+").wake_sensitivity, Sensitivity::Slightly);
+        assert_eq!(parse_settings("wake-sensitivity=moderately
+").wake_sensitivity, Sensitivity::Moderately);
+        assert_eq!(parse_settings("wake-sensitivity=very
+").wake_sensitivity, Sensitivity::Very);
+        assert_eq!(parse_settings("wake-sensitivity=loud
+").wake_sensitivity, Sensitivity::Slightly);
+        assert_eq!(Sensitivity::from_label("Moderately sensitive"), Some(Sensitivity::Moderately));
+        assert_eq!(Sensitivity::from_label("moderately"), None);
     }
 
     #[test]
@@ -759,7 +826,7 @@ mod tests {
             settings.choose(mode);
             assert_eq!((settings.mode, settings.wake_word_mode), (mode, Some(remembered)));
         }
-        assert!(format_settings(&Settings::default()).ends_with("\nwake-word-mode=\n"));
+        assert!(format_settings(&Settings::default()).contains("\nwake-word-mode=\n"));
     }
 
     #[test]

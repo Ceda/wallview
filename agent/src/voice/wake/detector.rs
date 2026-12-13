@@ -150,6 +150,11 @@ impl WakeWord {
         f32::from(self.smoother.cutoff) / 255.0
     }
 
+    #[allow(dead_code)]
+    pub fn set_cutoff(&mut self, cutoff: u8) {
+        self.smoother.cutoff = cutoff;
+    }
+
     fn reset(&mut self) {
         self.model.reset();
         self.model.input_mut().fill(0);

@@ -25,7 +25,7 @@ use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Meter, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
 use super::wake::detector::Detection;
-use super::{Mode, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
+use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
 
 const TICK: Duration = Duration::from_millis(50);
 const MICROPHONE_RETRY: Duration = Duration::from_secs(5);
@@ -289,7 +289,7 @@ struct Worker {
     capture_ready: bool,
     capture_mode: Mode,
     listener: Option<Listener>,
-    listener_for: Option<Vec<String>>,
+    listener_for: Option<(Vec<String>, Sensitivity)>,
     pending_wake: Option<(String, Instant)>,
     conversation_wake_word: String,
     levels: Levels,
@@ -790,10 +790,11 @@ impl Worker {
             return;
         }
         let active = self.device.voice.wake_words();
-        if self.listener_for.as_ref() == Some(&active) {
+        let sensitivity = self.device.voice.wake_sensitivity();
+        if self.listener_for.as_ref().is_some_and(|(words, chosen)| *words == active && *chosen == sensitivity) {
             return;
         }
-        self.listener_for = Some(active.clone());
+        self.listener_for = Some((active.clone(), sensitivity));
         self.listener = None;
         let directory = Path::new(listener::MODEL_DIRECTORY);
         let counter = measure::wake_count_files().map(|(counts, flag)| Counter::new(counts, flag));
@@ -801,7 +802,7 @@ impl Worker {
             Some(_) => listener::installed_wake_words(directory).into_iter().map(|word| word.id).collect(),
             None => active,
         };
-        let (words, problems) = listener::load(directory, &ids);
+        let (words, problems) = listener::load(directory, &ids, sensitivity);
         for problem in problems {
             crate::log_warning!("voice: cannot load the wake word {problem}");
         }
