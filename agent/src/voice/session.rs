@@ -22,7 +22,7 @@ use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
-use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
+use super::microphone::{Chunk, Meter, Suppression, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -296,6 +296,7 @@ struct Worker {
     capture_mode: Mode,
     listener: Option<Listener>,
     listener_for: Option<(Vec<String>, Sensitivity)>,
+    wake_suppression: Suppression,
     pending_wake: Option<(String, Instant)>,
     conversation_wake_word: String,
     levels: Levels,
@@ -345,6 +346,7 @@ impl Worker {
             capture_mode: Mode::Off,
             listener: None,
             listener_for: None,
+            wake_suppression: Suppression::default(),
             pending_wake: None,
             conversation_wake_word: String::new(),
             levels: Levels::new(),
@@ -787,6 +789,11 @@ impl Worker {
     }
 
     fn manage_listener(&mut self, mode: Mode) {
+        self.choose_listener(mode);
+        self.wake_suppression.store(self.listener.as_ref().is_some_and(Listener::suppresses_noise), Ordering::SeqCst);
+    }
+
+    fn choose_listener(&mut self, mode: Mode) {
         if mode != Mode::PanelWakeWord {
             self.listener = None;
             self.listener_for = None;
@@ -1178,7 +1185,7 @@ impl Worker {
             }
         });
         let echo_cancellation = voice.echo_cancellation();
-        let listening = self.listener.is_some();
+        let listening = self.listener.is_some().then(|| self.wake_suppression.clone());
         let injection = capture_injection(mode, self.pipeline.wants_microphone(), self.listener.is_some());
         let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, listening, injection, meter, deliver, ended));
         match opened {

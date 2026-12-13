@@ -7,6 +7,7 @@ mod measure;
 mod microphone;
 mod pipeline;
 mod session;
+mod suppressor;
 mod wake;
 
 use std::fs;

@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::aec::Preset;
 use super::echo::{self, Echo, EchoPath, SharedLoopback};
+use super::suppressor::Suppressor;
 use crate::media::{Biquad, Limiter};
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -26,6 +27,7 @@ const WAKE_REPORT_SAMPLES: usize = 60 * SAMPLE_RATE as usize;
 const WAKE_FADE_SAMPLES: usize = 128;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
+pub type Suppression = Arc<AtomicBool>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct WakeChunk(pub Vec<u8>);
@@ -218,6 +220,8 @@ pub struct Conditioner {
     deferred: bool,
     stream_factor: f32,
     reattachable: bool,
+    suppression: Option<(Suppression, Suppressor)>,
+    suppressing: bool,
     meter: Option<Meter>,
     metered_sum: f64,
     metered_samples: usize,
@@ -285,6 +289,8 @@ impl Conditioner {
             deferred: false,
             stream_factor: 1.0,
             reattachable: false,
+            suppression: None,
+            suppressing: false,
             meter: None,
             metered_sum: 0.0,
             metered_samples: 0,
@@ -293,6 +299,39 @@ impl Conditioner {
 
     pub fn metered(self, meter: Meter) -> Self {
         Conditioner { meter: Some(meter), ..self }
+    }
+
+    pub fn suppressing(self, wanted: Option<Suppression>) -> Self {
+        Conditioner { suppression: wanted.map(|flag| (flag, Suppressor::new())), ..self }
+    }
+
+    fn follow_suppression(&mut self, wake_factor: f32) {
+        let Some((flag, suppressor)) = &mut self.suppression else {
+            return;
+        };
+        let wanted = flag.load(Ordering::SeqCst);
+        if wanted == self.suppressing {
+            return;
+        }
+        self.suppressing = wanted;
+        if !wanted {
+            for &sample in suppressor.pending() {
+                self.wake.emit(f64::from(sample) * FULL_SCALE, wake_factor);
+            }
+        }
+        suppressor.reset();
+    }
+
+    fn suppress_wake(&mut self, filtered: f64, factor: f32) {
+        let suppressor = self.suppression.as_mut().filter(|_| self.suppressing).map(|(_, suppressor)| suppressor);
+        let Some(suppressor) = suppressor else {
+            return self.wake.emit(filtered, factor);
+        };
+        if let Some(block) = suppressor.run((filtered / FULL_SCALE) as f32) {
+            for &sample in block {
+                self.wake.emit(f64::from(sample) * FULL_SCALE, factor);
+            }
+        }
     }
 
     fn measure(&mut self, output: f64) {
@@ -315,7 +354,7 @@ impl Conditioner {
     fn emit(&mut self, output: f32, stream_factor: f32, wake_factor: f32) {
         let filtered = filter(&mut self.output_high_pass, output);
         self.stream.emit(filtered, stream_factor);
-        self.wake.emit(filtered, wake_factor);
+        self.suppress_wake(filtered, wake_factor);
     }
 
     pub fn with_echo(echo: EchoPath) -> Self {
@@ -381,6 +420,7 @@ impl Conditioner {
         let wake_factor = factor(WAKE_GAIN_DB);
         let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
         let cancelled = self.cancelled_stream();
+        self.follow_suppression(wake_factor);
         self.partial.extend_from_slice(interleaved);
         let whole = self.partial.len() / frame_bytes * frame_bytes;
         let frames: Vec<u8> = self.partial.drain(..whole).collect();
@@ -491,7 +531,7 @@ impl Conditioner {
         for sample in heard {
             let blended = self.join.blend(sample);
             let filtered = filter(&mut self.wake_high_pass, blended);
-            self.wake.emit(filtered, wake_factor);
+            self.suppress_wake(filtered, wake_factor);
         }
     }
 
@@ -1406,5 +1446,126 @@ mod tests {
         assert!(Conditioner::wired(Wiring::Wake { stream: None }, None).wants_reference());
         assert!(!Conditioner::wired(Wiring::Wake { stream: None }, reference()).wants_reference());
         assert!(!Conditioner::wired(Wiring::Wake { stream: balanced }, None).wants_reference());
+    }
+
+    fn speech_like(seconds: usize) -> Vec<(i16, i16)> {
+        let mut state = 99u32;
+        (0..SAMPLE_RATE as usize * seconds)
+            .map(|index| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let floor = f64::from((state >> 16) as u16 as i16) / 128.0;
+                let burst = if (seconds - 2..seconds - 1).contains(&(index / SAMPLE_RATE as usize)) { 3000.0 * (index as f64 * 0.21).sin() } else { 0.0 };
+                ((floor + burst) as i16, 0)
+            })
+            .collect()
+    }
+
+    fn suppressed(on: bool) -> (Conditioner, Suppression) {
+        let flag = Suppression::new(AtomicBool::new(on));
+        (Conditioner::new().suppressing(Some(flag.clone())), flag)
+    }
+
+    fn per_chunk(chunks: &[Chunk], pick: impl Fn(&Chunk) -> &[u8]) -> Vec<Vec<u8>> {
+        chunks.iter().map(|chunk| pick(chunk).to_vec()).filter(|bytes| !bytes.is_empty()).collect()
+    }
+
+    #[test]
+    fn the_noise_suppressor_leaves_the_stream_to_home_assistant_unchanged() {
+        let data = capture(&speech_like(4));
+        for gain in [0, 12, 30] {
+            let plain = Conditioner::new().push(&data, gain);
+            let (mut conditioner, _) = suppressed(true);
+            let heard = conditioner.push(&data, gain);
+            assert!(!per_chunk(&plain, |chunk| &chunk.stream).is_empty());
+            assert_eq!(per_chunk(&heard, |chunk| &chunk.stream), per_chunk(&plain, |chunk| &chunk.stream));
+            assert_ne!(per_chunk(&heard, |chunk| &chunk.wake.0), per_chunk(&plain, |chunk| &chunk.wake.0));
+        }
+    }
+
+    #[test]
+    fn the_stream_stays_unchanged_with_the_linear_wake_path_too() {
+        let scene = scene(PERIODS, PLAYING);
+        let (plain_loopback, suppressed_loopback) = (SharedLoopback::default(), SharedLoopback::default());
+        let plain = run(&mut linear_wake(&plain_loopback), &scene, &plain_loopback, 12);
+        let flag = Suppression::new(AtomicBool::new(true));
+        let with = run(&mut linear_wake(&suppressed_loopback).suppressing(Some(flag)), &scene, &suppressed_loopback, 12);
+        assert!(!stream_bytes(&plain).is_empty());
+        assert_eq!(stream_bytes(&with), stream_bytes(&plain));
+        assert_ne!(wake_bytes(&with), wake_bytes(&plain));
+    }
+
+    #[test]
+    fn a_wake_word_that_is_not_listed_keeps_the_wake_path_byte_for_byte() {
+        let data = capture(&speech_like(4));
+        let plain = Conditioner::new().push(&data, 12);
+        let (mut conditioner, _) = suppressed(false);
+        assert_eq!(conditioner.push(&data, 12), plain);
+        let scene = scene(PERIODS, PLAYING);
+        let (first, second) = (SharedLoopback::default(), SharedLoopback::default());
+        let linear = run(&mut linear_wake(&first), &scene, &first, 12);
+        let flag = Suppression::new(AtomicBool::new(false));
+        let bypassed = run(&mut linear_wake(&second).suppressing(Some(flag)), &scene, &second, 12);
+        assert_eq!(bypassed, linear);
+    }
+
+    #[test]
+    fn the_noise_suppressor_keeps_its_state_between_reads() {
+        let data = capture(&speech_like(4));
+        let (mut whole, _) = suppressed(true);
+        let expected = vec![whole.push(&data, 12)];
+        assert!(!wake_bytes(&expected).is_empty());
+        for piece_size in [1000, 4099, 65_536] {
+            let (mut split, _) = suppressed(true);
+            let parts: Vec<Vec<Chunk>> = data.chunks(piece_size).map(|piece| split.push(piece, 12)).collect();
+            assert!(wake_bytes(&parts) == wake_bytes(&expected), "wake {piece_size}");
+            assert!(stream_bytes(&parts) == stream_bytes(&expected), "stream {piece_size}");
+        }
+    }
+
+    #[test]
+    fn switching_the_flag_restarts_the_suppressor() {
+        let data = capture(&speech_like(8));
+        let second = SAMPLE_RATE as usize * CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        let (mut toggled, flag) = suppressed(true);
+        toggled.push(&data[..3 * second], 12);
+        flag.store(false, Ordering::SeqCst);
+        toggled.push(&data[3 * second..5 * second], 12);
+        flag.store(true, Ordering::SeqCst);
+        let after = toggled.push(&data[5 * second..], 12);
+        let (mut late, late_flag) = suppressed(false);
+        late.push(&data[..5 * second], 12);
+        late_flag.store(true, Ordering::SeqCst);
+        let expected = wake_bytes(&[late.push(&data[5 * second..], 12)]);
+        assert!(!expected.is_empty());
+        assert!(wake_bytes(&[after]) == expected);
+    }
+
+    #[test]
+    fn the_noise_suppressor_survives_silence_and_full_scale() {
+        let mut frames = vec![(0i16, 0i16); SAMPLE_RATE as usize];
+        frames.extend((0..SAMPLE_RATE as usize).map(|index| (if index % 2 == 0 { i16::MAX } else { i16::MIN }, 0)));
+        frames.extend((0..SAMPLE_RATE as usize).map(|index| (if (index / 40) % 2 == 0 { i16::MAX } else { i16::MIN }, 0)));
+        frames.extend(vec![(0i16, 0i16); SAMPLE_RATE as usize]);
+        let (mut conditioner, _) = suppressed(true);
+        let chunks = conditioner.push(&capture(&frames), 30);
+        let wake = mono(&wake_bytes(&[chunks]));
+        assert!(wake.len() > SAMPLE_RATE as usize * 3);
+        assert!(wake[..SAMPLE_RATE as usize / 2].iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    #[ignore = "needs WALLVIEW_REPLAY_INPUT and WALLVIEW_REPLAY_OUTPUT"]
+    fn writes_the_wake_path_of_a_recording() {
+        let (Some(input), Some(output)) = (std::env::var_os("WALLVIEW_REPLAY_INPUT"), std::env::var_os("WALLVIEW_REPLAY_OUTPUT")) else {
+            return;
+        };
+        let suppress = std::env::var_os("WALLVIEW_REPLAY_SUPPRESS").is_some_and(|value| value == "1");
+        let recording = std::fs::read(input).unwrap();
+        let mut conditioner = Conditioner::new().suppressing(suppress.then(|| Suppression::new(AtomicBool::new(true))));
+        let mut wake = vec![0u8; SETTLE_SAMPLES * 2];
+        for piece in recording.chunks(CHUNK_SAMPLES * CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES) {
+            wake.extend(conditioner.push(piece, 0).into_iter().flat_map(|chunk| chunk.wake.0));
+        }
+        std::fs::write(output, wake).unwrap();
     }
 }
