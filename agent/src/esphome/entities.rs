@@ -97,6 +97,9 @@ pub const SOUND_SENSOR: u32 = 70;
 pub const SOUND_THRESHOLD: u32 = 71;
 pub const SOUND_HOLD: u32 = 72;
 pub const WAKE_WORD_SENSITIVITY: u32 = 73;
+pub const ZIGBEE_NETWORK: u32 = 74;
+pub const JOIN_ZIGBEE_NETWORK: u32 = 75;
+pub const LEAVE_ZIGBEE_NETWORK: u32 = 76;
 pub const SOUND_SET: u32 = 77;
 
 const MEDIA_PAUSE: u32 = 1;
@@ -1182,6 +1185,29 @@ fn radio_entities() -> Vec<Encoded> {
         ),
         text_sensor("radio_last_error", RADIO_LAST_ERROR, "Radio last error", "mdi:alert-circle-outline"),
         text_sensor("radio_running_firmware", RADIO_RUNNING_FIRMWARE, "Radio running firmware", "mdi:chip"),
+        text_sensor("zigbee_network", ZIGBEE_NETWORK, "Zigbee network", "mdi:zigbee"),
+        encode(
+            message_type::LIST_ENTITIES_BUTTON,
+            ListEntitiesButtonResponse {
+                object_id: "join_zigbee_network".into(),
+                key: JOIN_ZIGBEE_NETWORK,
+                name: "Join Zigbee network".into(),
+                icon: "mdi:lan-connect".into(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
+        encode(
+            message_type::LIST_ENTITIES_BUTTON,
+            ListEntitiesButtonResponse {
+                object_id: "leave_zigbee_network".into(),
+                key: LEAVE_ZIGBEE_NETWORK,
+                name: "Leave Zigbee network".into(),
+                icon: "mdi:lan-disconnect".into(),
+                entity_category: EntityCategory::Config as i32,
+                ..Default::default()
+            },
+        ),
     ]
 }
 
@@ -1217,6 +1243,7 @@ pub fn radio_states(device: &Device) -> Vec<Encoded> {
         ),
         text(RADIO_LAST_ERROR, radio.last_error()),
         text(RADIO_RUNNING_FIRMWARE, radio.running()),
+        text(ZIGBEE_NETWORK, radio.zigbee_network()),
         encode(
             message_type::BINARY_SENSOR_STATE,
             BinarySensorStateResponse {
@@ -1308,6 +1335,8 @@ pub fn handle_button(device: &Device, data: &[u8]) {
         CHECK_FOR_UPDATES => device.update.check_now(true),
         PREVIOUS_VERSION => device.update.previous_version(),
         APPLY_RADIO_MODE => device.radio.apply(),
+        JOIN_ZIGBEE_NETWORK => device.radio.join_network(),
+        LEAVE_ZIGBEE_NETWORK => device.radio.leave_network(),
         _ => {}
     }
 }
@@ -1580,6 +1609,23 @@ mod tests {
         assert_eq!(screensaver_change(true, screensaver::delay_from(f32::NAN).map(Change::Delay)), Err("a delay that is not a number"));
         assert_eq!(screensaver::Mode::from_label("Photos"), None);
         assert_eq!(screensaver::Mode::from_label("Black").map(Change::Mode), Some(Change::Mode(screensaver::Mode::Black)));
+    }
+
+    #[test]
+    fn the_zigbee_router_entities_are_appended_after_the_highest_key() {
+        let entities = radio_entities();
+        let buttons: Vec<ListEntitiesButtonResponse> =
+            entities.iter().filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_BUTTON).map(|(_, bytes)| ListEntitiesButtonResponse::decode(bytes.as_slice()).unwrap()).collect();
+        let button = |object_id: &str| buttons.iter().find(|button| button.object_id == object_id).unwrap();
+        assert_eq!((button("join_zigbee_network").key, button("join_zigbee_network").name.as_str()), (JOIN_ZIGBEE_NETWORK, "Join Zigbee network"));
+        assert_eq!((button("leave_zigbee_network").key, button("leave_zigbee_network").name.as_str()), (LEAVE_ZIGBEE_NETWORK, "Leave Zigbee network"));
+        assert!(buttons.iter().filter(|button| button.object_id.ends_with("zigbee_network")).all(|button| button.entity_category == EntityCategory::Config as i32));
+        let sensors: Vec<ListEntitiesTextSensorResponse> =
+            entities.iter().filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_TEXT_SENSOR).map(|(_, bytes)| ListEntitiesTextSensorResponse::decode(bytes.as_slice()).unwrap()).collect();
+        let network = sensors.iter().find(|sensor| sensor.object_id == "zigbee_network").unwrap();
+        assert_eq!((network.key, network.name.as_str()), (ZIGBEE_NETWORK, "Zigbee network"));
+        assert_eq!([ZIGBEE_NETWORK, JOIN_ZIGBEE_NETWORK, LEAVE_ZIGBEE_NETWORK], [74, 75, 76]);
+        assert_eq!(ZIGBEE_NETWORK, WAKE_WORD_SENSITIVITY + 1);
     }
 
     #[test]

@@ -48,6 +48,7 @@ const HOLD_LIMIT: Duration = Duration::from_secs(900);
 const ROUTER_PROVEN: bool = false;
 const THREAD_PROVEN: bool = false;
 const THREAD_PREVIEW_FILE: &str = "/data/wallview/radio-thread-preview";
+const ROUTER_PREVIEW_FILE: &str = "/data/wallview/radio-router-preview";
 const MARKER_PROBES: usize = 3;
 const MARKER_PROBE_GAP: Duration = Duration::from_secs(10);
 const REPROBES: usize = 3;
@@ -243,6 +244,7 @@ enum BridgeKind {
 enum Service {
     Bridge(BridgeKind),
     BorderRouter,
+    Router,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -277,6 +279,10 @@ struct State {
     probe_after_upload: bool,
     probing: bool,
     border_router: BorderRouterState,
+    router: router::Network,
+    router_up: bool,
+    router_request: Option<router::Request>,
+    leave_failure: String,
 }
 
 pub struct UpdateReport {
@@ -301,12 +307,30 @@ fn ready_for(state: &State, mode: Mode) -> bool {
     !(state.marker.is_some() && mode.needs().is_some()) && fits(mode, state.running.as_ref())
 }
 
+fn router_status(state: &State) -> String {
+    if !state.leave_failure.is_empty() {
+        state.leave_failure.clone()
+    } else if !state.router_up || !state.router.known() {
+        "Reading the Zigbee network state".into()
+    } else if state.router.joined() {
+        "Ready".into()
+    } else {
+        "Not joined: open Permit join in ZHA, then press Join Zigbee network".into()
+    }
+}
+
 fn thread_open() -> bool {
     THREAD_PROVEN || Path::new(THREAD_PREVIEW_FILE).exists()
 }
 
-fn stored_mode(text: Option<&str>, thread_open: bool) -> Mode {
-    text.and_then(|text| Mode::from_id(text.trim())).filter(|mode| *mode != Mode::Thread || thread_open).unwrap_or(Mode::Off)
+fn router_open() -> bool {
+    ROUTER_PROVEN || Path::new(ROUTER_PREVIEW_FILE).exists()
+}
+
+fn stored_mode(text: Option<&str>, thread_open: bool, router_open: bool) -> Mode {
+    text.and_then(|text| Mode::from_id(text.trim()))
+        .filter(|mode| (*mode != Mode::Thread || thread_open) && (*mode != Mode::ZigbeeRouter || router_open))
+        .unwrap_or(Mode::Off)
 }
 
 #[derive(Clone)]
@@ -319,12 +343,14 @@ pub struct Radio {
     images: Arc<Vec<Image>>,
     update: Update,
     thread_open: bool,
+    router_open: bool,
 }
 
 impl Radio {
     pub fn load(update: Update) -> Self {
         let thread_open = thread_open();
-        let mode = stored_mode(fs::read_to_string(MODE_FILE).ok().as_deref(), thread_open);
+        let router_open = router_open();
+        let mode = stored_mode(fs::read_to_string(MODE_FILE).ok().as_deref(), thread_open, router_open);
         let (images, problems) = images::load(&images::directory());
         for problem in problems {
             crate::log_warning!("radio image: {problem}");
@@ -341,6 +367,7 @@ impl Radio {
             images: Arc::new(images),
             update,
             thread_open,
+            router_open,
         }
     }
 
@@ -370,7 +397,7 @@ impl Radio {
             .into_iter()
             .filter(|mode| match mode {
                 Mode::Off | Mode::ZigbeeCoordinator => true,
-                Mode::ZigbeeRouter => ROUTER_PROVEN && self.image(Firmware::ZigbeeRouter).is_some(),
+                Mode::ZigbeeRouter => self.router_open && self.image(Firmware::ZigbeeRouter).is_some(),
                 Mode::Thread => {
                     self.thread_open && Path::new(&border_router::program()).exists() && self.image(Firmware::OpenThreadRcp).is_some()
                 }
@@ -383,7 +410,8 @@ impl Radio {
     }
 
     fn store_mode(&self, mode: Mode) {
-        let mode = if mode == Mode::Thread && !self.thread_open { Mode::Off } else { mode };
+        let closed = (mode == Mode::Thread && !self.thread_open) || (mode == Mode::ZigbeeRouter && !self.router_open);
+        let mode = if closed { Mode::Off } else { mode };
         let _store = self.store.lock().unwrap();
         if self.mode() == mode {
             return;
@@ -395,7 +423,32 @@ impl Radio {
             return;
         }
         *self.mode.lock().unwrap() = mode;
+        self.state().leave_failure.clear();
         self.changed();
+    }
+
+    fn settle(&self, mut state: MutexGuard<'_, State>, mode: Mode) {
+        let leaves = self.mode() == Mode::ZigbeeRouter
+            && mode == Mode::Off
+            && state.running.as_ref().and_then(Running::firmware) == Some(Firmware::ZigbeeRouter);
+        if !leaves {
+            state.pending = None;
+            drop(state);
+            self.store_mode(mode);
+            return;
+        }
+        match self.router_refusal(&state) {
+            Some(refusal) => {
+                state.leave_failure = refusal.clone();
+                state.last_error = refusal;
+            }
+            None => {
+                state.pending = None;
+                state.leave_failure.clear();
+                state.last_error.clear();
+                state.router_request = Some(router::Request::Leave(Some(mode)));
+            }
+        }
     }
 
     pub fn select(&self, mode: Mode) {
@@ -406,9 +459,7 @@ impl Radio {
             return;
         }
         if ready_for(&state, mode) {
-            state.pending = None;
-            drop(state);
-            self.store_mode(mode);
+            self.settle(state, mode);
         } else {
             state.pending = Some((mode, Instant::now()));
         }
@@ -423,7 +474,13 @@ impl Radio {
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
         let resume = state
             .marker_firmware
-            .filter(|firmware| state.pending.is_none() && target.needs().is_none() && state.marker.is_some() && (*firmware != Firmware::OpenThreadRcp || self.thread_open));
+            .filter(|firmware| {
+            state.pending.is_none()
+                && target.needs().is_none()
+                && state.marker.is_some()
+                && (*firmware != Firmware::OpenThreadRcp || self.thread_open)
+                && (*firmware != Firmware::ZigbeeRouter || self.router_open)
+        });
         if let Some(firmware) = resume {
             if self.client_connected() {
                 state.last_error = HOST_CONNECTED.into();
@@ -434,16 +491,14 @@ impl Radio {
             self.changed();
             return;
         }
-        if target == Mode::Thread && !self.thread_open {
+        if (target == Mode::Thread && !self.thread_open) || (target == Mode::ZigbeeRouter && !self.router_open) {
             drop(state);
             self.changed();
             return;
         }
         let in_bootloader = matches!(state.running, Some(Running::Bootloader(_)));
         if target.needs().is_none() || (ready_for(&state, target) && !in_bootloader) {
-            state.pending = None;
-            drop(state);
-            self.store_mode(target);
+            self.settle(state, target);
         } else if self.client_connected() {
             state.last_error = HOST_CONNECTED.into();
         } else {
@@ -511,7 +566,7 @@ impl Radio {
                 mode.label()
             );
         }
-        if state.marker == Some(Mode::Thread) && !self.thread_open {
+        if (state.marker == Some(Mode::Thread) && !self.thread_open) || (state.marker == Some(Mode::ZigbeeRouter) && !self.router_open) {
             return "A radio flash did not finish: choose Zigbee coordinator and press Apply radio mode.".into();
         }
         if let Some(mode) = state.marker {
@@ -531,6 +586,7 @@ impl Radio {
                 BorderRouterState::Failed(error) if error == border_router::STRANGER => error.clone(),
                 BorderRouterState::Failed(error) => format!("The Thread border router stopped ({error}); starting it again"),
             },
+            Some(_) if ready_for(&state, self.mode()) && self.mode() == Mode::ZigbeeRouter => router_status(&state),
             Some(_) if ready_for(&state, self.mode()) => "Ready".into(),
             Some(_) => "The radio firmware does not match the mode: press Apply radio mode.".into(),
             None => "Unknown".into(),
@@ -588,10 +644,16 @@ impl Radio {
         !(state.busy || state.job.is_some() || state.reprobe) && self.mode() == Mode::Thread && state.marker.is_none() && rcp
     }
 
+    fn runs_router(&self, state: &State) -> bool {
+        let router = state.running.as_ref().and_then(Running::firmware) == Some(Firmware::ZigbeeRouter);
+        !(state.busy || state.job.is_some() || state.reprobe) && self.mode() == Mode::ZigbeeRouter && state.marker.is_none() && router
+    }
+
     fn service(&self, state: &State) -> Option<Service> {
         match self.bridge_kind(state) {
             Some(kind) => Some(Service::Bridge(kind)),
-            None => self.runs_border_router(state).then_some(Service::BorderRouter),
+            None if self.runs_border_router(state) => Some(Service::BorderRouter),
+            None => self.runs_router(state).then_some(Service::Router),
         }
     }
 
@@ -619,6 +681,132 @@ impl Radio {
         drop(state);
         self.changed();
         result
+    }
+
+    fn keep_router(&self) -> bool {
+        let state = self.state();
+        self.service(&state) == Some(Service::Router)
+    }
+
+    fn set_router_up(&self, up: bool) {
+        let mut state = self.state();
+        state.router_up = up;
+        if !up {
+            state.router = router::Network::default();
+            if state.router_request.take().is_some() {
+                state.leave_failure.clear();
+                state.last_error = "The Zigbee router service stopped before it could run the request.".into();
+            }
+        }
+        drop(state);
+        self.changed();
+    }
+
+    fn set_router_network(&self, network: &router::Network) {
+        let mut state = self.state();
+        if state.router != *network {
+            state.router = network.clone();
+            drop(state);
+            self.changed();
+        }
+    }
+
+    fn take_router_request(&self) -> Option<router::Request> {
+        self.state().router_request.take()
+    }
+
+    fn leave_requested(&self) -> bool {
+        matches!(self.state().router_request, Some(router::Request::Leave(_)))
+    }
+
+    fn router_refusal(&self, state: &State) -> Option<String> {
+        if self.mode() != Mode::ZigbeeRouter {
+            return Some("Join and Leave work only in Zigbee router mode.".into());
+        }
+        if state.busy || state.job.is_some() {
+            return Some("A radio flash is running: try again when it has finished.".into());
+        }
+        if !state.router_up {
+            return Some("The Zigbee router service is not running: try again in a moment.".into());
+        }
+        if state.router_request.is_some() || state.router.busy() {
+            return Some("A Zigbee network request is already running.".into());
+        }
+        None
+    }
+
+    fn request_router(&self, request: router::Request) {
+        let mut state = self.state();
+        let refusal = self.router_refusal(&state).or_else(|| {
+            (request == router::Request::Join && state.router.joined()).then(|| "The router is already on a Zigbee network: leave it first.".to_string())
+        });
+        match refusal {
+            Some(refusal) => state.last_error = refusal,
+            None => {
+                state.last_error.clear();
+                state.leave_failure.clear();
+                state.router_request = Some(request);
+            }
+        }
+        drop(state);
+        self.changed();
+    }
+
+    pub fn join_network(&self) {
+        self.request_router(router::Request::Join);
+    }
+
+    pub fn leave_network(&self) {
+        self.request_router(router::Request::Leave(None));
+    }
+
+    pub fn zigbee_network(&self) -> String {
+        if self.mode() == Mode::ZigbeeRouter {
+            self.state().router.text()
+        } else {
+            String::new()
+        }
+    }
+
+    fn finish_leave(&self, result: &Result<(), String>, then: Option<Mode>) {
+        match result {
+            Ok(()) => {
+                crate::log_notice!("radio: the router left its Zigbee network");
+                {
+                    let mut state = self.state();
+                    state.leave_failure.clear();
+                    state.last_error.clear();
+                }
+                match then {
+                    Some(mode) => self.store_mode(mode),
+                    None => self.changed(),
+                }
+            }
+            Err(reason) => {
+                let outcome = if then.is_some() { ", so the radio mode was not changed" } else { "" };
+                let message = format!("The Zigbee router did not leave its network ({reason}){outcome}.");
+                crate::log_warning!("radio: {message}");
+                let mut state = self.state();
+                if then.is_some() {
+                    state.leave_failure = message.clone();
+                }
+                state.last_error = message;
+                drop(state);
+                self.changed();
+            }
+        }
+    }
+
+    fn leave_before_flash(&self, link: &mut dyn link::Link, running: &Running) -> Result<(), String> {
+        if running.firmware() != Some(Firmware::ZigbeeRouter) {
+            return Ok(());
+        }
+        self.state().leave_failure.clear();
+        router::leave(link).map_err(|reason| {
+            let message = format!("The Zigbee router did not leave its network ({reason}), so the radio firmware was not changed.");
+            self.state().leave_failure = message.clone();
+            message
+        })
     }
 
     fn set_border_router(&self, border_router: BorderRouterState) {
@@ -907,6 +1095,7 @@ impl Radio {
             .and_then(|firmware| self.image(firmware))
             .or_else(|| self.image(Firmware::ZigbeeNcp))
             .and_then(|fallback| Radio::payload(fallback).ok());
+        self.leave_before_flash(serial, running)?;
         self.state().guard_line.clear();
         self.record_flash(image.firmware, mode)?;
         crate::log_notice!("radio: installing {} ({}) over {}", target.name, image.sha256, running.describe());
@@ -981,6 +1170,7 @@ pub fn run(radio: Radio, node_name: String, friendly_name: String, serial_number
         let result = match service {
             Service::Bridge(kind) => bridge(&radio, kind, &node_name, &friendly_name, &serial_number),
             Service::BorderRouter => border_router(&radio),
+            Service::Router => router_service(&radio),
         };
         match result {
             Ok(()) => {
@@ -1126,7 +1316,7 @@ fn resolve_flow(choice: FlowChoice, clear_to_send: impl FnOnce() -> io::Result<b
     }
 }
 
-fn open_serial(kind: BridgeKind, running: Option<&Running>) -> io::Result<(File, bool)> {
+fn open_serial(kind: BridgeKind, running: Option<&Running>, blocking: bool) -> io::Result<(File, bool)> {
     let path = link::serial_path();
     let setting = fs::read_to_string(FLOW_CONTROL_FILE).ok();
     let file = link::open_raw(&path, false)?;
@@ -1138,11 +1328,13 @@ fn open_serial(kind: BridgeKind, running: Option<&Running>) -> io::Result<(File,
         link::set_hardware_flow(&file, true)?;
     }
     crate::log_info!("radio: {path}, flow control {}", if hardware_flow { "hardware" } else { "none" });
-    let fd = file.as_raw_fd();
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        check(flags)?;
-        check(libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK))?;
+    if blocking {
+        let fd = file.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            check(flags)?;
+            check(libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK))?;
+        }
     }
     Ok((file, hardware_flow))
 }
@@ -1175,7 +1367,7 @@ fn bridge(radio: &Radio, kind: BridgeKind, node_name: &str, friendly_name: &str,
     let listener = TcpListener::bind(("0.0.0.0", BRIDGE_PORT))?;
     listener.set_nonblocking(true)?;
     let running = radio.state().running.clone();
-    let (serial, hardware_flow) = open_serial(kind, running.as_ref())?;
+    let (serial, hardware_flow) = open_serial(kind, running.as_ref(), true)?;
     let _advertisement = match kind {
         BridgeKind::Coordinator => {
             crate::log_info!("radio: Zigbee bridge on port {BRIDGE_PORT}");
@@ -1265,6 +1457,22 @@ fn wait_for_backbone(radio: &Radio) -> bool {
         radio.set_border_router(BorderRouterState::WaitingForWifi);
         thread::sleep(IDLE);
     }
+}
+
+fn router_service(radio: &Radio) -> io::Result<()> {
+    let running = radio.state().running.clone();
+    let (file, hardware_flow) = open_serial(BridgeKind::Coordinator, running.as_ref(), false)?;
+    let handle = file.try_clone()?;
+    let mut serial = Serial::from_file(file);
+    crate::log_info!("radio: Zigbee router service started");
+    radio.set_router_up(true);
+    let result = router::serve(radio, &mut serial);
+    radio.set_router_up(false);
+    if hardware_flow {
+        let _ = link::set_hardware_flow(&handle, false);
+    }
+    crate::log_info!("radio: Zigbee router service stopped");
+    result
 }
 
 fn border_router(radio: &Radio) -> io::Result<()> {

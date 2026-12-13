@@ -31,6 +31,8 @@ impl Firmware {
         match name {
             "zigbee_ncp" => Some(Firmware::ZigbeeNcp),
             "zigbee_router" => Some(Firmware::ZigbeeRouter),
+            #[cfg(feature = "radio-test-pins")]
+            "zigbee_router_guard_report" => Some(Firmware::ZigbeeRouter),
             "openthread_rcp" => Some(Firmware::OpenThreadRcp),
             _ => None,
         }
@@ -126,6 +128,7 @@ fn checksum_line(line: &str) -> Option<(String, String)> {
 pub fn load(directory: &Path) -> (Vec<Image>, Vec<String>) {
     let mut images: Vec<Image> = Vec::new();
     let mut problems = Vec::new();
+    let mut duplicated: Vec<Firmware> = Vec::new();
     let Ok(list) = fs::read_to_string(directory.join(CHECKSUMS)) else {
         return (images, problems);
     };
@@ -143,8 +146,13 @@ pub fn load(directory: &Path) -> (Vec<Image>, Vec<String>) {
             .map_err(|error| error.to_string())
             .and_then(|data| if sha256(&data) == sum { describe(&data) } else { Err("the SHA-256 does not match".into()) });
         match checked {
+            Ok((firmware, _)) if duplicated.contains(&firmware) => {
+                problems.push(format!("{name}: more than one {} image, none is used", firmware.id()));
+            }
             Ok((firmware, _)) if images.iter().any(|image| image.firmware == firmware) => {
-                problems.push(format!("{name}: a second {} image", firmware.id()));
+                images.retain(|image| image.firmware != firmware);
+                duplicated.push(firmware);
+                problems.push(format!("{name}: more than one {} image, none is used", firmware.id()));
             }
             Ok((firmware, version)) => images.push(Image { firmware, version, path, sha256: sum }),
             Err(error) => problems.push(format!("{name}: {error}")),
@@ -232,6 +240,36 @@ mod tests {
         assert_eq!(images[0].version, "9.1.1.2");
         assert_eq!(images[1].firmware, Firmware::OpenThreadRcp);
         assert!(images[1].read().is_ok());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_guard_report_image_is_known_only_to_a_test_pins_build() {
+        let report = image(r#"{"fw_type":"zigbee_router_guard_report","sdk_version":"2026.6.1","baudrate":115200}"#, 512);
+        let described = describe(&report);
+        if cfg!(feature = "radio-test-pins") {
+            assert_eq!(described, Ok((Firmware::ZigbeeRouter, "2026.6.1".to_string())));
+        } else {
+            assert_eq!(described, Err("unknown firmware type zigbee_router_guard_report".to_string()));
+        }
+        let router = image(r#"{"fw_type":"zigbee_router","sdk_version":"2026.6.1","baudrate":115200}"#, 512);
+        assert_eq!(describe(&router), Ok((Firmware::ZigbeeRouter, "2026.6.1".to_string())));
+    }
+
+    #[test]
+    fn two_images_of_one_firmware_type_are_both_dropped() {
+        let directory = temporary("twice");
+        let mut sums = String::new();
+        add(&directory, "ncp-a.gbl", &image(r#"{"fw_type":"zigbee_ncp","ezsp_version":"9.1.1.2","baudrate":115200}"#, 512), &mut sums);
+        add(&directory, "rcp.gbl", &image(r#"{"fw_type":"openthread_rcp","ot_rcp_version":"SL-OPENTHREAD/3.1.1.0_GitHub-abc","baudrate":115200}"#, 512), &mut sums);
+        add(&directory, "ncp-b.gbl", &image(r#"{"fw_type":"zigbee_ncp","ezsp_version":"9.1.1.3","baudrate":115200}"#, 512), &mut sums);
+        add(&directory, "ncp-c.gbl", &image(r#"{"fw_type":"zigbee_ncp","ezsp_version":"9.1.1.4","baudrate":115200}"#, 512), &mut sums);
+        fs::write(directory.join(CHECKSUMS), sums).unwrap();
+        let (images, problems) = load(&directory);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].firmware, Firmware::OpenThreadRcp);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().all(|problem| problem.contains("more than one zigbee_ncp image")));
         fs::remove_dir_all(directory).unwrap();
     }
 

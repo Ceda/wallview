@@ -11,7 +11,7 @@ const LAUNCH_DELAY: Duration = if cfg!(test) { Duration::from_millis(20) } else 
 const BOOTLOADER_PROBES: usize = 4;
 const UPLOAD_ATTEMPTS: usize = 2;
 const VERIFY_WINDOW: Duration = Duration::from_secs(15);
-const GUARD_PREFIX: &str = "wallview-guard";
+pub(super) const GUARD_PREFIX: &str = "wallview-guard";
 const GUARD_LIMIT: usize = 120;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
