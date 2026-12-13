@@ -309,10 +309,6 @@ fn stored_mode(text: Option<&str>, thread_open: bool) -> Mode {
     text.and_then(|text| Mode::from_id(text.trim())).filter(|mode| *mode != Mode::Thread || thread_open).unwrap_or(Mode::Off)
 }
 
-fn file_name(image: &Image) -> String {
-    image.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 #[derive(Clone)]
 pub struct Radio {
     mode: Arc<Mutex<Mode>>,
@@ -879,7 +875,7 @@ impl Radio {
     }
 
     fn payload(image: &Image) -> Result<Payload, String> {
-        Ok(Payload { firmware: image.firmware, name: file_name(image), data: image.read()? })
+        Ok(Payload { firmware: image.firmware, name: image.file_name(), data: image.read()? })
     }
 
     fn mode_for(&self, firmware: Firmware) -> Mode {

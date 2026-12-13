@@ -154,14 +154,17 @@ pub fn load(directory: &Path) -> (Vec<Image>, Vec<String>) {
 }
 
 impl Image {
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
     pub fn read(&self) -> Result<Vec<u8>, String> {
         let data = fs::read(&self.path).map_err(|error| format!("{}: {error}", self.path.display()))?;
         let actual = sha256(&data);
         if actual != self.sha256 {
             return Err(format!("{}: the SHA-256 changed since the agent started", self.path.display()));
         }
-        let name = self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        if !is_pinned(&actual, &name) {
+        if !is_pinned(&actual, &self.file_name()) {
             return Err(format!("{}: the SHA-256 is not pinned in the package's hash file", self.path.display()));
         }
         let (firmware, _) = describe(&data)?;

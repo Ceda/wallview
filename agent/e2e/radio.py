@@ -16,9 +16,11 @@ import zlib
 
 from aioesphomeapi import APIClient
 
-AGENT = sys.argv[1]
-WORK = sys.argv[2] if len(sys.argv) > 2 else ""
-RELEASE_AGENT = sys.argv[3] if len(sys.argv) > 3 else AGENT
+PINS_ONLY = sys.argv[1:] == ["--pins"]
+if not PINS_ONLY and len(sys.argv) != 4:
+    print("usage: radio.py AGENT WORK RELEASE_AGENT | --pins", file=sys.stderr)
+    sys.exit(2)
+AGENT, WORK, RELEASE_AGENT = ("", "", "") if PINS_ONLY else sys.argv[1:4]
 IMAGES = os.path.join(WORK, "radio")
 UNPINNED_IMAGES = os.path.join(WORK, "radio-unpinned")
 SERIAL = os.path.join(WORK, "radio-tty")
@@ -748,7 +750,7 @@ def pins():
 
 
 def main():
-    if sys.argv[1:] == ["--pins"]:
+    if PINS_ONLY:
         print(pins())
         return
     image, rcp_image = prepare()
