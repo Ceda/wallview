@@ -321,7 +321,7 @@ impl Motion {
     fn start(backlight: &Backlight, goal: f64, now: Instant) -> Motion {
         let position = backlight.perceived(backlight.duty);
         let speed = if goal > position { RISE_SPEED } else { FALL_SPEED };
-        Motion { position, velocity: 0.0, goal, speed, written: backlight.duty, at: now }
+        Motion { position, velocity: 0.0, goal, speed, written: backlight.duty, at: now.checked_sub(FRAME).unwrap_or(now) }
     }
 
     fn retarget(&mut self, goal: f64) {
@@ -935,21 +935,20 @@ pub fn run(device: Device) {
     let mut pushed = Instant::now();
     loop {
         let now = Instant::now();
-        let backlight = device.backlight();
         let State { settings, followed, dimmed, .. } = *brightness.lock();
         let sampling = settings.auto || dimmed.is_some();
         if !sampling {
             sampled = None;
         } else if (settings.auto && followed.is_none()) || sampled.is_none_or(|at| now.saturating_duration_since(at) >= SAMPLE_EVERY) {
             sampled = Some(now);
-            if let (Some(lux), Some(step)) = (device.illuminance(), device.illuminance_step()) {
+            if let Some((lux, step)) = device.illuminance_reading() {
                 let near = device.presence.near() == Some(true);
-                brightness.observe(lux, step, near, now, &backlight);
+                brightness.observe(lux, step, near, now, &device.backlight());
             }
         }
         let dark_room = device.dark_room.get() == Some(true);
         let mut state = brightness.lock();
-        let next = state.ramp(&backlight, dark_room, now);
+        let next = state.ramp(&device.backlight(), dark_room, now);
         if let Some(duty) = next {
             device.write_brightness(duty);
             if now.saturating_duration_since(pushed) >= RAMP_PUSH_EVERY {
@@ -1162,7 +1161,7 @@ mod tests {
 
         fn moves(&mut self) -> bool {
             let before = self.backlight.duty;
-            for _ in 0..600 {
+            for _ in 0..30 {
                 self.now += FRAME;
                 self.step();
                 if self.backlight.duty != before {
@@ -2181,8 +2180,8 @@ mod tests {
         panel.now += FRAME;
         panel.step();
         let restarted = panel.state.motion.unwrap();
-        assert_eq!(restarted.velocity, 0.0);
-        assert!((restarted.position - panel.perceived(50)).abs() < 0.001);
+        assert!(restarted.velocity.abs() < 0.01);
+        assert!((restarted.position - panel.perceived(50)).abs() < 0.002);
     }
 
     #[test]
@@ -2196,6 +2195,18 @@ mod tests {
         panel.state.set_auto(false);
         panel.step();
         assert!(!panel.state.moving());
+    }
+
+    #[test]
+    fn the_clock_in_a_dark_room_rises_from_the_minimum_as_soon_as_a_lamp_is_on() {
+        let mut panel = Panel::at(50);
+        panel.dark = true;
+        panel.dim();
+        assert_eq!(panel.backlight.duty, duty_of_percent(5, MAX));
+        panel.read_for(Duration::from_millis(300), 12.0, false);
+        panel.read(12.0, false);
+        assert!(panel.moves());
+        assert!(panel.backlight.duty > duty_of_percent(5, MAX));
     }
 
     #[test]
