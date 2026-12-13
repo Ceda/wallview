@@ -21,10 +21,10 @@ const SINGLE_TALK_BOOST: f64 = 4.0;
 const INITIAL_SINGLE_TALK_RATIO: f64 = 1e9;
 const DECISION_DIRECTED: f64 = 0.9;
 const GAIN_FLOOR: f64 = 0.031_622_776_601_683_79;
+const NOISE_SMOOTHING: f64 = 0.9;
 const NOISE_WINDOW: u32 = 100;
-const NOISE_OVERESTIMATE: f64 = 1.5;
+const NOISE_BIAS: f64 = 1.74;
 const NOISE_RISE: f64 = 0.1;
-const COMFORT_NOISE: f64 = 1.5;
 const COMFORT_NOISE_SEED: u32 = 0x2545_F491;
 const TINY: f64 = 1e-300;
 const RESIDUAL_FLOOR: f64 = 1e-30;
@@ -58,6 +58,7 @@ pub struct Res {
     previous_clean: [f64; BINS],
     single_talk_ratio: f64,
     noise: [f64; BINS],
+    smoothed_power: Option<[f64; BINS]>,
     noise_minimum: Option<([f64; BINS], [f64; BINS])>,
     noise_count: u32,
     random: XorShift32,
@@ -114,6 +115,7 @@ impl Res {
             previous_clean: [0.0; BINS],
             single_talk_ratio: INITIAL_SINGLE_TALK_RATIO,
             noise: [0.0; BINS],
+            smoothed_power: None,
             noise_minimum: None,
             noise_count: 0,
             random: XorShift32(COMFORT_NOISE_SEED),
@@ -170,29 +172,39 @@ impl Res {
         }
     }
 
-    fn update_noise(&mut self, error_power: &[f64; BINS]) {
-        let (mut minimum, mut candidate) = self.noise_minimum.unwrap_or((*error_power, *error_power));
+    fn update_noise(&mut self, error_power: &[f64; BINS], far_active: bool) {
+        if far_active {
+            return;
+        }
+        let smoothed = match &mut self.smoothed_power {
+            Some(smoothed) => {
+                for bin in 0..BINS {
+                    smoothed[bin] = NOISE_SMOOTHING * smoothed[bin] + (1.0 - NOISE_SMOOTHING) * error_power[bin];
+                }
+                *smoothed
+            }
+            None => *self.smoothed_power.insert(*error_power),
+        };
+        let (mut minimum, mut candidate) = self.noise_minimum.unwrap_or((smoothed, smoothed));
         for bin in 0..BINS {
-            candidate[bin] = candidate[bin].min(error_power[bin]);
-            minimum[bin] = minimum[bin].min(error_power[bin]);
+            candidate[bin] = candidate[bin].min(smoothed[bin]);
+            minimum[bin] = minimum[bin].min(smoothed[bin]);
         }
         self.noise_count += 1;
         if self.noise_count >= NOISE_WINDOW {
-            for bin in 0..BINS {
-                minimum[bin] = candidate[bin].min(error_power[bin]);
-            }
-            candidate = *error_power;
+            minimum = candidate;
+            candidate = smoothed;
             self.noise_count = 0;
         }
         self.noise_minimum = Some((minimum, candidate));
         for bin in 0..BINS {
-            let target = minimum[bin] * NOISE_OVERESTIMATE;
+            let target = minimum[bin] * NOISE_BIAS;
             let noise = self.noise[bin];
             self.noise[bin] = if noise < target { (1.0 - NOISE_RISE) * noise + NOISE_RISE * target } else { 0.5 * noise.min(target) + 0.5 * noise };
         }
     }
 
-    pub fn process(&mut self, error: &[f32], echo: &[f32], microphone: &[f32]) -> [f32; BLOCK] {
+    pub fn process(&mut self, error: &[f32], echo: &[f32], microphone: &[f32], far_active: bool) -> [f32; BLOCK] {
         for (frame, block) in [(&mut self.error_frame, error), (&mut self.echo_frame, echo), (&mut self.microphone_frame, microphone)] {
             frame.copy_within(BLOCK.., 0);
             for (target, &sample) in frame[BLOCK..].iter_mut().zip(block) {
@@ -246,7 +258,7 @@ impl Res {
             residual[bin] = (0.0 + echo_coefficient * echo_power[bin] + harmonic_coefficient * harmonics[bin]).max(RELEASE * self.previous_residual[bin]);
         }
         self.previous_residual = residual;
-        self.update_noise(&error_power);
+        self.update_noise(&error_power, far_active);
         let mut effective = residual.map(|value| self.overdrive * value + RESIDUAL_FLOOR);
         let error_sum: f64 = error_power[SINGLE_TALK_BINS].iter().sum();
         let explained: f64 = SINGLE_TALK_BINS.map(|bin| effective[bin] + self.noise[bin]).sum();
@@ -260,7 +272,7 @@ impl Res {
             let prior = DECISION_DIRECTED * self.previous_clean[bin] / effective[bin] + (1.0 - DECISION_DIRECTED) * (posterior - 1.0).max(0.0);
             let gain = (prior / (1.0 + prior)).clamp(GAIN_FLOOR, 1.0);
             self.previous_clean[bin] = gain * gain * error_power[bin];
-            let comfort = ((1.0 - gain * gain).max(0.0) * self.noise[bin] * COMFORT_NOISE).sqrt();
+            let comfort = ((1.0 - gain * gain).max(0.0) * self.noise[bin]).sqrt();
             let real = self.random.uniform();
             let imaginary = self.random.uniform();
             output_spectrum[bin] = error_spectrum[bin] * gain + Complex64::new(real, imaginary) * comfort;
@@ -273,5 +285,60 @@ impl Res {
             self.overlap[index] = frame[BLOCK + index] * self.window[BLOCK + index];
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn white(random: &mut XorShift32, amplitude: f32) -> [f32; BLOCK] {
+        std::array::from_fn(|_| random.uniform() as f32 * amplitude)
+    }
+
+    fn mean_noise(res: &Res) -> f64 {
+        res.noise[SINGLE_TALK_BINS].iter().sum::<f64>() / SINGLE_TALK_BINS.len() as f64
+    }
+
+    fn run_noise(res: &mut Res, random: &mut XorShift32, amplitude: f32, blocks: usize, far_active: bool) -> f64 {
+        let silence = [0.0f32; BLOCK];
+        let mut periodogram = 0.0;
+        for _ in 0..blocks {
+            let block = white(random, amplitude);
+            res.process(&block, &silence, &block, far_active);
+            let (_, power) = res.spectrum(res.error_frame);
+            periodogram += power[SINGLE_TALK_BINS].iter().sum::<f64>() / SINGLE_TALK_BINS.len() as f64;
+        }
+        periodogram / blocks as f64
+    }
+
+    #[test]
+    fn the_noise_estimate_matches_a_steady_floor() {
+        let mut res = Res::new(Preset::Balanced);
+        let mut random = XorShift32(0x1234_5678);
+        run_noise(&mut res, &mut random, 1e-3, 400, false);
+        let mut estimate = 0.0;
+        let mut periodogram = 0.0;
+        for _ in 0..20 {
+            periodogram += run_noise(&mut res, &mut random, 1e-3, 100, false);
+            estimate += mean_noise(&res);
+        }
+        let bias = 10.0 * (estimate / periodogram).log10();
+        assert!(bias.abs() < 1.0, "{bias}");
+    }
+
+    #[test]
+    fn the_noise_estimate_holds_while_the_far_end_plays() {
+        let mut res = Res::new(Preset::Balanced);
+        let mut random = XorShift32(0x1234_5678);
+        run_noise(&mut res, &mut random, 1e-3, 400, false);
+        let before = mean_noise(&res);
+        let tracker = (res.noise_count, res.noise_minimum, res.smoothed_power);
+        run_noise(&mut res, &mut random, 1e-1, 400, true);
+        assert_eq!(mean_noise(&res), before);
+        assert_eq!((res.noise_count, res.noise_minimum, res.smoothed_power), tracker);
+        run_noise(&mut res, &mut random, 1e-3, 30, false);
+        let after = 10.0 * (mean_noise(&res) / before).log10();
+        assert!(after.abs() < 3.0, "{after}");
     }
 }

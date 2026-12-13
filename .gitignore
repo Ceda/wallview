@@ -5,6 +5,7 @@ local/
 maskrom-loader/
 *.img
 *.bin
+*.gbl
 *.log
 log/
 .DS_Store
@@ -17,3 +18,18 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 /frontend/node_modules
+*.key
+*.pem
+*.p12
+*.raucb
+*.erofs
+*.dtb
+*.dtbo
+*.tar.zst
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+htmlcov/
+coverage.xml

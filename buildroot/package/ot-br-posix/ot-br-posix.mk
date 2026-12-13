@@ -1,0 +1,46 @@
+OT_BR_POSIX_VERSION = 76fb21d666a41050b43f8eaabc30e71d9d75d9fd
+OT_BR_POSIX_SITE = https://github.com/openthread/ot-br-posix.git
+OT_BR_POSIX_SITE_METHOD = git
+OT_BR_POSIX_GIT_SUBMODULES = YES
+OT_BR_POSIX_LICENSE = BSD-3-Clause, MIT, Apache-2.0 or GPL-2.0+ (mbedtls)
+OT_BR_POSIX_LICENSE_FILES = \
+	LICENSE \
+	NOTICE \
+	third_party/openthread/repo/LICENSE \
+	third_party/cJSON/repo/LICENSE \
+	third_party/cpp-httplib/repo/LICENSE \
+	third_party/openthread/repo/third_party/mbedtls/repo/LICENSE
+
+OT_BR_POSIX_CONF_OPTS = \
+	-DBUILD_SHARED_LIBS=OFF \
+	-DBUILD_TESTING=OFF \
+	-DCMAKE_CXX_FLAGS="$(TARGET_CXXFLAGS) -DOTBR_REST_ACCESS_CONTROL_ALLOW_ORIGIN=\\\"http://localhost\\\"" \
+	-DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+	-DOTBR_VERSION=0.3.0-76fb21d6 \
+	-DOT_PACKAGE_VERSION=ecd308b \
+	-DOTBR_VENDOR_NAME=WallView \
+	-DOTBR_PRODUCT_NAME="NSPanel Pro 86" \
+	-DOTBR_MDNS=openthread \
+	-DOTBR_DBUS=OFF \
+	-DOTBR_WEB=OFF \
+	-DOTBR_REST=ON \
+	-DOTBR_BORDER_ROUTING=ON \
+	-DOTBR_BACKBONE_ROUTER=ON \
+	-DOTBR_TREL=ON \
+	-DOTBR_NAT64=OFF \
+	-DOTBR_DNS_UPSTREAM_QUERY=ON \
+	-DOT_FIREWALL=OFF \
+	-DOT_POSIX_RCP_HDLC_BUS=ON \
+	-DOT_READLINE=OFF \
+	-DOT_THREAD_VERSION=1.4 \
+	-DOT_RCP_RESTORATION_MAX_COUNT=2 \
+	-DOT_COAP=OFF \
+	-DOT_COAPS=OFF
+
+define OT_BR_POSIX_REMOVE_SERVICE_FILES
+	rm -f $(TARGET_DIR)/etc/init.d/otbr-agent $(TARGET_DIR)/etc/default/otbr-agent
+	rm -rf $(TARGET_DIR)/usr/share/otbr
+endef
+OT_BR_POSIX_POST_INSTALL_TARGET_HOOKS += OT_BR_POSIX_REMOVE_SERVICE_FILES
+
+$(eval $(cmake-package))

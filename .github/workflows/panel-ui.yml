@@ -6,11 +6,13 @@ on:
     branches: [main]
     paths:
       - "ui/**"
+      - "docs/design/tokens.json"
       - "tools/fonts/**"
       - ".github/workflows/panel-ui.yml"
   pull_request:
     paths:
       - "ui/**"
+      - "docs/design/tokens.json"
       - "tools/fonts/**"
       - ".github/workflows/panel-ui.yml"
 
@@ -28,7 +30,7 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build the fonts
         run: |

@@ -14,7 +14,7 @@ while True:
         seconds = n / 16000
         amplitude = 3000 if segments is None else next((level for level, start, end in segments if start <= seconds < end), 20)
         v = int(2075 + amplitude * math.sin(2 * math.pi * 440 * n / 16000)) << 16
-        frames += struct.pack("<4i", 9000 << 16, 9000 << 16, v, 0)
+        frames += struct.pack("<4i", 9000 << 16, 9000 << 16, v, v)
         n += 1
     try:
         out.write(frames); out.flush()

@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,10 +10,15 @@ use serde_json::{json, Value};
 
 use super::audio::{LevelSummary, CHUNK_SAMPLES, SAMPLE_RATE};
 use super::microphone::{CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES};
+use super::prelude::Report;
 
 pub const TEST_DIRECTORY: &str = "/run/wallview/voice-test";
 const INPUT: &str = "input.raw";
 const INPUT_USED: &str = "input.used";
+const WAKE_INPUT: &str = "wake-input.raw";
+const WAKE_INPUT_USED: &str = "wake-input.used";
+const WAKE_COUNT: &str = "wake-count";
+const WAKE_COUNTS: &str = "wake-counts.json";
 const ANSWER_FORMAT: &str = "S16_LE";
 const ANSWER_CHANNELS: u32 = 1;
 const PACING_STEP: Duration = Duration::from_millis(20);
@@ -26,6 +31,7 @@ pub enum Stage {
     RunStart,
     Cue,
     SpeechEnd,
+    Thinking,
     SttEnd,
     IntentEnd,
     TtsStart,
@@ -35,10 +41,11 @@ pub enum Stage {
     RunEnd,
 }
 
-const STAGES: [(Stage, &str); 10] = [
+const STAGES: [(Stage, &str); 11] = [
     (Stage::RunStart, "run_start"),
     (Stage::Cue, "cue"),
     (Stage::SpeechEnd, "speech_end"),
+    (Stage::Thinking, "thinking"),
     (Stage::SttEnd, "stt_end"),
     (Stage::IntentEnd, "intent_end"),
     (Stage::TtsStart, "tts_start"),
@@ -52,7 +59,23 @@ const STAGES: [(Stage, &str); 10] = [
 pub enum Trigger {
     Button,
     WakeWord,
+    PanelWakeWord,
     Continue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Injection {
+    Command,
+    WakeWord,
+}
+
+impl Injection {
+    fn files(self) -> (&'static str, &'static str) {
+        match self {
+            Injection::Command => (INPUT, INPUT_USED),
+            Injection::WakeWord => (WAKE_INPUT, WAKE_INPUT_USED),
+        }
+    }
 }
 
 impl Trigger {
@@ -60,6 +83,7 @@ impl Trigger {
         match self {
             Trigger::Button => "button",
             Trigger::WakeWord => "wake",
+            Trigger::PanelWakeWord => "panel",
             Trigger::Continue => "continue",
         }
     }
@@ -80,6 +104,7 @@ pub struct Run {
     marks: [Option<Duration>; STAGES.len()],
     error: Option<String>,
     first_audio: Option<Arc<OnceLock<Instant>>>,
+    prelude: Option<Arc<Mutex<Report>>>,
     record: Option<Record>,
 }
 
@@ -123,12 +148,17 @@ impl Run {
             marks: [None; STAGES.len()],
             error: None,
             first_audio: None,
+            prelude: None,
             record: directory.map(|directory| Record { directory, stt_text: None, response_text: None, levels: None, injected: None }),
         }
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
     }
 
     pub fn mark(&mut self, stage: Stage, now: Instant) {
@@ -172,13 +202,24 @@ impl Run {
         self.first_audio.get_or_insert(first_audio);
     }
 
+    pub fn watch_prelude(&mut self, report: Arc<Mutex<Report>>) {
+        self.prelude.get_or_insert(report);
+    }
+
     pub fn answer_file(&self) -> Option<PathBuf> {
         self.record.as_ref().map(|record| record.directory.join(format!("{}.answer.raw", self.id)))
+    }
+
+    pub fn stream_file(&self) -> Option<PathBuf> {
+        self.record.as_ref().map(|record| record.directory.join(format!("{}.stream.raw", self.id)))
     }
 
     fn settle(&mut self) {
         if let Some(written) = self.first_audio.as_ref().and_then(|first| first.get().copied()) {
             self.mark(Stage::FirstAudio, written);
+        }
+        if let Some(written) = self.prelude.as_ref().and_then(|report| report.lock().unwrap().first_write) {
+            self.mark(Stage::Thinking, written);
         }
     }
 
@@ -194,9 +235,13 @@ impl Run {
         self.marks[index(stage)].map(|offset| offset.as_millis())
     }
 
+    fn stages(&self) -> impl Iterator<Item = &(Stage, &'static str)> + '_ {
+        STAGES.iter().filter(|(stage, _)| *stage != Stage::Thinking || self.marks[index(*stage)].is_some())
+    }
+
     pub fn timing_line(&self) -> String {
         let mut line = format!("run timing id={} mode={}", self.id, self.trigger.label());
-        for (stage, name) in STAGES {
+        for &(stage, name) in self.stages() {
             match self.milliseconds(stage) {
                 Some(value) => line.push_str(&format!(" {name}={value}")),
                 None => line.push_str(&format!(" {name}=-")),
@@ -208,7 +253,7 @@ impl Run {
 
     fn record_json(&self, answer_bytes: Option<u64>) -> Option<Value> {
         let record = self.record.as_ref()?;
-        let timing: serde_json::Map<String, Value> = STAGES.iter().map(|(stage, name)| ((*name).to_string(), json!(self.milliseconds(*stage)))).collect();
+        let timing: serde_json::Map<String, Value> = self.stages().map(|(stage, name)| ((*name).to_string(), json!(self.milliseconds(*stage)))).collect();
         let levels = record.levels.as_ref().map(|levels| {
             json!({
                 "streamed_s": levels.streamed.as_secs_f64(),
@@ -216,7 +261,7 @@ impl Run {
                 "rms_dbfs": levels.rms_dbfs,
                 "peak_dbfs": levels.peak_dbfs,
                 "floor_dbfs": levels.floor_dbfs,
-                "clipped": levels.clipped,
+                "limited": levels.limited,
                 "gain_db": [levels.gain_db.0, levels.gain_db.1],
             })
         });
@@ -230,7 +275,7 @@ impl Run {
             })
         });
         let input = record.injected.map(|injected| if injected { "file" } else { "microphone" });
-        Some(json!({
+        let mut value = json!({
             "id": self.id,
             "mode": self.trigger.label(),
             "result": self.result(),
@@ -240,7 +285,11 @@ impl Run {
             "timing_ms": timing,
             "levels": levels,
             "answer": answer,
-        }))
+        });
+        if let (Some(report), Some(fields)) = (&self.prelude, value.as_object_mut()) {
+            fields.insert("prelude".into(), report.lock().unwrap().json());
+        }
+        Some(value)
     }
 
     pub fn finish(mut self) -> String {
@@ -260,11 +309,18 @@ impl Run {
     }
 }
 
-pub fn take_input(directory: &Path) -> Option<File> {
+pub fn wake_count_files() -> Option<(PathBuf, PathBuf)> {
+    let directory = test_directory()?;
+    let flag = directory.join(WAKE_COUNT);
+    flag.is_file().then(|| (directory.join(WAKE_COUNTS), flag))
+}
+
+pub fn take_input(directory: &Path, injection: Injection) -> Option<File> {
     if !directory.is_dir() {
         return None;
     }
-    let path = directory.join(INPUT);
+    let (input, used) = injection.files();
+    let path = directory.join(input);
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -273,7 +329,7 @@ pub fn take_input(directory: &Path) -> Option<File> {
             return None;
         }
     };
-    if let Err(error) = fs::rename(&path, directory.join(INPUT_USED)) {
+    if let Err(error) = fs::rename(&path, directory.join(used)) {
         crate::log_warning!("voice: cannot rename the test input, not using it: {error}");
         return None;
     }
@@ -350,7 +406,7 @@ mod tests {
             rms_dbfs: -30.0,
             peak_dbfs: -6.0,
             floor_dbfs: f64::NEG_INFINITY,
-            clipped: 0,
+            limited: 0,
             gain_db: (12, 12),
         }
     }
@@ -423,6 +479,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_a_thinking_sound_reports_it_after_the_speech_end() {
+        let directory = scratch("prelude");
+        let origin = Instant::now();
+        let mut run = Run::start(Trigger::Button, origin, Some(directory.clone()));
+        let id = run.id();
+        assert_eq!(run.stream_file(), Some(directory.join(format!("{id}.stream.raw"))));
+        run.mark(Stage::SpeechEnd, origin + Duration::from_millis(2300));
+        let report = Report { set: "wood", first_write: Some(origin + Duration::from_millis(2350)), queued_at_handover: Some(608), trimmed: 336, ..Report::default() };
+        run.watch_prelude(Arc::new(Mutex::new(report)));
+        assert!(run.finish().contains(" speech_end=2300 thinking=2350 stt_end=- "));
+        let record: Value = serde_json::from_str(&fs::read_to_string(directory.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(record["timing_ms"]["thinking"], 2350);
+        assert_eq!(record["prelude"]["set"], "wood");
+        assert_eq!(record["prelude"]["queued_ms_at_handover"], 38);
+        assert_eq!(record["prelude"]["trimmed_ms"], 21);
+        assert_eq!(record["prelude"]["answer_delay_ms"], 17);
+        assert_eq!(record["prelude"]["underruns"], 0);
+        assert!(record["prelude"]["ended"].is_null());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn without_the_test_directory_no_text_is_kept() {
         let mut run = Run::start(Trigger::Button, Instant::now(), None);
         run.set_stt_text("turn on the light".into());
@@ -460,6 +538,7 @@ mod tests {
         assert_eq!(record["timing_ms"]["stt_end"], 2500);
         assert_eq!(record["timing_ms"]["run_end"], 5000);
         assert!(record["timing_ms"]["first_audio"].is_null());
+        assert!(record["timing_ms"].get("thinking").is_none() && record.get("prelude").is_none());
         assert_eq!(record["levels"]["rms_dbfs"], -30.0);
         assert!(record["levels"]["floor_dbfs"].is_null());
         assert_eq!(record["levels"]["gain_db"], json!([12, 12]));
@@ -471,16 +550,22 @@ mod tests {
     #[test]
     fn takes_the_input_once_and_renames_it() {
         let directory = scratch("input");
-        assert!(take_input(&directory).is_none());
+        assert!(take_input(&directory, Injection::Command).is_none());
+        fs::write(directory.join(WAKE_INPUT), [9u8]).unwrap();
+        assert!(take_input(&directory, Injection::Command).is_none());
         fs::write(directory.join(INPUT), [1u8, 2, 3]).unwrap();
-        let mut file = take_input(&directory).unwrap();
+        let mut file = take_input(&directory, Injection::Command).unwrap();
         assert!(!directory.join(INPUT).exists());
         assert!(directory.join(INPUT_USED).exists());
         let mut content = Vec::new();
         file.read_to_end(&mut content).unwrap();
         assert_eq!(content, [1, 2, 3]);
-        assert!(take_input(&directory).is_none());
-        assert!(take_input(&directory.join("missing")).is_none());
+        assert!(take_input(&directory, Injection::Command).is_none());
+        assert!(take_input(&directory.join("missing"), Injection::Command).is_none());
+        assert!(take_input(&directory, Injection::WakeWord).is_some());
+        assert!(!directory.join(WAKE_INPUT).exists());
+        assert!(directory.join(WAKE_INPUT_USED).exists());
+        assert!(take_input(&directory, Injection::WakeWord).is_none());
         fs::remove_dir_all(directory).unwrap();
     }
 

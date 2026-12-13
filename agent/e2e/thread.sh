@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+if [ $# -eq 2 ]; then
+	echo "SKIP thread: needs OTBR_AGENT and OT_RCP_SIMULATION, run it by hand with four arguments"
+	exit 0
+fi
+if [ $# -ne 4 ]; then
+	echo "usage: sudo $0 AGENT_BINARY OTBR_AGENT OT_RCP_SIMULATION PYTHON_WITH_AIOESPHOMEAPI" >&2
+	exit 2
+fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+AGENT=$(realpath "$1")
+OTBR=$(realpath "$2")
+RCP=$(realpath "$3")
+PYTHON=$4
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+dd if=/dev/zero of="$WORK/data.img" bs=1M count=16 status=none
+mkfs.ext4 -q -F "$WORK/data.img"
+mkdir -p "$WORK/data"
+status=0
+unshare -mnpf sh -eu -c "
+ip link set lo up
+ip link add wlan0 type dummy
+ip link set wlan0 up
+ip addr add 192.0.2.2/24 dev wlan0
+mount --make-rprivate /
+mount -t sysfs sysfs /sys
+mount -t proc proc /proc
+mount -o loop '$WORK/data.img' '$WORK/data'
+mount --bind '$WORK/data' /data
+mount -t tmpfs tmpfs /run
+mkdir -p /data/wallview /run/wallview
+touch /run/wallview/storage-ready
+'$PYTHON' '$HERE/thread.py' '$AGENT' '$OTBR' '$RCP' '$WORK'
+" || status=$?
+if [ "$status" -ne 0 ]; then
+	echo "--- agent log" >&2
+	tail -80 "$WORK/agent.log" >&2 || true
+fi
+exit "$status"

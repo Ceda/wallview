@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,25 +7,29 @@ use std::sync::Arc;
 
 use crate::bluetooth::Bluetooth;
 use crate::command;
+use crate::dark_room::DarkRoom;
 use crate::engine::Engine;
-use crate::brightness::{Brightness, Curve};
+use crate::kiosk::{self, Restart, Running};
+use crate::brightness::{Backlight, Brightness, Curve};
 use crate::presence::Presence;
 use crate::radio::Radio;
+use crate::screensaver::{Screensaver, Sleep};
+use crate::sound::Sound;
 use crate::storage::write_durably;
-use crate::tokens::{self, Tokens};
+use crate::tokens::{self, ApiLink, Tokens};
 use crate::update::Update;
 use crate::media::Media;
 use crate::voice::Voice;
+use crate::webkit;
 
 const BACKLIGHT: &str = "/sys/class/backlight/backlight";
 const URL_FILE: &str = "/data/wallview/url";
-const SIGN_IN_FILE: &str = "/data/wallview/sign-in";
-const PAIRING_FILE: &str = "/data/wallview/pairing";
 const PAIRING_SECRET_LENGTH: std::ops::RangeInclusive<usize> = 16..=128;
 const DEFAULT_URL: &str = "http://homeassistant.local:8123";
 const BL_POWER_ON: &str = "0";
 const BL_POWER_OFF: &str = "4";
 const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LONGEST_LIGHT_INTEGRATION_S: f64 = 0.01184;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct WifiLink {
@@ -79,7 +82,10 @@ pub struct Device {
     pub bluetooth: Bluetooth,
     pub brightness_control: Brightness,
     pub presence: Presence,
+    pub dark_room: DarkRoom,
+    pub screensaver: Screensaver,
     pub voice: Voice,
+    pub sound: Sound,
     pub media: Media,
     pub update: Update,
     pub engine: Engine,
@@ -90,12 +96,41 @@ fn valid_pairing_secret(secret: &str) -> bool {
     PAIRING_SECRET_LENGTH.contains(&secret.len()) && secret.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+fn browser_restart(running: Running, fresh: bool) -> Option<Restart> {
+    let supervisor = match running {
+        Running::WebKit => return None,
+        Running::Chromium(pid) => Some(pid),
+        Running::Neither => None,
+    };
+    Some(Restart { fresh, supervisor })
+}
+
+fn runs_webkit(engine: Option<&str>, running: impl FnOnce() -> Running) -> bool {
+    match engine {
+        Some(name) => name != kiosk::CHROMIUM,
+        None => running() == Running::WebKit,
+    }
+}
+
+fn sign_in_restarts(invalidated: bool, running: Running) -> bool {
+    invalidated || running != Running::WebKit
+}
+
 fn read(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|text| text.trim().to_string())
 }
 
 fn read_number(path: impl AsRef<Path>) -> Option<f64> {
     read(path)?.parse().ok()
+}
+
+fn light_step(scale: f64, integration_s: f64) -> Option<f64> {
+    (integration_s > 0.0).then(|| scale * LONGEST_LIGHT_INTEGRATION_S / integration_s.min(LONGEST_LIGHT_INTEGRATION_S))
+}
+
+fn write_backlight(on: bool) {
+    let value = if on { BL_POWER_ON } else { BL_POWER_OFF };
+    let _ = fs::write(Path::new(BACKLIGHT).join("bl_power"), value);
 }
 
 impl Device {
@@ -111,19 +146,23 @@ impl Device {
             .flatten()
             .map(|entry| entry.path())
             .find(|path| read(path.join("name")).as_deref() == Some("stk3310"));
+        let update = Update::load();
         Device {
             name: format!("WallView {suffix}"),
             id,
             mac,
             light_sensor,
             sign_in_requests: Arc::new(AtomicU64::new(0)),
-            radio: Radio::load(),
+            radio: Radio::load(update.clone()),
             bluetooth: Bluetooth::load(),
             brightness_control: Brightness::load(),
             presence: Presence::load(),
+            dark_room: DarkRoom::default(),
+            screensaver: Screensaver::load(read(Path::new(BACKLIGHT).join("bl_power")).as_deref() != Some(BL_POWER_OFF)),
             voice: Voice::load(),
+            sound: Sound::load(),
             media: Media::new(),
-            update: Update::load(),
+            update,
             engine: Engine::default(),
             tokens: Tokens::default(),
         }
@@ -171,23 +210,40 @@ impl Device {
     }
 
     pub fn identify(&self) {
-        let on = self.backlight_on();
+        self.screensaver.identify(self);
         for _ in 0..3 {
-            self.set_backlight(false);
+            write_backlight(false);
             std::thread::sleep(std::time::Duration::from_millis(400));
-            self.set_backlight(true);
+            write_backlight(true);
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        self.set_backlight(on);
+        self.screensaver.enforce_backlight(self);
     }
 
     pub fn restart_kiosk(&self) {
-        let _ = Command::new("killall").args(["wallview-browser", "cog"]).status();
+        self.restart(kiosk::running(), false);
+    }
+
+    pub fn restart_kiosk_signed_out(&self) {
+        self.restart(kiosk::running(), true);
+    }
+
+    fn restart(&self, running: Running, fresh: bool) {
+        match browser_restart(running, fresh) {
+            Some(restart) => self.engine.restart_browser(restart),
+            None => {
+                self.engine.forget_restart();
+                webkit::restart();
+            }
+        }
+    }
+
+    pub fn kiosk_runs_webkit(&self) -> bool {
+        runs_webkit(self.engine.name().as_deref(), kiosk::running)
     }
 
     pub fn invalidate_sign_in(&self) -> io::Result<()> {
-        let generation = read_number(SIGN_IN_FILE).unwrap_or(0.0) as u64 + 1;
-        write_durably(SIGN_IN_FILE, format!("{generation}\n").as_bytes())
+        webkit::invalidate_sign_in()
     }
 
     pub fn sign_in_again(&self) {
@@ -195,8 +251,10 @@ impl Device {
     }
 
     pub fn request_sign_in(&self) {
-        if self.invalidate_sign_in().is_ok() {
-            self.restart_kiosk();
+        let invalidated = self.invalidate_sign_in().is_ok();
+        let running = kiosk::running();
+        if sign_in_restarts(invalidated, running) {
+            self.restart(running, true);
         }
         self.count_sign_in_request();
     }
@@ -209,21 +267,26 @@ impl Device {
         self.sign_in_requests.load(Ordering::SeqCst)
     }
 
-    pub fn start_pairing(&self, secret: &str, local: Option<IpAddr>) {
+    pub fn start_pairing(&self, secret: &str, link: ApiLink) {
         if valid_pairing_secret(secret) {
-            self.tokens.pair(secret, local);
+            self.tokens.pair(secret, link);
         }
     }
 
     pub fn start_pairing_in_launcher(&self, secret: &str) {
-        if valid_pairing_secret(secret) && write_durably(PAIRING_FILE, format!("{secret}\n").as_bytes()).is_ok() {
-            self.restart_kiosk();
+        if valid_pairing_secret(secret) {
+            webkit::hand_over_pairing(secret);
         }
     }
 
     pub fn reboot(&self) {
+        if !crate::radio::begin_restart() {
+            crate::log_warning!("Restart button ignored: the radio is being flashed");
+            return;
+        }
         command::run("wallview-log", &["shutdown", "--by", "home-assistant", "Restart button"], SHUTDOWN_LIMIT);
-        let _ = Command::new("reboot").status();
+        let restarted = Command::new("reboot").status().is_ok_and(|status| status.success());
+        crate::radio::restart_issued(restarted);
     }
 
     pub fn max_brightness(&self) -> u32 {
@@ -238,8 +301,26 @@ impl Device {
         read(Path::new(BACKLIGHT).join("bl_power")).as_deref() != Some(BL_POWER_OFF)
     }
 
-    pub fn set_brightness(&self, value: u32) {
-        self.brightness_control.set_manual(|| self.write_brightness(value));
+    pub fn backlight(&self) -> Backlight {
+        Backlight {
+            on: self.backlight_on(),
+            duty: self.brightness(),
+            max_brightness: self.max_brightness(),
+            curve: self.backlight_curve(),
+        }
+    }
+
+    pub fn shown_brightness(&self) -> u32 {
+        self.brightness_control.shown_duty(&self.backlight())
+    }
+
+    pub fn display_awake(&self) -> bool {
+        self.backlight_on() && self.screensaver.sleep() == Sleep::None
+    }
+
+    pub fn turn_display_off(&self) {
+        self.set_backlight(false);
+        self.brightness_control.clear_adjustment();
     }
 
     pub fn backlight_curve(&self) -> Curve {
@@ -252,13 +333,21 @@ impl Device {
     }
 
     pub fn set_backlight(&self, on: bool) {
-        let value = if on { BL_POWER_ON } else { BL_POWER_OFF };
-        let _ = fs::write(Path::new(BACKLIGHT).join("bl_power"), value);
+        let before = self.backlight_on();
+        write_backlight(on);
+        if before != on {
+            self.brightness_control.backlight_changed();
+        }
     }
 
     pub fn illuminance(&self) -> Option<f64> {
         let sensor = self.light_sensor.as_ref()?;
-        Some(read_number(sensor.join("in_illuminance_raw"))? * read_number(sensor.join("in_illuminance_scale"))?)
+        Some(read_number(sensor.join("in_illuminance_raw"))? * self.illuminance_step()?)
+    }
+
+    pub fn illuminance_step(&self) -> Option<f64> {
+        let sensor = self.light_sensor.as_ref()?;
+        light_step(read_number(sensor.join("in_illuminance_scale"))?, read_number(sensor.join("in_illuminance_integration_time"))?)
     }
 
     pub fn set_light_sensor(&self, attribute: &str, value: &str) -> bool {
@@ -318,6 +407,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_light_step_grows_as_the_integration_time_shrinks_below_the_longest_the_chip_has() {
+        for (scale, integration_s, step) in [(0.1, 0.18944, 0.1), (0.1, 0.01184, 0.1), (0.1, 0.00148, 0.8), (0.1, 0.00074, 1.6), (6.4, 0.18944, 6.4)] {
+            assert!((light_step(scale, integration_s).unwrap() - step).abs() < 1e-9, "{scale} {integration_s}");
+        }
+        assert_eq!(light_step(0.1, 0.0), None);
+    }
+
+    #[test]
     fn parses_the_link_of_iw() {
         let connected = "Connected to 00:00:5e:00:53:01 (on wlan0)\n\tSSID: Home Net\n\tfreq: 2437\n\tsignal: -58 dBm\n\ttx bitrate: 72.2 MBit/s\n";
         assert_eq!(WifiLink::parse(connected), WifiLink { associated: true, ssid: Some("Home Net".into()), signal_dbm: Some(-58.0) });
@@ -329,5 +426,32 @@ mod tests {
         assert_eq!(unescape_ssid("Dom\\xc3\\xa1c\\xc3\\xad s\\xc3\\xad\\xc5\\xa5"), "Domácí síť");
         assert_eq!(unescape_ssid("\\x20lead\\x5cslash"), " lead\\slash");
         assert_eq!(unescape_ssid("plain\\xzz"), "plain\\xzz");
+    }
+
+    #[test]
+    fn a_restart_goes_to_webkit_or_to_the_engine_with_the_running_supervisor() {
+        assert_eq!(browser_restart(Running::WebKit, false), None);
+        assert_eq!(browser_restart(Running::WebKit, true), None);
+        assert_eq!(browser_restart(Running::Chromium(812), false), Some(Restart { fresh: false, supervisor: Some(812) }));
+        assert_eq!(browser_restart(Running::Chromium(812), true), Some(Restart { fresh: true, supervisor: Some(812) }));
+        assert_eq!(browser_restart(Running::Neither, true), Some(Restart { fresh: true, supervisor: None }));
+    }
+
+    #[test]
+    fn the_engine_that_said_hello_decides_webkit_before_the_processes() {
+        let unused = || -> Running { panic!("the processes are not looked at") };
+        assert!(!runs_webkit(Some("chromium"), unused));
+        assert!(runs_webkit(Some("webkit"), unused));
+        assert!(runs_webkit(None, || Running::WebKit));
+        assert!(!runs_webkit(None, || Running::Chromium(812)));
+        assert!(!runs_webkit(None, || Running::Neither));
+    }
+
+    #[test]
+    fn a_sign_in_request_restarts_webkit_only_after_invalidating_its_sign_in() {
+        assert!(sign_in_restarts(true, Running::WebKit));
+        assert!(!sign_in_restarts(false, Running::WebKit));
+        assert!(sign_in_restarts(false, Running::Chromium(812)));
+        assert!(sign_in_restarts(false, Running::Neither));
     }
 }

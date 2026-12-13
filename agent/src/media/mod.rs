@@ -7,15 +7,15 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub use speaker::{Claim, Speaker};
-pub(crate) use tuning::Biquad;
+pub(crate) use tuning::{Biquad, Limiter, CEILING_DBFS};
 pub use tuning::Tuning;
-use wav::Format;
+pub use wav::Format;
 
 const PCM_DEVICE: &str = "plughw:CARD=Pro,DEV=0";
 const CHUNK_BYTES: usize = 4096;
@@ -110,6 +110,7 @@ impl Media {
     pub fn set_muted(&self, muted: bool) {
         *self.shared.muted.lock().unwrap() = muted;
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
+        crate::push::notify();
     }
 
     pub fn changes(&self) -> u64 {
@@ -117,7 +118,7 @@ impl Media {
     }
 }
 
-enum Fetched {
+pub enum Fetched {
     Format(Format),
     Data(Vec<u8>),
     End(io::Result<()>),
@@ -155,9 +156,42 @@ fn fetch(url: &str, socket: &Mutex<Option<TcpStream>>, data: &SyncSender<Fetched
     }
 }
 
-struct Stream {
+pub struct Download {
     data: Receiver<Fetched>,
     socket: Arc<Mutex<Option<TcpStream>>>,
+}
+
+impl Download {
+    pub fn start(url: String) -> io::Result<Download> {
+        let (sender, data) = mpsc::sync_channel(BUFFER_CHUNKS);
+        let socket = Arc::new(Mutex::new(None));
+        let fetcher_socket = socket.clone();
+        thread::Builder::new().name("media-fetch".into()).spawn(move || {
+            let result = fetch(&url, &fetcher_socket, &sender);
+            let _ = sender.send(Fetched::End(result));
+        })?;
+        Ok(Download { data, socket })
+    }
+
+    pub fn receive(&self, wait: Duration) -> Result<Fetched, RecvTimeoutError> {
+        self.data.recv_timeout(wait)
+    }
+
+    pub fn try_receive(&self) -> Result<Fetched, TryRecvError> {
+        self.data.try_recv()
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct Stream {
+    download: Download,
     format: Option<Format>,
     pending: Option<Vec<u8>>,
     announcement: bool,
@@ -168,25 +202,12 @@ struct Stream {
 
 impl Stream {
     fn start(url: String, announcement: bool) -> Option<Stream> {
-        let (sender, data) = mpsc::sync_channel(BUFFER_CHUNKS);
-        let socket = Arc::new(Mutex::new(None));
-        let fetcher_socket = socket.clone();
-        let started = thread::Builder::new().name("media-fetch".into()).spawn(move || {
-            let result = fetch(&url, &fetcher_socket, &sender);
-            let _ = sender.send(Fetched::End(result));
-        });
-        if let Err(error) = started {
-            crate::log_warning!("media: cannot start a download: {error}");
-            return None;
-        }
-        Some(Stream { data, socket, format: None, pending: None, announcement, paused: false, stalled_since: None, ended: false })
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        if let Some(socket) = self.socket.lock().unwrap().take() {
-            let _ = socket.shutdown(Shutdown::Both);
+        match Download::start(url) {
+            Ok(download) => Some(Stream { download, format: None, pending: None, announcement, paused: false, stalled_since: None, ended: false }),
+            Err(error) => {
+                crate::log_warning!("media: cannot start a download: {error}");
+                None
+            }
         }
     }
 }
@@ -288,6 +309,7 @@ impl Worker {
         if *current != state {
             *current = state;
             self.shared.changes.fetch_add(1, Ordering::SeqCst);
+            crate::push::notify();
         }
     }
 
@@ -364,7 +386,7 @@ impl Worker {
         }
         let received = match stream.pending.take() {
             Some(chunk) => Ok(Fetched::Data(chunk)),
-            None => stream.data.recv_timeout(POLL),
+            None => stream.download.receive(POLL),
         };
         match received {
             Ok(Fetched::Format(format)) => stream.format = Some(format),
@@ -452,5 +474,28 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(Fetched::Data(chunk)) if chunk == [7, 7]));
         assert!(received.try_recv().is_err());
         assert!(socket.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_wav_whose_connection_drops_before_its_length_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = connection.read(&mut request).unwrap();
+            let mut body = wav::header(16_000, 1);
+            body.extend(std::iter::repeat_n(7u8, CHUNK_BYTES + 4));
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len() + CHUNK_BYTES).into_bytes();
+            response.extend(body);
+            connection.write_all(&response).unwrap();
+        });
+        let (sender, received) = mpsc::sync_channel(BUFFER_CHUNKS);
+        let error = fetch(&format!("http://127.0.0.1:{port}/a.wav"), &Mutex::new(None), &sender).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(matches!(received.try_recv(), Ok(Fetched::Format(Format { rate: 16_000, channels: 1 }))));
+        assert!(matches!(received.try_recv(), Ok(Fetched::Data(chunk)) if chunk.len() == CHUNK_BYTES));
+        assert!(received.try_recv().is_err());
     }
 }

@@ -243,18 +243,11 @@ The panel's CPU is roughly at Raspberry Pi 3 level, but with 2 GB RAM and a GLES
 
 Python only for the voice assistant, and only if the user enables it. There will be no systemd, X11, desktop, Chromium, or ser2net (the agent shares the Zigbee radio itself). Target: logo instantly, dashboard within 10 s (to be measured).
 
-### Why WPE WebKit and not Chromium
+### Why Chromium and not WPE WebKit
 
-WPE is the official WebKit (Safari engine) port for embedded devices, developed by Igalia; Cog is a thin shell that opens one page full screen. The HA frontend targets the latest versions of modern browsers including Safari, and the HA iPhone app renders the dashboard through WebKit. In practice: what works in Safari will run on the panel.
+Chromium is the kiosk engine (Jakub, 2026-12-01; confirmed 2026-12-08). The plan first chose WPE WebKit with Cog: the official WebKit port for embedded devices, small, fast to start, directly on DRM and with a ready Buildroot package. Measured on the panel (Chromium as root), Chromium was faster in Speedometer 3.1 (+26 %) and from tap to dialog (0.91 against 1.04 s) and used less memory (624 against 736 MB), and Jakub found it "noticeably better" (2026-11-29). What spoke against it is handled or accepted in [Chromium](../chromium.md): a Debian tree pinned to a snapshot and built in CI instead of a Buildroot package, unprivileged with its sandbox, under the cage compositor; the larger image and update bundle are accepted. Its release gate, the 24 h soak in the slot layout, was accepted without a comparison with WebKit, since WebKit is not planned to be used (Jakub, 2026-12-08).
 
-| | WPE WebKit (Cog) | Chromium |
-|---|---|---|
-| HA compatibility | very good | best |
-| WebRTC | in development | works |
-| Memory and size | much smaller | hundreds of MB more |
-| Startup | fast | slower |
-| Display | directly on DRM | needs a compositor |
-| Buildroot | ready package | package missing |
+WPE WebKit stays in the image for now, as designed, as the fallback for a boot on which Chromium or cage keeps failing, and remains the default until Chromium becomes it (PR 9 of [Chromium](../chromium.md#pull-requests)). It will most likely be removed completely later; the panel UI's WebKit mode ([step 10](../panel-ui.md#implementation-order)) is dropped.
 
 Considered and rejected: WebKitGTK (heavier sibling of WPE), Qt WebEngine (Chromium inside), Firefox (not built for kiosks), Servo and Ladybird (still in development).
 
@@ -275,7 +268,7 @@ Goal: HA discovers and adds the panel as an ESPHome device by itself; no MQTT br
 | Proximity | binary sensor | IR, range from a few to tens of cm, detects a hand, not a person in the room |
 | Backlight | light with brightness | |
 | Display | switch | |
-| Screensaver | switch + mode select (photos, clock, black) + delay | see phase 4 |
+| Screensaver | mode select (Off, Black, Clock) + delay + Wake on presence switch | photos stay in the dashboard; see phase 4 and [panel-ui.md](../panel-ui.md#display-off-screensaver-and-night) |
 | Displayed dashboard | select / text | central management of multiple panels |
 | Reload dashboard | button | page reload, instant |
 | Restart kiosk | button | restart Cog, frees memory, a few seconds |
@@ -445,6 +438,7 @@ Goal: the panel in the wall updates itself for years, safely and without removal
 - [ ] Browser memory leak: restarts controlled from HA + local safety net
 - [ ] Heat in the box: stop rendering with the display off, CPU temperature to HA
 - [ ] Hardware watchdog
+- [ ] Clean up the eMMC: remove the Android leftovers WallView no longer uses (`boot`, `kernel`, `resource`, `oem`; the Bluetooth firmware moved out of `vendor` first: since #305 a boot without a valid copy in `/data/wallview/bluetooth/` copies it from `vendor`; the clean-up must check that copy (and make it if missing) before removing `vendor`, keep it through the repartition and decide where a second copy lives, see `docs/wallview-os.md` "Bluetooth firmware") and give the free space, mainly `userdata`, to `/data`; once the open boot chain no longer needs the vendor U-Boot's fallback, as one repartition with a tested way back (Jakub, 2026-12-11)
 
 ### Real limits over 10+ years
 

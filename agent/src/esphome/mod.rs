@@ -19,13 +19,14 @@ use crate::api::{
     BluetoothLeRawAdvertisement, BluetoothLeRawAdvertisementsResponse, DeviceInfoResponse, DisconnectResponse, ExecuteServiceRequest, ExecuteServiceResponse,
     GetTimeRequest, GetTimeResponse, HelloResponse, HomeassistantActionRequest, HomeassistantServiceMap, ListEntitiesDoneResponse, NoiseEncryptionSetKeyRequest,
     NoiseEncryptionSetKeyResponse, PingRequest, PingResponse, SubscribeLogsRequest, SubscribeLogsResponse, SubscribeVoiceAssistantRequest,
-    VoiceAssistantAnnounceFinished, VoiceAssistantConfigurationResponse,
+    VoiceAssistantAnnounceFinished,
 };
 use crate::bluetooth::Subscription;
 use crate::clock;
 use crate::device::Device;
 use crate::diagnostics::Diagnostics;
 use crate::incidents::{self, Incidents, Message as IncidentMessage, ReplayClaim, Session};
+use crate::tokens::ApiLink;
 use crate::update::outcome::Outcome as UpdateResult;
 use crate::voice;
 
@@ -113,6 +114,7 @@ pub mod message_type {
     pub const VOICE_ASSISTANT_ANNOUNCE_FINISHED: u16 = 120;
     pub const VOICE_ASSISTANT_CONFIGURATION_REQUEST: u16 = 121;
     pub const VOICE_ASSISTANT_CONFIGURATION_RESPONSE: u16 = 122;
+    pub const VOICE_ASSISTANT_SET_CONFIGURATION: u16 = 123;
     pub const NOISE_ENCRYPTION_SET_KEY_REQUEST: u16 = 124;
     pub const NOISE_ENCRYPTION_SET_KEY_RESPONSE: u16 = 125;
     pub const LIST_ENTITIES_UPDATE: u16 = 116;
@@ -181,6 +183,7 @@ impl KeyStore {
 }
 
 static KEYED_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 static LAST_KEYED_MESSAGE: Mutex<Option<Instant>> = Mutex::new(None);
 const KEYED_SILENCE: Duration = Duration::from_secs(60);
@@ -274,6 +277,7 @@ struct Subscriptions {
     replay_pending: bool,
     resend_result: bool,
     diagnostics: Arc<DiagnosticsCalls>,
+    rest_session: Option<crate::radio::RestClientSession>,
 }
 
 #[derive(Default)]
@@ -285,6 +289,7 @@ struct DiagnosticsCalls {
 enum Incoming {
     Message(u16, Vec<u8>),
     Closed(io::Error),
+    Presence,
 }
 
 enum Ending {
@@ -303,7 +308,7 @@ fn handle_client(
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let local = stream.local_addr().ok().map(|address| address.ip().to_canonical());
+    let link = ApiLink { id: NEXT_CONNECTION.fetch_add(1, Ordering::SeqCst), local: stream.local_addr().ok().map(|address| address.ip().to_canonical()) };
     let socket = stream.try_clone()?;
     socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let key_session = keys.snapshot();
@@ -312,7 +317,8 @@ fn handle_client(
     let _counted = key_session.key.is_some().then(KeyedConnection::open);
     let sender = connection.sender();
     let mut session = incidents.session(peer, Instant::now());
-    let result = serve_client(connection, &sender, device, keys, key_session, advertisement, services, &mut session, local);
+    let result = serve_client(connection, &sender, device, keys, key_session, advertisement, services, &mut session, link);
+    device.tokens.api_closed(link.id);
     sender.close();
     let timed_out = sender.write_timed_out()
         || match &result {
@@ -378,11 +384,14 @@ fn serve_client(
     advertisement: &Arc<Mutex<Option<mdns::Advertisement>>>,
     services: &Services,
     session: &mut Session,
-    local: Option<IpAddr>,
+    link: ApiLink,
 ) -> io::Result<Ending> {
     let incidents = &services.incidents;
     device.tokens.connection_opened();
+    device.engine.api_connection_opened();
     let (incoming, messages) = mpsc::channel();
+    let presence_changed = incoming.clone();
+    device.presence.on_near_change(move || presence_changed.send(Incoming::Presence).is_ok());
     thread::spawn(move || loop {
         match connection.receive() {
             Ok((message_type, data)) => {
@@ -406,6 +415,9 @@ fn serve_client(
     let mut brightness_changes = device.brightness_control.changes();
     let proxy_at_connect = device.bluetooth.proxy_enabled();
     let mut voice_changes = device.voice.changes();
+    let custom_sounds_at_connect = device.voice.custom_sound_set_valid();
+    let mut sound_changes = device.sound.changes();
+    let mut screensaver_changes = device.screensaver.changes();
     let mut media_changes = device.media.changes();
     let mut update_changes = device.update.changes();
     let mut sign_in_changes = device.tokens.changes();
@@ -430,7 +442,7 @@ fn serve_client(
                     sender.close();
                     return Ok(Ending::Closed);
                 }
-                let connection = ClientContext { sender, device, keys, key_session, advertisement, services, local };
+                let connection = ClientContext { sender, device, keys, key_session, advertisement, services, link };
                 if !handle_message(&connection, message_type, &data, &mut subscriptions, session)? {
                     return Ok(Ending::Closed);
                 }
@@ -438,8 +450,8 @@ fn serve_client(
             Ok(Incoming::Closed(error)) => {
                 return if error.kind() == io::ErrorKind::UnexpectedEof { Ok(Ending::Closed) } else { Err(error) };
             }
+            Ok(Incoming::Presence) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(Ending::Closed),
-            Err(RecvTimeoutError::Timeout) => {}
         }
         let step = incidents.poll(session, Instant::now());
         for message in step.messages {
@@ -504,10 +516,30 @@ fn serve_client(
                 return Ok(Ending::Closed);
             }
         }
+        if custom_sounds_listing_stale(custom_sounds_at_connect, device.voice.custom_sound_set_valid()) {
+            sender.close();
+            return Ok(Ending::Closed);
+        }
         if device.voice.changes() != voice_changes {
             voice_changes = device.voice.changes();
             if subscriptions.states {
                 for (message_type, data) in entities::voice_states(device) {
+                    sender.send(message_type, &data)?;
+                }
+            }
+        }
+        if device.sound.changes() != sound_changes {
+            sound_changes = device.sound.changes();
+            if subscriptions.states {
+                for (message_type, data) in entities::sound_states(device) {
+                    sender.send(message_type, &data)?;
+                }
+            }
+        }
+        if device.screensaver.changes() != screensaver_changes {
+            screensaver_changes = device.screensaver.changes();
+            if subscriptions.states {
+                for (message_type, data) in entities::screensaver_states(device) {
                     sender.send(message_type, &data)?;
                 }
             }
@@ -532,6 +564,12 @@ fn serve_client(
             let (message_type, data) = entities::sign_in_state(device);
             sender.send(message_type, &data)?;
         }
+        if let Some((near, state)) = entities::presence_state(device).filter(|_| subscriptions.states) {
+            if last_presence != Some(near) {
+                last_presence = Some(near);
+                sender.send(state.0, &state.1)?;
+            }
+        }
         if !subscriptions.states || last_states.elapsed() < POLL_INTERVAL {
             continue;
         }
@@ -546,12 +584,6 @@ fn serve_client(
             presence_changes = device.presence.changes();
             let (message_type, data) = entities::presence_sensitivity_state(device);
             sender.send(message_type, &data)?;
-        }
-        if let Some((near, state)) = entities::presence_state(device) {
-            if last_presence != Some(near) {
-                last_presence = Some(near);
-                sender.send(state.0, &state.1)?;
-            }
         }
         if last_sensors.elapsed() >= SENSOR_INTERVAL {
             last_sensors = Instant::now();
@@ -612,7 +644,7 @@ struct ClientContext<'a> {
     key_session: KeySession,
     advertisement: &'a Arc<Mutex<Option<mdns::Advertisement>>>,
     services: &'a Services,
-    local: Option<IpAddr>,
+    link: ApiLink,
 }
 
 fn subscribe_logs(context: &ClientContext, data: &[u8], subscriptions: &mut Subscriptions) {
@@ -769,7 +801,7 @@ fn execute_service(context: &ClientContext, data: &[u8], subscriptions: &mut Sub
         entities::DIAGNOSTICS => run_diagnostics(context, &request, subscriptions),
         entities::REPLAY_INCIDENTS => replay_incidents(context, &request, subscriptions, session),
         _ => {
-            entities::handle_service(context.device, &request, context.local);
+            entities::handle_service(context.device, &request, context.link);
             Ok(())
         }
     }
@@ -780,17 +812,22 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
     let ClientContext { sender, device, keys, key_session, advertisement, services, .. } = *context;
     let incidents = &services.incidents;
     match message_type {
-        HELLO_REQUEST => send_message(
-            sender,
-            HELLO_RESPONSE,
-            HelloResponse {
-                api_version_major: 1,
-                api_version_minor: 10,
-                server_info: format!("WallView {}", env!("CARGO_PKG_VERSION")),
-                name: device.node_name(),
-                ..Default::default()
-            },
-        )?,
+        HELLO_REQUEST => {
+            send_message(
+                sender,
+                HELLO_RESPONSE,
+                HelloResponse {
+                    api_version_major: 1,
+                    api_version_minor: 10,
+                    server_info: format!("WallView {}", env!("CARGO_PKG_VERSION")),
+                    name: device.node_name(),
+                    ..Default::default()
+                },
+            )?;
+            if key_session.key.is_some() && subscriptions.rest_session.is_none() {
+                subscriptions.rest_session = crate::radio::open_rest_client(session.peer());
+            }
+        }
         GET_TIME_RESPONSE if key_session.key.is_some() => {
             if let Some(requested) = subscriptions.pending_time_request.take() {
                 if let Ok(response) = GetTimeResponse::decode(data) {
@@ -866,13 +903,13 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 sender.send(state_type, &state)?;
             }
         }
-        SELECT_COMMAND_REQUEST => entities::handle_select(device, data),
+        SELECT_COMMAND_REQUEST => entities::handle_select(device, data, key_session.key.is_some()),
         NUMBER_COMMAND_REQUEST => {
-            if let Some((state_type, state)) = entities::handle_number(device, data) {
+            if let Some((state_type, state)) = entities::handle_number(device, data, key_session.key.is_some()) {
                 sender.send(state_type, &state)?;
             }
         }
-        SWITCH_COMMAND_REQUEST => entities::handle_switch(device, data),
+        SWITCH_COMMAND_REQUEST => entities::handle_switch(device, data, key_session.key.is_some()),
         SUBSCRIBE_BLUETOOTH_LE_ADVERTISEMENTS_REQUEST => {
             if device.bluetooth.proxy_enabled() && subscriptions.advertisements.is_none() {
                 subscriptions.advertisements = Some(device.bluetooth.subscribe());
@@ -897,13 +934,12 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 session.deliver(message_type, data);
             }
         }
-        VOICE_ASSISTANT_CONFIGURATION_REQUEST => send_message(
-            sender,
-            VOICE_ASSISTANT_CONFIGURATION_RESPONSE,
-            VoiceAssistantConfigurationResponse { max_active_wake_words: 0, ..Default::default() },
-        )?,
+        VOICE_ASSISTANT_CONFIGURATION_REQUEST => send_message(sender, VOICE_ASSISTANT_CONFIGURATION_RESPONSE, voice::wake_word_configuration(&device.voice))?,
+        VOICE_ASSISTANT_SET_CONFIGURATION => voice::set_wake_word_configuration(&device.voice, data),
         VOICE_ASSISTANT_ANNOUNCE_REQUEST => {
-            send_message(sender, VOICE_ASSISTANT_ANNOUNCE_FINISHED, VoiceAssistantAnnounceFinished { success: false })?
+            if !subscriptions.voice.as_ref().is_some_and(|session| session.deliver(message_type, data)) {
+                send_message(sender, VOICE_ASSISTANT_ANNOUNCE_FINISHED, VoiceAssistantAnnounceFinished { success: false })?
+            }
         }
         EXECUTE_SERVICE_REQUEST => execute_service(context, data, subscriptions, session)?,
         SUBSCRIBE_LOGS_REQUEST => subscribe_logs(context, data, subscriptions),
@@ -922,6 +958,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 KeyChange::Clear => {
                     let cleared = device.invalidate_sign_in().and_then(|()| keys.clear(key_session)).is_ok();
                     if cleared {
+                        crate::radio::forget_rest_client();
                         device.tokens.sign_out();
                     }
                     cleared
@@ -936,7 +973,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 *advertisement = mdns::Advertisement::start(device, keyed);
                 drop(advertisement);
                 if change == KeyChange::Clear {
-                    device.restart_kiosk();
+                    device.restart_kiosk_signed_out();
                 }
             }
         }
@@ -945,10 +982,22 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
     Ok(true)
 }
 
+fn custom_sounds_listing_stale(at_connect: bool, now: bool) -> bool {
+    at_connect != now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bluetooth::Advertisement;
+
+    #[test]
+    fn the_connection_closes_when_the_custom_sound_set_appears_or_disappears() {
+        assert!(!custom_sounds_listing_stale(false, false));
+        assert!(!custom_sounds_listing_stale(true, true));
+        assert!(custom_sounds_listing_stale(false, true));
+        assert!(custom_sounds_listing_stale(true, false));
+    }
 
     #[test]
     fn batches_advertisements_by_sixteen() {

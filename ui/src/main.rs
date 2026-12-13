@@ -1,4 +1,6 @@
 mod facts;
+#[cfg(any(target_os = "linux", test))]
+mod fade;
 mod paint;
 mod screen;
 mod screens;
@@ -9,6 +11,8 @@ mod spike;
 mod strings;
 mod svgpath;
 mod text;
+#[cfg(any(target_os = "linux", test))]
+mod touch;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -20,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use facts::{Facts, Network, Tracker};
 use paint::Canvas;
-use screen::Screen;
+use screen::{Screen, Situation};
 use screens::{Kind, LocalTime, View};
 use strings::Language;
 use text::Fonts;
@@ -84,10 +88,10 @@ fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), Str
 #[cfg(target_os = "linux")]
 fn spike_ui(fonts: &Path, uid: &str, cycles: &str, shown: &str, hidden: &str) -> Result<(), String> {
     let fonts = Fonts::load(fonts).map_err(|error| format!("fonts: {error}"))?;
-    let (name, kind, facts, time) = fixtures().swap_remove(5);
+    let (name, kind, facts, time) = fixtures().swap_remove(7);
     let view = View { kind, facts: &facts, strings: Language::English.strings(), time };
     eprintln!("wallview-ui: spike shows {name}");
-    let (pixmap, _) = draw(&fonts, &view);
+    let (pixmap, ..) = draw(&fonts, &view);
     spike::ui(&pixmap, optional_uid(uid)?, number(cycles)?, Duration::from_millis(number(shown)?), Duration::from_millis(number(hidden)?))
 }
 
@@ -101,10 +105,10 @@ fn spike_taps(x: &str, y: &str, count: &str, interval: &str) -> Result<(), Strin
     spike::taps(number(x)?, number(y)?, number(count)?, Duration::from_millis(number(interval)?))
 }
 
-fn draw(fonts: &Fonts, view: &View) -> (tiny_skia::Pixmap, Vec<String>) {
+fn draw(fonts: &Fonts, view: &View) -> (tiny_skia::Pixmap, Vec<String>, Vec<String>) {
     let mut canvas = Canvas::new(fonts, screens::background());
     screens::draw(&mut canvas, view);
-    (canvas.pixmap, canvas.clipped)
+    (canvas.pixmap, canvas.clipped, canvas.shortened)
 }
 
 fn save(pixmap: &tiny_skia::Pixmap, path: &Path) -> Result<(), String> {
@@ -131,57 +135,254 @@ fn sample() -> Facts {
         time_synchronized: true,
         zone: Some("CET-1CEST,M3.5.0,M10.5.0/3".into()),
         display_on: true,
+        sleep: screen::Sleep::None,
+        dark_room: false,
         update_state: "good".into(),
         overheating: false,
         storage_problem: false,
+        signed_in: Some(true),
         browser_page: None,
+        browser_failing: false,
+        browser_stalled: false,
+        browser_certificate: false,
     }
 }
+
+const LONGEST_SSID: &str = "Vodafone-Homebox-ABCD1234-Guests";
+const LONGEST_SPACED_SSID: &str = "Síť Novákových přízemí 5G";
+const LONG_PANEL_NAME: &str = "WallView Obývací pokoj v podkroví";
+const LONG_VALUE_FIXTURES: [&str; 11] = [
+    "boot-wifi-longest-name",
+    "boot-wifi-longest-spaced-name",
+    "offline-wifi-longest-spaced-name",
+    "offline-wifi-clock-longest-name",
+    "offline-wifi-clock-longest-spaced-name",
+    "setup-home-assistant-longest-name",
+    "setup-home-assistant-long-panel-name",
+    "setup-dashboard-long-panel-name",
+    "info-longest-name",
+    "info-long-panel-name",
+    "info-longest-version",
+];
 
 fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
     let facts = sample();
     let time = Some(LocalTime { hour: 14, minute: 27, weekday: 0, day: 1, month: 11 });
+    let long_names = [("Vodafone-ABCD1234", -48), ("HomeNet", -55), ("Novak 2.4G", -71)]
+        .into_iter()
+        .map(|(ssid, dbm)| Network { ssid: ssid.into(), signal_dbm: Some(dbm) })
+        .collect();
+    let too_long_names =
+        [("Vodafone-Homebox-ABCD1234-Guest", -50), ("Telekom-FRITZ-Box-7590-XY-5GHz", -62), ("Office-Secure-Second-Floor-East", -75)]
+            .into_iter()
+            .map(|(ssid, dbm)| Network { ssid: ssid.into(), signal_dbm: Some(dbm) })
+            .collect();
     let wifi_lost = Facts { wifi_connected: false, signal_dbm: None, address: None, ..facts.clone() };
     vec![
         ("boot-wifi", Kind::Boot, Facts { home_assistant_connected: false, ..wifi_lost.clone() }, None),
+        (
+            "boot-wifi-long-name",
+            Kind::Boot,
+            Facts { ssid: Some("Office-Secure".into()), home_assistant_connected: false, ..wifi_lost.clone() },
+            None,
+        ),
+        (
+            "boot-wifi-medium-name",
+            Kind::Boot,
+            Facts { ssid: Some("Novak 2.4G".into()), home_assistant_connected: false, ..wifi_lost.clone() },
+            None,
+        ),
         ("boot-home-assistant", Kind::Boot, Facts { home_assistant_connected: false, ..facts.clone() }, None),
         ("setup-wifi", Kind::Setup, Facts { wifi_configured: false, api_key: false, ..wifi_lost.clone() }, None),
+        (
+            "setup-wifi-long-name",
+            Kind::Setup,
+            Facts { wifi_configured: false, api_key: false, in_range: long_names, ..wifi_lost.clone() },
+            None,
+        ),
+        (
+            "setup-wifi-too-long-names",
+            Kind::Setup,
+            Facts { wifi_configured: false, api_key: false, in_range: too_long_names, ..wifi_lost.clone() },
+            None,
+        ),
         ("setup-home-assistant", Kind::Setup, Facts { api_key: false, ..facts.clone() }, None),
-        ("setup-dashboard", Kind::Setup, facts.clone(), None),
+        ("setup-dashboard", Kind::Setup, Facts { signed_in: Some(false), ..facts.clone() }, None),
         ("offline-home-assistant", Kind::Offline, Facts { home_assistant_connected: false, ..facts.clone() }, time),
         ("offline-no-time", Kind::Offline, Facts { home_assistant_connected: false, ..facts.clone() }, None),
         ("offline-wifi", Kind::Offline, wifi_lost.clone(), None),
+        ("offline-wifi-clock", Kind::Offline, Facts { ssid: Some("Office-Secure".into()), ..wifi_lost.clone() }, time),
         ("info", Kind::Info, facts.clone(), None),
         ("info-overheating", Kind::Info, Facts { overheating: true, update_state: "rolled back".into(), ..facts.clone() }, None),
-        ("info-wifi-lost", Kind::Info, Facts { home_assistant_connected: false, ..wifi_lost }, None),
+        ("info-wifi-lost", Kind::Info, Facts { home_assistant_connected: false, ..wifi_lost.clone() }, None),
+        ("info-overheating-wrapped", Kind::Info, Facts { overheating: true, ..facts.clone() }, None),
+        (
+            "info-long-values",
+            Kind::Info,
+            Facts {
+                storage_problem: true,
+                ssid: Some("Vodafone-ABCD1234".into()),
+                signal_dbm: Some(-80),
+                version: "2026.12.10.dev3".into(),
+                update_state: "failed".into(),
+                ..facts.clone()
+            },
+            None,
+        ),
+        (
+            "boot-wifi-longest-name",
+            Kind::Boot,
+            Facts { ssid: Some(LONGEST_SSID.into()), home_assistant_connected: false, ..wifi_lost.clone() },
+            None,
+        ),
+        ("offline-wifi-longest-spaced-name", Kind::Offline, Facts { ssid: Some(LONGEST_SPACED_SSID.into()), ..wifi_lost.clone() }, None),
+        ("offline-wifi-clock-longest-name", Kind::Offline, Facts { ssid: Some(LONGEST_SSID.into()), ..wifi_lost.clone() }, time),
+        (
+            "setup-home-assistant-longest-name",
+            Kind::Setup,
+            Facts { api_key: false, ssid: Some(LONGEST_SSID.into()), ..facts.clone() },
+            None,
+        ),
+        ("info-longest-name", Kind::Info, Facts { ssid: Some(LONGEST_SSID.into()), signal_dbm: Some(-80), ..facts.clone() }, None),
+        (
+            "info-longest-spaced-name",
+            Kind::Info,
+            Facts { ssid: Some(LONGEST_SPACED_SSID.into()), signal_dbm: Some(-80), ..facts.clone() },
+            None,
+        ),
+        (
+            "setup-dashboard-long-panel-name",
+            Kind::Setup,
+            Facts { name: LONG_PANEL_NAME.into(), signed_in: Some(false), ..facts.clone() },
+            None,
+        ),
+        ("info-long-panel-name", Kind::Info, Facts { name: LONG_PANEL_NAME.into(), ..facts.clone() }, None),
+        (
+            "boot-wifi-longest-spaced-name",
+            Kind::Boot,
+            Facts { ssid: Some(LONGEST_SPACED_SSID.into()), home_assistant_connected: false, ..wifi_lost.clone() },
+            None,
+        ),
+        (
+            "offline-wifi-clock-longest-spaced-name",
+            Kind::Offline,
+            Facts { ssid: Some(LONGEST_SPACED_SSID.into()), ..wifi_lost.clone() },
+            time,
+        ),
+        (
+            "setup-home-assistant-long-panel-name",
+            Kind::Setup,
+            Facts { api_key: false, name: LONG_PANEL_NAME.into(), ..facts.clone() },
+            None,
+        ),
+        (
+            "info-long-address-and-version",
+            Kind::Info,
+            Facts {
+                address: Some("2001:0db8:85a3:1234:5678:8a2e:0370:7334".into()),
+                version: "2026.12.10.dev128+g9faef2e".into(),
+                ..facts.clone()
+            },
+            None,
+        ),
+        (
+            "info-longest-version",
+            Kind::Info,
+            Facts { version: "2026.12.10.dev128+g9faef2e.d20261207.dirty.build.host.local".into(), ..facts.clone() },
+            None,
+        ),
+        ("info-compressed-address", Kind::Info, Facts { address: Some("2a02:2001:2001:2001:c0::1".into()), ..facts.clone() }, None),
+        ("signed-out", Kind::SignedOut { help: false }, Facts { browser_page: Some("authorize".into()), ..facts.clone() }, None),
+        ("signed-out-help", Kind::SignedOut { help: true }, Facts { browser_page: Some("authorize".into()), ..facts.clone() }, None),
+        ("dashboard-problem", Kind::DashboardProblem, Facts { browser_page: Some("error".into()), ..facts.clone() }, None),
+        (
+            "dashboard-problem-certificate",
+            Kind::DashboardProblem,
+            Facts { browser_page: Some("error".into()), browser_certificate: true, ..facts.clone() },
+            None,
+        ),
+        ("dashboard-problem-browser", Kind::DashboardProblem, Facts { browser_failing: true, ..facts.clone() }, None),
+        (
+            "dashboard-problem-no-answer",
+            Kind::DashboardProblem,
+            Facts { browser_page: Some("error".into()), home_assistant_connected: false, ..facts.clone() },
+            None,
+        ),
+        ("screensaver", Kind::Clock { night: false }, facts.clone(), time),
+        ("screensaver-night", Kind::Clock { night: true }, facts.clone(), time),
+        (
+            "screensaver-morning-long-date",
+            Kind::Clock { night: false },
+            facts.clone(),
+            Some(LocalTime { hour: 10, minute: 8, weekday: 3, day: 30, month: 10 }),
+        ),
+        (
+            "screensaver-night-long-date",
+            Kind::Clock { night: true },
+            facts.clone(),
+            Some(LocalTime { hour: 0, minute: 0, weekday: 2, day: 30, month: 8 }),
+        ),
     ]
 }
 
 fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     let fonts = Fonts::load(fonts).map_err(|error| format!("fonts: {error}"))?;
-    let mut clipped = Vec::new();
+    let mut problems = Vec::new();
+    let mut unused: Vec<&str> = LONG_VALUE_FIXTURES.to_vec();
     for language in Language::ALL {
         let directory = output.join(language.code());
         std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
         for (name, kind, facts, time) in fixtures() {
             let view = View { kind, facts: &facts, strings: language.strings(), time };
-            let (pixmap, problems) = draw(&fonts, &view);
+            let (pixmap, clipped, shortened) = draw(&fonts, &view);
             save(&pixmap, &directory.join(format!("{name}.png")))?;
-            clipped.extend(problems.into_iter().map(|text| format!("{}/{name}: {text}", language.code())));
+            let at = |text: String, kind: &str| format!("{}/{name}: {kind}: {text}", language.code());
+            problems.extend(clipped.into_iter().map(|text| at(text, "clipped")));
+            if !shortened.is_empty() {
+                unused.retain(|listed| *listed != name);
+            }
+            if !LONG_VALUE_FIXTURES.contains(&name) {
+                problems.extend(shortened.into_iter().map(|text| at(text, "shortened")));
+            }
         }
+        save(&black(), &directory.join("display-off.png"))?;
     }
-    if clipped.is_empty() {
+    problems.extend(unused.into_iter().map(|name| format!("{name}: listed as a long-value fixture but shortens nothing")));
+    if problems.is_empty() {
         return Ok(());
     }
-    Err(format!("clipped text:\n{}", clipped.join("\n")))
+    Err(format!("text that does not fit:\n{}", problems.join("\n")))
 }
 
-fn kind(screen: Screen) -> Option<Kind> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Surface {
+    Nothing,
+    Black,
+    Frame(Kind),
+}
+
+fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool) -> Surface {
+    match screen {
+        Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room }),
+        Screen::Screensaver | Screen::DisplayOff => Surface::Black,
+        other => kind(other, situation).map_or(Surface::Nothing, Surface::Frame),
+    }
+}
+
+fn black() -> tiny_skia::Pixmap {
+    let mut pixmap = tiny_skia::Pixmap::new(paint::SIZE, paint::SIZE).expect("a valid size");
+    pixmap.fill(tiny_skia::Color::BLACK);
+    pixmap
+}
+
+fn kind(screen: Screen, situation: &Situation) -> Option<Kind> {
     match screen {
         Screen::Boot => Some(Kind::Boot),
         Screen::Setup => Some(Kind::Setup),
         Screen::Offline => Some(Kind::Offline),
         Screen::Info => Some(Kind::Info),
+        Screen::SignedOut => Some(Kind::SignedOut { help: situation.signed_out_help }),
+        Screen::DashboardProblem => Some(Kind::DashboardProblem),
         _ => None,
     }
 }
@@ -209,7 +410,7 @@ fn local_time(zone: &str) -> Option<LocalTime> {
     })
 }
 
-type Shown = (Screen, Facts, Option<(u32, u32, u32)>);
+type Shown = (Screen, Surface, Facts, Option<(u32, u32, u32)>);
 
 fn until_next_minute() -> Duration {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -242,21 +443,61 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         let Some(current) = &facts else {
             continue;
         };
-        let screen = screen::choose(&tracker.situation(current, Instant::now()));
+        let situation = tracker.situation(current, Instant::now());
+        let screen = screen::service_screen(&situation);
         let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(local_time);
+        let surface = surface(screen, &situation, time, current.dark_room);
         let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
-        if shown.as_ref().is_some_and(|(screen_shown, facts_shown, minute_shown)| {
-            *screen_shown == screen && facts_shown == current && *minute_shown == minute
+        if shown.as_ref().is_some_and(|(screen_shown, surface_shown, facts_shown, minute_shown)| {
+            *screen_shown == screen && *surface_shown == surface && facts_shown == current && *minute_shown == minute
         }) {
             continue;
         }
-        if shown.as_ref().is_none_or(|(screen_shown, _, _)| *screen_shown != screen) {
+        if shown.as_ref().is_none_or(|(screen_shown, ..)| *screen_shown != screen) {
             eprintln!("wallview-ui: screen {}", screen.name());
         }
-        if let Some(kind) = kind(screen) {
-            let view = View { kind, facts: current, strings: language.strings(), time };
-            save(&draw(&fonts, &view).0, png)?;
+        match surface {
+            Surface::Frame(kind) => {
+                let view = View { kind, facts: current, strings: language.strings(), time };
+                save(&draw(&fonts, &view).0, png)?;
+            }
+            Surface::Black => save(&black(), png)?,
+            Surface::Nothing => {}
         }
-        shown = Some((screen, current.clone(), minute));
+        shown = Some((screen, surface, current.clone(), minute));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_out_turns_to_its_help_with_the_situation() {
+        let waiting = Situation { signed_out: true, ..Situation::default() };
+        assert_eq!(kind(Screen::SignedOut, &waiting), Some(Kind::SignedOut { help: false }));
+        let help = Situation { signed_out_help: true, ..waiting };
+        assert_eq!(kind(Screen::SignedOut, &help), Some(Kind::SignedOut { help: true }));
+        assert_eq!(kind(Screen::DashboardProblem, &waiting), Some(Kind::DashboardProblem));
+        assert_eq!(kind(Screen::Dashboard, &waiting), None);
+    }
+
+    #[test]
+    fn sleep_screens_draw_the_clock_only_with_the_time() {
+        let situation = Situation::default();
+        let time = Some(LocalTime { hour: 21, minute: 43, weekday: 4, day: 11, month: 11 });
+        assert_eq!(surface(Screen::Screensaver, &situation, time, false), Surface::Frame(Kind::Clock { night: false }));
+        assert_eq!(surface(Screen::Screensaver, &situation, time, true), Surface::Frame(Kind::Clock { night: true }));
+        assert_eq!(surface(Screen::Screensaver, &situation, None, true), Surface::Black);
+        assert_eq!(surface(Screen::DisplayOff, &situation, time, false), Surface::Black);
+        assert_eq!(surface(Screen::Dashboard, &situation, time, false), Surface::Nothing);
+        assert_eq!(surface(Screen::Offline, &situation, time, false), Surface::Frame(Kind::Offline));
+    }
+
+    #[test]
+    fn every_long_value_fixture_exists() {
+        let names: Vec<&str> = fixtures().into_iter().map(|(name, ..)| name).collect();
+        let missing: Vec<&&str> = LONG_VALUE_FIXTURES.iter().filter(|name| !names.contains(name)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 }

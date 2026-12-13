@@ -1,9 +1,13 @@
 mod api;
 mod bluetooth;
 mod brightness;
+mod browser_allowed;
+mod browser_grant;
 mod clock;
+mod control_centre;
 mod command;
 mod config;
+mod dark_room;
 mod device;
 mod diagnostics;
 mod discovery;
@@ -11,6 +15,7 @@ mod engine;
 mod esphome;
 mod improv;
 mod incidents;
+mod kiosk;
 mod log;
 mod mdns;
 mod media;
@@ -18,14 +23,19 @@ mod mqtt;
 mod mqtt_discovery;
 mod os_release;
 mod presence;
+mod push;
 mod radio;
 mod redact;
+mod screensaver;
+mod settings;
+mod sound;
 mod storage;
 mod tokens;
 mod ui;
 mod update;
 mod versions;
 mod voice;
+mod webkit;
 mod wifi;
 
 use std::path::Path;
@@ -60,6 +70,9 @@ fn main() {
     if arguments.get(1).map(String::as_str) == Some("redact") {
         std::process::exit(redact::cli());
     }
+    if arguments.get(1).map(String::as_str) == Some("radio-check") {
+        std::process::exit(radio::check_command(&arguments[2..]));
+    }
     let device = Device::detect();
     device.voice.apply_volume();
     device.media.speaker().set_tuned(device.voice.speaker_tuning());
@@ -67,6 +80,8 @@ fn main() {
     if storage::ready() {
         storage::remove_leftovers();
     }
+    thread::spawn(browser_grant::run);
+    device.screensaver.resume_after_the_clock(&device);
 
     if Path::new(MQTT_CONFIG).exists() {
         match Config::load(MQTT_CONFIG) {
@@ -84,6 +99,10 @@ fn main() {
     thread::spawn(move || brightness::run(brightness_device));
     let presence_device = device.clone();
     thread::spawn(move || presence::run(presence_device));
+    let dark_room_device = device.clone();
+    thread::spawn(move || dark_room::run(dark_room_device));
+    let screensaver_device = device.clone();
+    thread::spawn(move || screensaver::run(screensaver_device));
     start_improv_when_needed(device.clone());
     let update = device.update.clone();
     thread::spawn(move || update::run(update));
@@ -91,6 +110,9 @@ fn main() {
     thread::spawn(move || update::watch(watched_update));
     let engine = device.engine.clone();
     thread::spawn(move || engine::run(engine));
+    let watched_engine = device.engine.clone();
+    let probe_device = device.clone();
+    thread::spawn(move || engine::watch(watched_engine, move |origin| tokens::probe(&probe_device.url(), origin)));
     let tokens_device = device.clone();
     thread::spawn(move || tokens::run(tokens_device));
     let discovery_device = device.clone();
