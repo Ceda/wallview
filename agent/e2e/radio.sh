@@ -10,16 +10,14 @@ AGENT=$(realpath "$1")
 PYTHON=$2
 SOURCE=$(cd "$HERE/.." && pwd)
 WORK=$(mktemp -d)
-cp -p "$AGENT" "$WORK/agent-release"
-trap 'cp -p "$WORK/agent-release" "$AGENT"; rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"' EXIT
 
 BUILD_USER=${SUDO_USER:-root}
 BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6)
 PINS=$("$PYTHON" "$HERE/radio.py" --pins)
-sudo -u "$BUILD_USER" env HOME="$BUILD_HOME" PATH="$BUILD_HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$SOURCE/target" \
+sudo -u "$BUILD_USER" env HOME="$BUILD_HOME" PATH="$BUILD_HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$SOURCE/target/radio-test-pins" \
 	WALLVIEW_RADIO_EXTRA_PINS="$PINS" cargo build --locked --features radio-test-pins --bin wallview-agent --manifest-path "$SOURCE/Cargo.toml"
-cp "$SOURCE/target/debug/wallview-agent" "$WORK/agent-test-pins"
-cp -p "$WORK/agent-release" "$AGENT"
+TEST_PINS_AGENT=$SOURCE/target/radio-test-pins/debug/wallview-agent
 
 dd if=/dev/zero of="$WORK/data.img" bs=1M count=16 status=none
 mkfs.ext4 -q -F "$WORK/data.img"
@@ -34,7 +32,7 @@ mount --bind '$WORK/data' /data
 mount -t tmpfs tmpfs /run
 mkdir -p /data/wallview /run/wallview
 touch /run/wallview/storage-ready
-'$PYTHON' '$HERE/radio.py' '$WORK/agent-test-pins' '$WORK' '$WORK/agent-release'
+'$PYTHON' '$HERE/radio.py' '$TEST_PINS_AGENT' '$WORK' '$AGENT'
 " || status=$?
 if [ "$status" -ne 0 ]; then
 	echo "--- agent log" >&2

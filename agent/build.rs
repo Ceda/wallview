@@ -22,7 +22,7 @@ fn pinned_line(line: &str) -> Option<Pin> {
 
 fn package_pins() -> Result<Vec<Pin>, String> {
     let text = fs::read_to_string(PIN_FILE).map_err(|error| format!("cannot read {PIN_FILE}: {error}"))?;
-    let pins: Vec<Pin> = text.lines().filter_map(pinned_line).collect();
+    let pins: Vec<Pin> = text.split('\n').filter_map(pinned_line).collect();
     if pins.is_empty() {
         return Err(format!("{PIN_FILE} pins no .gbl image"));
     }
