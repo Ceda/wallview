@@ -21,11 +21,13 @@ dd if=/dev/zero of="$WORK/data.img" bs=1M count=16 status=none
 mkfs.ext4 -q -F "$WORK/data.img"
 mkdir -p "$WORK/data"
 status=0
-unshare -mn sh -eu -c "
+unshare -mnpf sh -eu -c "
 ip link set lo up
 ip link add wlan0 type dummy
 ip link set wlan0 up
 mount --make-rprivate /
+mount -t sysfs sysfs /sys
+mount -t proc proc /proc
 mount -o loop '$WORK/data.img' '$WORK/data'
 mount --bind '$WORK/data' /data
 mount -t tmpfs tmpfs /run
