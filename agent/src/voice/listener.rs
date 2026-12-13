@@ -570,6 +570,7 @@ mod tests {
         let mut counting = Counting::new("rearm", &["okay_nabu"], false);
         counter(&mut counting).advance(100, MINUTE_SAMPLES / 4, vec![0.72, 0.0]);
         counting.hear_seconds(1, false);
+        counting.hear_seconds(1, true);
         counting.listener.restart(4000, false);
         counting.hear_seconds(1, false);
         counter(&mut counting).advance(200, MINUTE_SAMPLES / 4, vec![0.1, 0.0]);

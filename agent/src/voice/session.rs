@@ -836,6 +836,7 @@ impl Worker {
         if mode != Mode::PanelWakeWord {
             self.listener = None;
             self.listener_for = None;
+            self.counted_run = None;
             return;
         }
         let active = self.device.voice.wake_words();
@@ -851,6 +852,7 @@ impl Worker {
             return;
         }
         self.listener = None;
+        self.counted_run = None;
         let directory = Path::new(listener::MODEL_DIRECTORY);
         let counter = measure::wake_count_files().map(|(counts, flag)| Counter::new(counts, flag));
         let ids = match counter {
