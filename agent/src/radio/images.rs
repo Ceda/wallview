@@ -31,6 +31,8 @@ impl Firmware {
         match name {
             "zigbee_ncp" => Some(Firmware::ZigbeeNcp),
             "zigbee_router" => Some(Firmware::ZigbeeRouter),
+            #[cfg(feature = "radio-test-pins")]
+            "zigbee_router_guard_report" => Some(Firmware::ZigbeeRouter),
             "openthread_rcp" => Some(Firmware::OpenThreadRcp),
             _ => None,
         }
@@ -233,6 +235,19 @@ mod tests {
         assert_eq!(images[1].firmware, Firmware::OpenThreadRcp);
         assert!(images[1].read().is_ok());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_guard_report_image_is_known_only_to_a_test_pins_build() {
+        let report = image(r#"{"fw_type":"zigbee_router_guard_report","sdk_version":"2026.6.1","baudrate":115200}"#, 512);
+        let described = describe(&report);
+        if cfg!(feature = "radio-test-pins") {
+            assert_eq!(described, Ok((Firmware::ZigbeeRouter, "2026.6.1".to_string())));
+        } else {
+            assert_eq!(described, Err("unknown firmware type zigbee_router_guard_report".to_string()));
+        }
+        let router = image(r#"{"fw_type":"zigbee_router","sdk_version":"2026.6.1","baudrate":115200}"#, 512);
+        assert_eq!(describe(&router), Ok((Firmware::ZigbeeRouter, "2026.6.1".to_string())));
     }
 
     #[test]
