@@ -7,7 +7,7 @@ use num_complex::Complex64;
 use crate::voice::aec::fft::Fft;
 use crate::voice::aec::{Preset, BLOCK};
 use crate::voice::echo::{self, EchoPath, ReferenceConditioner, SharedLoopback, DECIMATION, DECIMATOR_TAPS, REFERENCE_CHANNELS, REFERENCE_RATE};
-use crate::voice::microphone::{high_pass, Conditioner, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SAMPLE_RATE, SETTLE_SAMPLES};
+use crate::voice::microphone::{high_pass, Chunk, Conditioner, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SAMPLE_RATE, SETTLE_SAMPLES};
 
 pub const MICROPHONE_PERIOD: usize = 512;
 pub const REFERENCE_PERIOD: usize = 1536;
@@ -81,9 +81,9 @@ fn schedule(input: &Input) -> Vec<(f64, Event)> {
     events
 }
 
-fn samples(chunks: Vec<Vec<u8>>, target: &mut Vec<i16>) {
+fn samples(chunks: Vec<Chunk>, target: &mut Vec<i16>) {
     for chunk in chunks {
-        target.extend(chunk.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
+        target.extend(chunk.stream.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])));
     }
 }
 

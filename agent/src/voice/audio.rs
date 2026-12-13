@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use super::aec::Preset;
 use super::echo::{self, EchoPath, Reference, ReferenceConditioner, SharedLoopback};
 use super::measure::{self, InjectedInput};
-use super::microphone::{high_pass, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
+use super::microphone::{high_pass, Chunk, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
 use crate::media::{Claim, Format, Speaker, Tuning, CEILING_DBFS};
 
 pub use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
@@ -221,7 +221,7 @@ fn spawn_reader(
     mut source: impl Read + Send + 'static,
     mut conditioner: Conditioner,
     gain: impl Fn() -> i32 + Send + 'static,
-    deliver: impl Fn(Vec<u8>) -> bool + Send + 'static,
+    deliver: impl Fn(Chunk) -> bool + Send + 'static,
     ended: impl FnOnce(&AtomicBool) + Send + 'static,
     stopping: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
@@ -267,7 +267,7 @@ impl Capture {
         echo_cancellation: Option<Preset>,
         injection: Option<measure::Injection>,
         meter: Meter,
-        deliver: impl Fn(Vec<u8>) -> bool + Send + 'static,
+        deliver: impl Fn(Chunk) -> bool + Send + 'static,
         ended: impl FnOnce(&AtomicBool) + Send + 'static,
     ) -> io::Result<Self> {
         if let Some((injection, file)) = injection.and_then(|injection| Some((injection, measure::take_input(Path::new(measure::TEST_DIRECTORY), injection)?))) {

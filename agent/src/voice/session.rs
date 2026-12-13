@@ -22,7 +22,7 @@ use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
-use super::microphone::{Meter, SETTLE_SAMPLES};
+use super::microphone::{Chunk, Meter, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -52,7 +52,7 @@ const TIMER_FINISHED: i32 = 3;
 
 enum Inbound {
     Api(u16, Vec<u8>),
-    Microphone(u64, Vec<u8>),
+    Microphone(u64, Chunk),
     MicrophoneEnded(u64),
     PlaybackFinished(u64, bool),
 }
@@ -81,7 +81,7 @@ impl Inbox {
         let _ = self.messages.send(message);
     }
 
-    fn microphone(&self, generation: u64, chunk: Vec<u8>) -> bool {
+    fn microphone(&self, generation: u64, chunk: Chunk) -> bool {
         if !reserve(&self.queued.microphone, 1, MICROPHONE_QUEUE) {
             return true;
         }
@@ -646,13 +646,13 @@ impl Worker {
                 }
                 Ok(Vec::new())
             }
-            Inbound::Microphone(generation, mut chunk) => {
+            Inbound::Microphone(generation, Chunk { wake, stream: mut chunk }) => {
                 if generation != self.capture_generation || self.capture.is_none() || self.device.voice.muted() {
                     return Ok(Vec::new());
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = self.hear(now, &chunk);
+                let actions = self.hear(now, &wake);
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
@@ -1158,7 +1158,7 @@ impl Worker {
         let chunks = self.inbox.clone();
         let ends = self.inbox.clone();
         let gate = self.device.voice.clone();
-        let deliver = move |chunk: Vec<u8>| gate.muted() || chunks.microphone(generation, chunk);
+        let deliver = move |chunk: Chunk| gate.muted() || chunks.microphone(generation, chunk);
         let ended = move |_: &AtomicBool| ends.post(Inbound::MicrophoneEnded(generation));
         let (sound, speaker, metered) = (self.device.sound.clone(), self.device.media.speaker().clone(), self.device.voice.clone());
         let meter: Meter = Box::new(move |mean_square| {
@@ -1485,7 +1485,7 @@ mod tests {
         }
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &chunk));
         for _ in 0..MICROPHONE_QUEUE * 2 {
-            assert!(inbox.microphone(1, vec![0; 4]));
+            assert!(inbox.microphone(1, Chunk { wake: vec![0; 4], stream: vec![0; 4] }));
         }
         inbox.post(Inbound::PlaybackFinished(1, true));
         let received: Vec<Inbound> = messages.try_iter().collect();
@@ -1496,10 +1496,10 @@ mod tests {
             inbox.taken(message);
         }
         assert!(inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(inbox.microphone(1, vec![0; 4]));
+        assert!(inbox.microphone(1, Chunk { wake: vec![0; 4], stream: vec![0; 4] }));
         drop(messages);
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(!inbox.microphone(1, vec![0; 4]));
+        assert!(!inbox.microphone(1, Chunk { wake: vec![0; 4], stream: vec![0; 4] }));
     }
 
     #[test]

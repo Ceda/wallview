@@ -13,16 +13,40 @@ const OUTPUT_HIGH_PASS_HZ: f64 = 120.0;
 const OUTPUT_HIGH_PASS_QS: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_377];
 const CAPTURE_TO_OUTPUT: f64 = 1.0 / 65_536.0;
 const FULL_SCALE: f64 = 32_768.0;
+pub const WAKE_GAIN_DB: i32 = 24;
 
 pub type Meter = Box<dyn FnMut(f64) + Send>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub wake: Vec<u8>,
+    pub stream: Vec<u8>,
+}
+
+struct Output {
+    pending: Vec<u8>,
+    limiter: Limiter,
+}
+
+impl Output {
+    fn new() -> Self {
+        Output { pending: Vec::new(), limiter: Limiter::new(SAMPLE_RATE as f64) }
+    }
+
+    fn emit(&mut self, filtered: f64, factor: f32) {
+        let limited = self.limiter.run(filtered * f64::from(factor) / FULL_SCALE) * FULL_SCALE;
+        let sample = limited.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        self.pending.extend_from_slice(&sample.to_le_bytes());
+    }
+}
 
 pub struct Conditioner {
     settle: usize,
     high_pass: Biquad,
     output_high_pass: [Biquad; 2],
-    pending: Vec<u8>,
     partial: Vec<u8>,
-    limiter: Limiter,
+    stream: Output,
+    wake: Output,
     echo: Option<EchoPath>,
     meter: Option<Meter>,
     metered_sum: f64,
@@ -43,12 +67,13 @@ fn output_high_pass() -> [Biquad; 2] {
     [first, Biquad::high_pass_retuning(&high_pass(), &second)]
 }
 
-fn emit(pending: &mut Vec<u8>, sections: &mut [Biquad; 2], limiter: &mut Limiter, output: f32, factor: f32) {
+fn filter(sections: &mut [Biquad; 2], output: f32) -> f64 {
     let finite = if output.is_finite() { f64::from(output) } else { 0.0 };
-    let filtered = sections.iter_mut().fold(finite, |value, section| section.run(value));
-    let limited = limiter.run(filtered * f64::from(factor) / FULL_SCALE) * FULL_SCALE;
-    let sample = limited.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
-    pending.extend_from_slice(&sample.to_le_bytes());
+    sections.iter_mut().fold(finite, |value, section| section.run(value))
+}
+
+fn factor(gain_db: i32) -> f32 {
+    10f32.powf(gain_db as f32 / 20.0)
 }
 
 impl Conditioner {
@@ -57,9 +82,9 @@ impl Conditioner {
             settle: SETTLE_SAMPLES,
             high_pass: high_pass(),
             output_high_pass: output_high_pass(),
-            pending: Vec::new(),
             partial: Vec::new(),
-            limiter: Limiter::new(SAMPLE_RATE as f64),
+            stream: Output::new(),
+            wake: Output::new(),
             echo: None,
             meter: None,
             metered_sum: 0.0,
@@ -85,7 +110,13 @@ impl Conditioner {
     }
 
     pub fn delay(&self) -> usize {
-        self.limiter.lookahead()
+        self.stream.limiter.lookahead()
+    }
+
+    fn emit(&mut self, output: f32, stream_factor: f32, wake_factor: f32) {
+        let filtered = filter(&mut self.output_high_pass, output);
+        self.stream.emit(filtered, stream_factor);
+        self.wake.emit(filtered, wake_factor);
     }
 
     pub fn with_echo(echo: EchoPath) -> Self {
@@ -97,8 +128,8 @@ impl Conditioner {
         self.echo.as_mut()
     }
 
-    pub fn push(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Vec<u8>> {
-        let factor = 10f32.powf(gain_db as f32 / 20.0);
+    pub fn push(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Chunk> {
+        let (stream_factor, wake_factor) = (factor(gain_db), factor(WAKE_GAIN_DB));
         let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
         self.partial.extend_from_slice(interleaved);
         let whole = self.partial.len() / frame_bytes * frame_bytes;
@@ -114,27 +145,31 @@ impl Conditioner {
             self.measure(filtered);
             let output = filtered as f32;
             match self.echo {
-                None => emit(&mut self.pending, &mut self.output_high_pass, &mut self.limiter, output, factor),
+                None => self.emit(output, stream_factor, wake_factor),
                 Some(_) => normalised.push(output / FULL_SCALE as f32),
             }
         }
-        if let Some(path) = &mut self.echo {
-            let processed = match path.push(&normalised) {
+        let processed = match &mut self.echo {
+            None => Vec::new(),
+            Some(path) => match path.push(&normalised) {
                 Echo::Samples(samples) => samples,
                 Echo::Ended(samples) => {
                     crate::log_warning!("voice: the speaker loopback ended, echo cancellation off until the microphone reopens");
                     self.echo = None;
                     samples
                 }
-            };
-            for sample in processed {
-                emit(&mut self.pending, &mut self.output_high_pass, &mut self.limiter, sample * FULL_SCALE as f32, factor);
-            }
+            },
+        };
+        for sample in processed {
+            self.emit(sample * FULL_SCALE as f32, stream_factor, wake_factor);
         }
-        self.limiter.resync();
+        self.stream.limiter.resync();
+        self.wake.limiter.resync();
         let mut chunks = Vec::new();
-        while self.pending.len() >= CHUNK_SAMPLES * 2 {
-            chunks.push(self.pending.drain(..CHUNK_SAMPLES * 2).collect());
+        while self.stream.pending.len() >= CHUNK_SAMPLES * 2 {
+            let stream = self.stream.pending.drain(..CHUNK_SAMPLES * 2).collect();
+            let wake = self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect();
+            chunks.push(Chunk { wake, stream });
         }
         chunks
     }
@@ -188,7 +223,7 @@ mod tests {
             .map(|index| (((index as f64 * 2.0 * std::f64::consts::PI * 50.0 / SAMPLE_RATE as f64).sin() * 10_000.0) as i16, 0))
             .collect();
         let chunks = Conditioner::new().push(&capture(&tone), 0);
-        let peak = chunks[chunks.len() - 10..].iter().flat_map(|chunk| mono(chunk)).map(|sample| sample.unsigned_abs()).max().unwrap();
+        let peak = chunks[chunks.len() - 10..].iter().flat_map(|chunk| mono(&chunk.stream)).map(|sample| sample.unsigned_abs()).max().unwrap();
         assert!((280..=320).contains(&peak), "{peak}");
     }
 
@@ -198,7 +233,7 @@ mod tests {
         let second = capture(&vec![(0, 0); SAMPLE_RATE as usize]);
         let chunks = conditioner.push(&second, 0);
         assert_eq!(chunks.len(), (SAMPLE_RATE as usize - SETTLE_SAMPLES) / CHUNK_SAMPLES);
-        assert!(chunks.iter().all(|chunk| chunk.len() == CHUNK_SAMPLES * 2));
+        assert!(chunks.iter().all(|chunk| chunk.stream.len() == CHUNK_SAMPLES * 2 && chunk.wake.len() == CHUNK_SAMPLES * 2));
     }
 
     #[test]
@@ -212,7 +247,7 @@ mod tests {
             data.extend(frame(if index % 2 == 0 { 0x0001_A000 } else { -0x0001_A000 }));
         }
         let chunks = conditioner.push(&data, 0);
-        let last = mono(chunks.last().unwrap());
+        let last = mono(&chunks.last().unwrap().stream);
         assert!(last.iter().any(|sample| sample.abs() == 2), "{:?}", &last[..8]);
     }
 
@@ -235,22 +270,23 @@ mod tests {
         let whole = Conditioner::new().push(&data, 0);
         let mut split = Conditioner::new();
         let pieces: Vec<Vec<u8>> = data.chunks(1000).map(|piece| piece.to_vec()).collect();
-        let parts: Vec<Vec<u8>> = pieces.iter().flat_map(|piece| split.push(piece, 0)).collect();
+        let parts: Vec<Chunk> = pieces.iter().flat_map(|piece| split.push(piece, 0)).collect();
         assert_eq!(parts, whole);
-        let samples: Vec<i16> = whole.iter().flat_map(|chunk| mono(chunk)).collect();
+        let samples: Vec<i16> = whole.iter().flat_map(|chunk| mono(&chunk.stream)).collect();
         let loudest = (0..samples.len()).max_by_key(|&index| samples[index].unsigned_abs()).unwrap();
         assert_eq!(loudest, 100 + Conditioner::new().delay());
     }
 
     #[test]
     fn a_sample_that_is_not_a_number_does_not_silence_the_microphone() {
-        let (mut sections, mut limiter) = (output_high_pass(), Limiter::new(SAMPLE_RATE as f64));
-        let mut pending = Vec::new();
-        emit(&mut pending, &mut sections, &mut limiter, f32::NAN, 1.0);
+        let mut conditioner = Conditioner::new();
+        conditioner.emit(f32::NAN, 1.0, 1.0);
         for index in 0..2 * CHUNK_SAMPLES {
-            emit(&mut pending, &mut sections, &mut limiter, if index % 2 == 0 { 1000.0 } else { -1000.0 }, 1.0);
+            conditioner.emit(if index % 2 == 0 { 1000.0 } else { -1000.0 }, 1.0, 1.0);
         }
-        assert_eq!(mono(&pending).last().map(|sample| sample.abs()), Some(1000));
+        for output in [&conditioner.stream, &conditioner.wake] {
+            assert_eq!(mono(&output.pending).last().map(|sample| sample.abs()), Some(1000));
+        }
     }
 
     #[test]
@@ -285,7 +321,7 @@ mod tests {
         let mut conditioner = Conditioner::new();
         let data = capture(&vec![(2075, 9000); SAMPLE_RATE as usize * 2]);
         let chunks = conditioner.push(&data, 0);
-        let last = mono(chunks.last().unwrap());
+        let last = mono(&chunks.last().unwrap().stream);
         assert!(last.iter().all(|sample| sample.abs() <= 1), "{:?}", &last[..8]);
     }
 
@@ -299,7 +335,7 @@ mod tests {
             })
             .collect();
         let chunks = Conditioner::new().push(&frames, 0);
-        let peak = mono(chunks.last().unwrap()).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        let peak = mono(&chunks.last().unwrap().stream).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap();
         assert!((485..=505).contains(&peak), "{peak}");
     }
 
@@ -311,7 +347,7 @@ mod tests {
         let peak = |gain| {
             let mut conditioner = Conditioner::new();
             let chunks = conditioner.push(&capture(&tone), gain);
-            mono(chunks.last().unwrap()).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap()
+            mono(&chunks.last().unwrap().stream).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap()
         };
         let plain = peak(0) as f32;
         let louder = peak(20) as f32;
@@ -320,9 +356,33 @@ mod tests {
         let mut conditioner = Conditioner::new();
         let chunks = conditioner.push(&capture(&loud), 30);
         let ceiling = (10f64.powf(crate::media::CEILING_DBFS / 20.0) * FULL_SCALE).round() as u16;
-        let last = mono(chunks.last().unwrap());
+        let last = mono(&chunks.last().unwrap().stream);
         let loudest = last.iter().map(|sample| sample.unsigned_abs()).max().unwrap();
         assert!(loudest <= ceiling && loudest + 2 >= ceiling, "{loudest} {ceiling}");
-        assert!(chunks.iter().flat_map(|chunk| mono(chunk)).all(|sample| sample.unsigned_abs() <= ceiling));
+        assert!(chunks.iter().flat_map(|chunk| mono(&chunk.stream)).all(|sample| sample.unsigned_abs() <= ceiling));
+    }
+
+    #[test]
+    fn the_wake_word_gets_its_own_gain_and_limiter() {
+        let tone = |amplitude: f32| -> Vec<u8> {
+            capture(
+                &(0..SAMPLE_RATE as usize * 2)
+                    .map(|index| (((index as f32 * 2.0 * std::f32::consts::PI * 1000.0 / SAMPLE_RATE as f32).sin() * amplitude) as i16, 0))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let peak = |chunk: &[u8]| mono(chunk).into_iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        let quiet = Conditioner::new().push(&tone(1000.0), 0);
+        let last = quiet.last().unwrap();
+        let ratio = peak(&last.wake) as f32 / peak(&last.stream) as f32;
+        assert!((ratio - factor(WAKE_GAIN_DB)).abs() < 0.1, "{ratio}");
+        let louder = Conditioner::new().push(&tone(1000.0), WAKE_GAIN_DB);
+        assert_eq!(quiet.iter().map(|chunk| &chunk.wake).collect::<Vec<_>>(), louder.iter().map(|chunk| &chunk.stream).collect::<Vec<_>>());
+        let ceiling = (10f64.powf(crate::media::CEILING_DBFS / 20.0) * FULL_SCALE).round() as u16;
+        let loud = Conditioner::new().push(&tone(3000.0), 0);
+        assert!((2950..=3050).contains(&peak(&loud.last().unwrap().stream)));
+        let wake_peak = peak(&loud.last().unwrap().wake);
+        assert!(wake_peak <= ceiling && wake_peak + 2 >= ceiling, "{wake_peak} {ceiling}");
+        assert!(loud.iter().flat_map(|chunk| mono(&chunk.wake)).all(|sample| sample.unsigned_abs() <= ceiling));
     }
 }
