@@ -278,10 +278,7 @@ impl Capture {
             return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding) });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
-        let mut arguments = vec!["-q", "-D", CAPTURE_DEVICE, "-t", "raw", "-f", "S32_LE", "-r", &rate, "-c", &channels];
-        if echo_cancellation.is_some() {
-            arguments.extend(["-F", echo::PERIOD_MICROSECONDS, "-B", echo::BUFFER_MICROSECONDS]);
-        }
+        let arguments = ["-q", "-D", CAPTURE_DEVICE, "-t", "raw", "-f", "S32_LE", "-r", &rate, "-c", &channels, "-F", echo::PERIOD_MICROSECONDS, "-B", echo::BUFFER_MICROSECONDS];
         let mut child = Command::new("arecord")
             .args(&arguments)
             .stdin(Stdio::null())
