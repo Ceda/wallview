@@ -22,7 +22,7 @@ use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
-use super::microphone::{Meter, SETTLE_SAMPLES};
+use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
 use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHONE, TRAILING_QUIET};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
@@ -52,7 +52,7 @@ const TIMER_FINISHED: i32 = 3;
 
 enum Inbound {
     Api(u16, Vec<u8>),
-    Microphone(u64, Vec<u8>),
+    Microphone(u64, Chunk),
     MicrophoneEnded(u64),
     PlaybackFinished(u64, bool),
 }
@@ -81,7 +81,7 @@ impl Inbox {
         let _ = self.messages.send(message);
     }
 
-    fn microphone(&self, generation: u64, chunk: Vec<u8>) -> bool {
+    fn microphone(&self, generation: u64, chunk: Chunk) -> bool {
         if !reserve(&self.queued.microphone, 1, MICROPHONE_QUEUE) {
             return true;
         }
@@ -646,34 +646,34 @@ impl Worker {
                 }
                 Ok(Vec::new())
             }
-            Inbound::Microphone(generation, mut chunk) => {
+            Inbound::Microphone(generation, Chunk { wake, mut stream }) => {
                 if generation != self.capture_generation || self.capture.is_none() || self.device.voice.muted() {
                     return Ok(Vec::new());
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = self.hear(now, &chunk);
+                let actions = self.hear(now, &wake);
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
                 if self.pipeline.streaming() {
                     let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound());
                     if self.playback.is_some() || cue_due {
-                        chunk.fill(0);
+                        stream.fill(0);
                     } else if !self.pipeline.awaiting_start() {
                         if let Some(capture) = &self.capture {
                             capture.start_test_input();
                         }
                     }
                     if self.playback.is_some() || cue_due || now < self.levels_held_until {
-                        self.levels.hold(&chunk, self.device.voice.gain());
+                        self.levels.hold(&stream, self.device.voice.gain());
                     } else {
-                        self.levels.add(&chunk, self.device.voice.gain());
-                        if self.pipeline.listening(now) && self.speech.add(now, &chunk) {
+                        self.levels.add(&stream, self.device.voice.gain());
+                        if self.pipeline.listening(now) && self.speech.add(now, &stream) {
                             self.pipeline.speech_on_the_panel(now);
                         }
                     }
-                    let audio = VoiceAssistantAudio { data: chunk, end: false, ..Default::default() };
+                    let audio = VoiceAssistantAudio { data: stream, end: false, ..Default::default() };
                     self.sender.send(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec())?;
                 }
                 Ok(actions)
@@ -746,7 +746,7 @@ impl Worker {
         }
     }
 
-    fn hear(&mut self, now: Instant, chunk: &[u8]) -> Vec<Action> {
+    fn hear(&mut self, now: Instant, wake: &WakeChunk) -> Vec<Action> {
         let armed = self.pipeline.ready_for_wake_word() && self.playback.is_none() && now >= self.levels_held_until;
         let Some(listener) = &mut self.listener else {
             return Vec::new();
@@ -754,7 +754,7 @@ impl Worker {
         if let (true, Some(capture)) = (self.pipeline.ready_for_wake_word(), &self.capture) {
             capture.start_test_input();
         }
-        match listener.hear(&listener::samples(chunk), armed) {
+        match listener.hear(&listener::samples(&wake.0), armed) {
             Heard::Nothing => Vec::new(),
             Heard::CountingEnded => {
                 crate::log_notice!("voice: wake word counting ended, the test flag is gone");
@@ -1158,7 +1158,7 @@ impl Worker {
         let chunks = self.inbox.clone();
         let ends = self.inbox.clone();
         let gate = self.device.voice.clone();
-        let deliver = move |chunk: Vec<u8>| gate.muted() || chunks.microphone(generation, chunk);
+        let deliver = move |chunk: Chunk| gate.muted() || chunks.microphone(generation, chunk);
         let ended = move |_: &AtomicBool| ends.post(Inbound::MicrophoneEnded(generation));
         let (sound, speaker, metered) = (self.device.sound.clone(), self.device.media.speaker().clone(), self.device.voice.clone());
         let meter: Meter = Box::new(move |mean_square| {
@@ -1485,7 +1485,7 @@ mod tests {
         }
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &chunk));
         for _ in 0..MICROPHONE_QUEUE * 2 {
-            assert!(inbox.microphone(1, vec![0; 4]));
+            assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
         }
         inbox.post(Inbound::PlaybackFinished(1, true));
         let received: Vec<Inbound> = messages.try_iter().collect();
@@ -1496,10 +1496,10 @@ mod tests {
             inbox.taken(message);
         }
         assert!(inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(inbox.microphone(1, vec![0; 4]));
+        assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
         drop(messages);
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(!inbox.microphone(1, vec![0; 4]));
+        assert!(!inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
     }
 
     #[test]
