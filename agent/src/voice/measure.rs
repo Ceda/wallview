@@ -152,6 +152,10 @@ impl Run {
         self.id
     }
 
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     pub fn mark(&mut self, stage: Stage, now: Instant) {
         let mark = &mut self.marks[index(stage)];
         if mark.is_none() {
