@@ -213,7 +213,8 @@ async def keyed():
     check("the select shows the stored engine while the failure shows", state is not None and shows("Chromium")(state))
     state = await panel.select(unknown, since=failed, timeout=NOTICE_AND_RESEND)
     check("then the select has no state while Chromium can be chosen again", state is not None and state.missing_state)
-    check("the engine asks to choose it again", panel.latest(ENGINE).state == "Switch to Chromium not done, choose it again")
+    text = await panel.engine(lambda text: not text.startswith("switch failed"), since=failed)
+    check("the engine asks to choose it again", text == "Switch to Chromium not done, choose it again")
 
     mark = panel.choose("Chromium")
     text = await panel.engine(lambda text: text.startswith("switch refused"), since=mark)
