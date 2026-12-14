@@ -77,7 +77,6 @@ pub struct Situation {
     pub updating: bool,
     pub restarting: bool,
     pub voice: bool,
-    pub voice_listening: bool,
     pub identify: bool,
     pub info_open: bool,
     pub setup: bool,
@@ -111,7 +110,7 @@ pub fn service_screen(situation: &Situation) -> Screen {
 }
 
 pub fn choose(situation: &Situation) -> Screen {
-    let voice = situation.voice && (!situation.asleep() || (situation.sleep == Sleep::Clock && situation.voice_listening));
+    let voice = situation.voice && !situation.asleep();
     let ordered = [
         (situation.prompt_due, Screen::Prompt),
         (situation.updating && !situation.asleep() && (UPDATE_DRAWS || !voice), Screen::Update),
@@ -153,7 +152,6 @@ mod tests {
             updating: true,
             restarting: true,
             voice: true,
-            voice_listening: false,
             identify: true,
             info_open: true,
             setup: true,
@@ -233,9 +231,9 @@ mod tests {
             ("voice over update (no native update screen)", Situation { voice: true, updating: true, ..loaded() }, Screen::Voice),
             ("update without voice", Situation { updating: true, ..loaded() }, Screen::Update),
             (
-                "voice over update and the screensaver while listening",
-                Situation { voice: true, voice_listening: true, updating: true, sleep: Sleep::Clock, ..loaded() },
-                Screen::Voice,
+                "the screensaver keeps voice and update waiting",
+                Situation { voice: true, updating: true, sleep: Sleep::Clock, ..loaded() },
+                Screen::Screensaver,
             ),
             ("restart over voice", Situation { voice: true, restarting: true, ..loaded() }, Screen::Restart),
             ("prompt over voice", Situation { voice: true, prompt_due: true, ..loaded() }, Screen::Prompt),
@@ -286,11 +284,6 @@ mod tests {
             assert_eq!(choose(&Situation { voice: true, sleep, ..loaded() }), asleep, "{sleep:?}");
         }
         assert_eq!(choose(&Situation { voice: true, sleep: Sleep::None, ..loaded() }), Screen::Voice);
-        let listening = Situation { voice: true, voice_listening: true, ..loaded() };
-        assert_eq!(choose(&Situation { sleep: Sleep::Clock, ..listening }), Screen::Voice);
-        assert_eq!(choose(&Situation { sleep: Sleep::Clock, voice_listening: false, ..listening }), Screen::Screensaver);
-        assert_eq!(choose(&Situation { sleep: Sleep::Black, ..listening }), Screen::DisplayOff);
-        assert_eq!(choose(&Situation { sleep: Sleep::Off, ..listening }), Screen::DisplayOff);
         assert_eq!(Screen::Voice.name(), "voice");
         assert!(!Screen::Voice.asleep());
     }

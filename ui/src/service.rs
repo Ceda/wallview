@@ -505,7 +505,6 @@ pub fn run(options: Options) -> Result<(), String> {
         let mut situation = facts.as_ref().map(|current| tracker.situation(current, now)).unwrap_or_default();
         let overlay = voice.overlay(clock_ms);
         situation.voice = voice.shows(clock_ms);
-        situation.voice_listening = overlay.listening_run.is_some();
         indicator.want(Contents { speech: overlay.listening_run, badge: overlay.badge });
         if indicator.retry(clock_ms) {
             shown = None;
@@ -1102,6 +1101,30 @@ mod tests {
         assert_eq!(contents_of(&clock), Contents { speech: None, badge: Some(Badge { id: Some(2) }) });
         assert_eq!(contents_of(&drawn(Kind::Boot, &facts, None, &overlay)), Contents::default());
         assert_eq!(contents_of(&Drawn::Black), Contents::default());
+    }
+
+    #[test]
+    fn a_new_badge_id_alone_draws_a_new_frame_and_is_answered() {
+        let line = |badge: u64| format!(r#"{{"type":"voice","phase":"idle","microphone":"wake","run":1,"badge":{badge}}}"#);
+        let facts = Facts::default();
+        for kind in [Kind::Voice, Kind::Clock { night: false }] {
+            let mut voice = Voice::default();
+            let mut indicator = Indicator::default();
+            let mut frames = Vec::new();
+            for (serial, badge) in [(1, 4), (2, 5)] {
+                voice.apply(Message::parse(&line(badge)).unwrap(), 100, true);
+                let overlay = voice.overlay(100);
+                indicator.want(Contents { speech: overlay.listening_run, badge: overlay.badge });
+                let frame = drawn(kind, &facts, None, &overlay);
+                indicator.committed(serial, contents_of(&frame), 100);
+                assert_eq!(
+                    indicator.presented(serial),
+                    vec![format!(r#"{{"badge":{badge},"microphone":"wake","run":null,"type":"voice_shown"}}"#)]
+                );
+                frames.push(frame);
+            }
+            assert!(frames[0] != frames[1]);
+        }
     }
 
     #[test]

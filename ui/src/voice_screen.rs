@@ -276,13 +276,12 @@ struct Blurs {
 
 fn blurs(height: f32) -> Option<Arc<Blurs>> {
     static CACHE: OnceLock<Mutex<HashMap<u32, Arc<Blurs>>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().ok()?;
-    if let Some(found) = cache.get(&height.to_bits()) {
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(found) = cache.lock().ok()?.get(&height.to_bits()) {
         return Some(Arc::clone(found));
     }
     let made = Arc::new(blur_capsule(EYE_WIDTH, height)?);
-    cache.insert(height.to_bits(), Arc::clone(&made));
-    Some(made)
+    Some(Arc::clone(cache.lock().ok()?.entry(height.to_bits()).or_insert(made)))
 }
 
 fn blur_capsule(width: f32, height: f32) -> Option<Blurs> {
