@@ -868,7 +868,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     last_touch = Some(now);
                     let shown_since = stage.as_ref().filter(|active| !active.leaving()).map(|_| voice_since);
                     let at = monotonic_ms();
-                    if tap.handle(contact, !touches.held(), shown_since, at) && shown_since.is_some() {
+                    if tap.handle(contact, !touches.held(), shown_since, at) {
                         if let Some(run) = voice.tap(at) {
                             let told = agent.send(&stop_message(run), now);
                             log(format!("touch on the voice screen, stopping run {run}{}", if told { "" } else { ", no agent to tell" }));

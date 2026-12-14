@@ -72,21 +72,20 @@ impl Touches {
 
 #[derive(Default)]
 pub struct Tap {
-    candidate: Option<Point>,
+    candidate: Option<(Point, u64)>,
 }
 
 impl Tap {
     pub fn handle(&mut self, contact: Contact, first: bool, shown_since: Option<u64>, now: u64) -> bool {
         match contact {
             Contact::Down { id, x, y } if first => {
-                self.candidate = shown_since.is_some_and(|since| now >= since + TAP_AFTER).then_some(Point { id, x, y });
+                self.candidate = shown_since.filter(|since| now >= since + TAP_AFTER).map(|since| (Point { id, x, y }, since));
             }
             Contact::Motion { id, x, y } => {
-                self.candidate = self.candidate.filter(|from| from.id != id || (x - from.x).hypot(y - from.y) <= TAP_SLOP);
+                self.candidate = self.candidate.filter(|(from, _)| from.id != id || (x - from.x).hypot(y - from.y) <= TAP_SLOP);
             }
-            Contact::Up { id } if self.candidate.is_some_and(|from| from.id == id) => {
-                self.candidate = None;
-                return true;
+            Contact::Up { id } if self.candidate.is_some_and(|(from, _)| from.id == id) => {
+                return self.candidate.take().is_some_and(|(_, since)| shown_since == Some(since));
             }
             Contact::Cancel => self.candidate = None,
             _ => {}
@@ -190,5 +189,7 @@ mod tests {
         tap.handle(down(1), true, Some(1000), 1600);
         tap.handle(Contact::Cancel, false, Some(1000), 1610);
         assert!(!tap.handle(up, false, Some(1000), 1620));
+        tap.handle(down(1), true, Some(1000), 1700);
+        assert!(!tap.handle(up, false, Some(1800), 2100));
     }
 }
