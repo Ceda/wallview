@@ -632,6 +632,7 @@ impl Worker {
 
     fn begin_run(&mut self, trigger: Trigger, origin: Instant) {
         self.finish_run();
+        self.device.screensaver.voice_started();
         self.block_sent = false;
         self.run_signed = false;
         self.cue_skipped = false;
