@@ -358,7 +358,7 @@ fn mood(pose: Pose) -> Mood {
             breath: 0.0,
             widen: 0.1,
             rock: 4.0,
-            pulse: (0.05, 0.12),
+            pulse: (0.0, 0.0),
             pulse_period: 3.8,
             glance: (5.0, 2.0),
             glance_every: (2400, 4200),
@@ -1461,6 +1461,20 @@ mod tests {
             assert!((30.0..50.0).contains(&widest), "{pose:?}: {widest}");
             assert!(frames.iter().all(|frame| frame.eyes[1].height <= frame.eyes[0].height + 0.5), "{pose:?}");
             assert!(frames.last().is_some_and(|frame| frame.eyes[0].height < 12.0), "{pose:?}");
+        }
+    }
+
+    #[test]
+    fn a_sleeping_face_has_no_halo() {
+        for pose in [Pose::MicrophoneOff, Pose::VoiceOff] {
+            let mut motion = Motion::new(pose, 1, START);
+            let frames = run(&mut motion, START, START + 8_000);
+            assert!(frames.iter().all(|frame| frame.halo == 0.0), "{pose:?}");
+            let mut motion = Motion::new(Pose::Speaking, 1, START);
+            run(&mut motion, START, START + 1_500);
+            motion.show(pose, START + 1_504);
+            let frames = run(&mut motion, START + 1_504, START + 9_000);
+            assert!(frames[SECOND..].iter().all(|frame| frame.halo == 0.0), "Speaking to {pose:?}");
         }
     }
 
