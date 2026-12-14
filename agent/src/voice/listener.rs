@@ -19,6 +19,7 @@ const SENSITIVITY_CUTOFFS: [(&str, Cutoffs); 3] = [
     ("hey_jarvis", Cutoffs { slightly: 247, moderately: 235, very: 212 }),
     ("hey_mycroft", Cutoffs { slightly: 253, moderately: 242, very: 237 }),
 ];
+const SLIDING_WINDOWS: [(&str, usize); 1] = [("okay_nabu", 3)];
 
 struct Cutoffs {
     slightly: u8,
@@ -62,6 +63,10 @@ fn sensitivity_cutoff(id: &str, sensitivity: Sensitivity) -> Option<u8> {
     })
 }
 
+fn sliding_window(id: &str) -> Option<usize> {
+    SLIDING_WINDOWS.iter().find(|(model, _)| *model == id).map(|&(_, window)| window)
+}
+
 pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<WakeWord>, Vec<String>) {
     let mut words = Vec::new();
     let mut problems = Vec::new();
@@ -70,6 +75,9 @@ pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<
             Ok(mut word) => {
                 if let Some(cutoff) = sensitivity_cutoff(id, sensitivity) {
                     word.set_cutoff(cutoff);
+                }
+                if let Some(window) = sliding_window(id) {
+                    word.set_window(window);
                 }
                 words.push(word);
             }
@@ -82,6 +90,7 @@ pub fn load(directory: &Path, ids: &[String], sensitivity: Sensitivity) -> (Vec<
 struct Counts {
     id: String,
     cutoff: f32,
+    sliding_window: usize,
     detections: u64,
     per_hour: Vec<u64>,
     highest_per_minute: [u64; HISTOGRAM_BINS],
@@ -91,8 +100,8 @@ struct Counts {
 }
 
 impl Counts {
-    fn new(id: String, cutoff: f32) -> Counts {
-        Counts { id, cutoff, detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS], peak: 0.0, runs: 0, runs_with_speech: 0 }
+    fn new(id: String, cutoff: f32, sliding_window: usize) -> Counts {
+        Counts { id, cutoff, sliding_window, detections: 0, per_hour: vec![0], highest_per_minute: [0; HISTOGRAM_BINS], peak: 0.0, runs: 0, runs_with_speech: 0 }
     }
 }
 
@@ -118,7 +127,7 @@ impl Counter {
         self.next_check = origin + MINUTE_SAMPLES;
         if self.words.is_empty() {
             self.armed_samples = 0;
-            self.words = detector.words().iter().map(|word| Counts::new(word.id.clone(), word.cutoff())).collect();
+            self.words = detector.words().iter().map(|word| Counts::new(word.id.clone(), word.cutoff(), word.window())).collect();
         }
         self.write();
     }
@@ -210,6 +219,7 @@ impl Counter {
                     counts.id.clone(),
                     json!({
                         "cutoff": rounded(counts.cutoff),
+                        "sliding_window": counts.sliding_window,
                         "detections": counts.detections,
                         "detections_per_hour": counts.per_hour,
                         "highest_per_minute": counts.highest_per_minute,
@@ -344,7 +354,7 @@ impl Listener {
 #[cfg(test)]
 pub fn counting_for_test(path: PathBuf, flag: PathBuf, models: &[&str], active: &[&str]) -> Listener {
     let mut counter = Counter::new(path, flag);
-    counter.words = models.iter().map(|id| Counts::new(id.to_string(), 0.69)).collect();
+    counter.words = models.iter().map(|id| Counts::new(id.to_string(), 0.69, 3)).collect();
     let mut listener = Listener::new(Vec::new(), Some(counter), active.iter().map(|id| id.to_string()).collect());
     listener.restart(0, false);
     listener
@@ -378,6 +388,40 @@ mod tests {
         assert_eq!(cutoffs("hey_jarvis"), [Some(247), Some(235), Some(212)]);
         assert_eq!(cutoffs("hey_mycroft"), [Some(253), Some(242), Some(237)]);
         assert_eq!(cutoffs("alexa"), [None, None, None]);
+    }
+
+    #[test]
+    fn okay_nabu_averages_over_three_outputs_and_other_models_keep_their_manifest() {
+        assert_eq!(sliding_window("okay_nabu"), Some(3));
+        for id in ["hey_jarvis", "hey_mycroft", "alexa", "custom"] {
+            assert_eq!(sliding_window(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_count_report_names_the_window_of_each_model() {
+        let mut counter = Counter::new(PathBuf::new(), PathBuf::new());
+        counter.words.push(Counts::new("okay_nabu".into(), 0.69, 3));
+        counter.words.push(Counts::new("alexa".into(), 0.9, 5));
+        let report = counter.report();
+        assert_eq!(report["models"]["okay_nabu"]["sliding_window"], 3);
+        assert_eq!(report["models"]["alexa"]["sliding_window"], 5);
+    }
+
+    #[test]
+    #[ignore = "needs WALLVIEW_WAKE_MODELS"]
+    fn loading_applies_the_window_to_okay_nabu_only() {
+        let Some(directory) = models() else {
+            return;
+        };
+        let scratch = scratch("window");
+        fs::copy(directory.join("okay_nabu.tflite"), scratch.join("okay_nabu.tflite")).unwrap();
+        fs::write(scratch.join("okay_nabu.json"), MANIFEST).unwrap();
+        fs::write(scratch.join("custom.json"), MANIFEST.replace("\"sliding_window_size\":5", "\"sliding_window_size\":7")).unwrap();
+        let (words, problems) = load(&scratch, &["okay_nabu".to_string(), "custom".to_string()], Sensitivity::Moderately);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(words.iter().map(|word| (word.id.as_str(), word.window())).collect::<Vec<_>>(), [("okay_nabu", 3), ("custom", 7)]);
+        fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[test]
@@ -613,7 +657,7 @@ mod tests {
         assert_eq!(keys, ["cutoff_changes", "input", "minutes", "models", "runs"]);
         let mut keys: Vec<&String> = report["models"]["okay_nabu"].as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["cutoff", "detections", "detections_per_hour", "highest_per_minute", "runs", "runs_with_speech"]);
+        assert_eq!(keys, ["cutoff", "detections", "detections_per_hour", "highest_per_minute", "runs", "runs_with_speech", "sliding_window"]);
         assert_eq!(report["input"], "microphone");
         assert_eq!(report["runs"], json!({"started": 0, "with_speech": 0}));
     }
@@ -667,6 +711,7 @@ mod tests {
         assert_eq!(report["input"], "file");
         assert_eq!(report["minutes"], 1);
         assert_eq!(report["models"]["okay_nabu"]["cutoff"], 0.851);
+        assert_eq!(report["models"]["okay_nabu"]["sliding_window"], 3);
         assert_eq!(report["models"]["okay_nabu"]["detections"], 0);
         assert_eq!(report["models"]["okay_nabu"]["detections_per_hour"], json!([0]));
         assert_eq!(report["models"]["okay_nabu"]["runs"], 0);
