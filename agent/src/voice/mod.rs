@@ -7,6 +7,7 @@ mod echo;
 pub(crate) mod facts;
 pub mod filler_store;
 mod fillers;
+mod gate;
 mod levels;
 mod listener;
 mod measure;
@@ -690,6 +691,11 @@ impl Voice {
 
     pub(crate) fn refuse(&self, refusal: Refusal) {
         self.event(refusal.event());
+    }
+
+    pub(crate) fn indicator(&self, run: u64) -> (bool, u64) {
+        let ui = self.shared.ui.lock().unwrap();
+        (ui.confirmed(run), ui.left)
     }
 
     pub fn command(&self, input: Input) {

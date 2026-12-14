@@ -40,15 +40,20 @@ pub struct Ui {
     pub(super) connection: Option<u64>,
     pub(super) levels: bool,
     pub(super) screen: bool,
+    pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone)>,
 }
 
 impl Ui {
+    pub fn confirmed(&self, run: u64) -> bool {
+        self.shown == Some((Some(run), Microphone::Speech))
+    }
+
     pub fn apply(&mut self, input: Input) {
         match input {
             Input::Command(connection, command) => {
                 if self.connection != Some(connection) {
-                    *self = Ui { connection: Some(connection), ..Ui::default() };
+                    *self = Ui { connection: Some(connection), left: self.left, ..Ui::default() };
                     crate::log_info!("voice: the panel UI is connection {connection}");
                 }
                 let before = (self.levels, self.screen, self.shown);
@@ -63,7 +68,7 @@ impl Ui {
                 }
             }
             Input::Closed(connection) if self.connection == Some(connection) => {
-                *self = Ui::default();
+                *self = Ui { left: self.left + 1, ..Ui::default() };
                 crate::log_info!("voice: the panel UI left");
             }
             Input::Closed(_) => {}
@@ -151,5 +156,26 @@ mod tests {
         assert_eq!(ui.connection, Some(5));
         ui.apply(Input::Closed(5));
         assert_eq!((ui.connection, ui.levels, ui.shown), (None, false, None));
+    }
+
+    #[test]
+    fn a_confirmation_counts_for_its_own_run_and_speech_only_and_goes_with_its_connection() {
+        let mut ui = Ui::default();
+        assert!(!ui.confirmed(7));
+        ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        assert!(ui.confirmed(7));
+        assert!(!ui.confirmed(8));
+        assert_eq!(ui.left, 0);
+        ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake }));
+        assert!(!ui.confirmed(7));
+        ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        ui.apply(Input::Closed(9));
+        assert!(ui.confirmed(7));
+        ui.apply(Input::Closed(4));
+        assert!(!ui.confirmed(7));
+        assert_eq!(ui.left, 1);
+        ui.apply(Input::Command(6, Command::Levels(true)));
+        ui.apply(Input::Closed(6));
+        assert_eq!(ui.left, 2);
     }
 }
