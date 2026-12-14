@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::aec::Preset;
 use super::echo::{self, Echo, EchoPath, SharedLoopback};
@@ -33,10 +34,17 @@ pub type Suppression = Arc<AtomicBool>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct WakeChunk(pub Vec<u8>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Chunk {
     pub wake: WakeChunk,
     pub stream: Vec<u8>,
+    pub captured: Instant,
+}
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.wake == other.wake && self.stream == other.stream
+    }
 }
 
 struct Output {
@@ -214,6 +222,15 @@ impl Join {
         self.started = true;
         self.output
     }
+}
+
+pub fn queued_samples(backlog_bytes: usize, echo_samples: usize, lookahead: usize, pending_samples: usize) -> usize {
+    backlog_bytes / (CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES) + echo_samples + lookahead + pending_samples
+}
+
+pub fn capture_start(now: Instant, queued_samples: usize, chunks_from_the_end: usize) -> Instant {
+    let samples = queued_samples + CHUNK_SAMPLES * chunks_from_the_end;
+    now.checked_sub(Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE))).unwrap_or(now)
 }
 
 pub struct Conditioner {
@@ -443,12 +460,16 @@ impl Conditioner {
 
     #[allow(dead_code)]
     pub fn push(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Chunk> {
-        let mut chunks = self.begin(interleaved, gain_db);
+        self.push_with_backlog(interleaved, gain_db, 0)
+    }
+
+    pub fn push_with_backlog(&mut self, interleaved: &[u8], gain_db: i32, backlog_bytes: usize) -> Vec<Chunk> {
+        let mut chunks = self.begin(interleaved, gain_db, backlog_bytes);
         chunks.extend(self.complete());
         chunks
     }
 
-    pub fn begin(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Chunk> {
+    pub fn begin(&mut self, interleaved: &[u8], gain_db: i32, backlog_bytes: usize) -> Vec<Chunk> {
         self.stream_factor = factor(gain_db);
         let wake_factor = factor(WAKE_GAIN_DB);
         let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
@@ -479,7 +500,7 @@ impl Conditioner {
         if cancelled {
             self.run_echo();
             self.stream.limiter.resync();
-            return self.cut();
+            return self.cut(backlog_bytes);
         }
         self.stream.limiter.resync();
         self.deferred = self.echo.is_some();
@@ -492,7 +513,7 @@ impl Conditioner {
             self.emit_wake(heard);
         }
         self.wake.limiter.resync();
-        self.cut()
+        self.cut(backlog_bytes)
     }
 
     pub fn complete(&mut self) -> Vec<Chunk> {
@@ -500,7 +521,7 @@ impl Conditioner {
             return Vec::new();
         }
         self.run_echo();
-        self.cut()
+        self.cut(0)
     }
 
     fn run_echo(&mut self) {
@@ -572,16 +593,21 @@ impl Conditioner {
         }
     }
 
-    fn cut(&mut self) -> Vec<Chunk> {
+    fn cut(&mut self, backlog_bytes: usize) -> Vec<Chunk> {
+        let now = Instant::now();
+        let ready = self.stream.pending.len() / (CHUNK_SAMPLES * 2);
+        let held = self.echo.as_ref().filter(|path| path.suppressing()).map_or(0, EchoPath::held_samples);
+        let queued = queued_samples(backlog_bytes, held, self.stream.limiter.lookahead(), self.stream.pending.len() % (CHUNK_SAMPLES * 2) / 2);
         let mut chunks = Vec::new();
         while let Some(stream) = take_chunk(&mut self.stream.pending) {
-            chunks.push(Chunk { wake: WakeChunk(Vec::new()), stream });
+            let captured = capture_start(now, queued, ready.saturating_sub(chunks.len()));
+            chunks.push(Chunk { wake: WakeChunk(Vec::new()), stream, captured });
         }
         let wake = std::mem::take(&mut self.wake.pending);
         if !wake.is_empty() {
             match chunks.first_mut() {
                 Some(chunk) => chunk.wake = WakeChunk(wake),
-                None => chunks.push(Chunk { wake: WakeChunk(wake), stream: Vec::new() }),
+                None => chunks.push(Chunk { wake: WakeChunk(wake), stream: Vec::new(), captured: now }),
             }
         }
         chunks
@@ -642,6 +668,51 @@ mod tests {
         let chunks = Conditioner::new().push(&capture(&tone), 0);
         let peak = chunks[chunks.len() - 10..].iter().flat_map(|chunk| mono(&chunk.stream)).map(|sample| sample.unsigned_abs()).max().unwrap();
         assert!((280..=320).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn each_chunk_is_stamped_with_the_start_of_its_capture_one_chunk_length_apart() {
+        let before = Instant::now();
+        let chunks = Conditioner::new().push(&capture(&vec![(0, 0); SAMPLE_RATE as usize]), 0);
+        let after = Instant::now();
+        let length = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / f64::from(SAMPLE_RATE));
+        assert!(chunks.len() > 3);
+        for pair in chunks.windows(2) {
+            let gap = pair[1].captured.duration_since(pair[0].captured);
+            assert!(gap.abs_diff(length) < Duration::from_micros(10), "{gap:?}");
+        }
+        let last = chunks.last().unwrap();
+        assert!(last.captured + length <= after + Duration::from_micros(10));
+        assert!(chunks[0].captured + length * chunks.len() as u32 + Duration::from_millis(32) > before);
+    }
+
+    #[test]
+    fn the_queued_latency_adds_the_pipe_the_echo_fifo_the_look_ahead_and_the_partial_block() {
+        let frame = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        assert_eq!(queued_samples(0, 0, 0, 0), 0);
+        assert_eq!(queued_samples(512 * frame, 0, 0, 0), 512);
+        assert_eq!(queued_samples(512 * frame + frame - 1, 0, 0, 0), 512);
+        assert_eq!(queued_samples(512 * frame, 300, 80, 100), 992);
+    }
+
+    #[test]
+    fn a_chunk_starts_its_own_length_plus_everything_queued_behind_it_before_now() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let at = |samples: usize, chunks: usize| now.duration_since(capture_start(now, samples, chunks));
+        assert_eq!(at(0, 1), Duration::from_millis(32));
+        assert_eq!(at(0, 3), Duration::from_millis(96));
+        assert_eq!(at(1600, 1), Duration::from_millis(132));
+        assert_eq!(at(160, 2), Duration::from_millis(74));
+    }
+
+    #[test]
+    fn a_backlog_in_the_pipe_moves_every_stamp_earlier() {
+        let data = capture(&vec![(0, 0); SAMPLE_RATE as usize]);
+        let plain = Conditioner::new().push(&data, 0);
+        let behind = Conditioner::new().push_with_backlog(&data, 0, 8000 * CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES);
+        assert_eq!(plain.len(), behind.len());
+        let shift = plain[3].captured.duration_since(behind[3].captured);
+        assert!(shift.abs_diff(Duration::from_millis(500)) < Duration::from_millis(50), "{shift:?}");
     }
 
     #[test]
@@ -1438,9 +1509,14 @@ mod tests {
         let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
         for (period, (reference_bytes, microphone_bytes)) in scene.reference.iter().zip(&scene.microphone).enumerate() {
             echo::deliver(&mut reference, reference_bytes, &loopback);
-            let first = conditioner.begin(microphone_bytes, 12);
-            let expected: Vec<Vec<u8>> = plain.push(microphone_bytes, 12).into_iter().map(|chunk| chunk.stream).collect();
-            assert_eq!(first.iter().map(|chunk| chunk.stream.clone()).collect::<Vec<_>>(), expected, "period {period}");
+            let first = conditioner.begin(microphone_bytes, 12, 0);
+            let expected = plain.push(microphone_bytes, 12);
+            assert_eq!(first.len(), expected.len(), "period {period}");
+            for (chunk, plain) in first.iter().zip(&expected) {
+                assert_eq!(chunk.stream, plain.stream, "period {period}");
+                let shift = plain.captured.saturating_duration_since(chunk.captured);
+                assert!(shift < Duration::from_millis(10), "period {period}: {shift:?}");
+            }
             let rest = conditioner.complete();
             assert!(rest.iter().all(|chunk| chunk.stream.is_empty()), "period {period}");
             if PLAYING.start + 100 < period && period < PLAYING.end - 20 {
