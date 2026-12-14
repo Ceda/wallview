@@ -1,8 +1,10 @@
 mod aec;
 mod announce;
 mod audio;
+pub mod commands;
 mod custom;
 mod echo;
+pub(crate) mod facts;
 pub mod filler_store;
 mod fillers;
 mod listener;
@@ -19,6 +21,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,8 +30,12 @@ use prost::Message;
 use crate::api::{VoiceAssistantConfigurationResponse, VoiceAssistantSetConfiguration, VoiceAssistantWakeWord};
 use crate::device::Device;
 use crate::storage;
+use crate::ui::Link;
 
 use aec::Preset;
+
+use commands::Input;
+use facts::{Facts, Outcome, Refusal};
 
 use filler_store::Fillers;
 use listener::{installed_wake_words, InstalledWakeWord, MAX_ACTIVE_WAKE_WORDS};
@@ -36,6 +43,7 @@ use session::Control;
 pub use sounds::SoundSet;
 pub use session::Session;
 
+const COMMAND_QUEUE: usize = 32;
 const SETTINGS_FILE: &str = "/data/wallview/voice";
 const MUTE_FILE: &str = "/data/wallview/microphone-mute";
 const MUTE_WARNING_EVERY: Duration = Duration::from_secs(60);
@@ -311,9 +319,12 @@ struct Shared {
     changes: AtomicU64,
     previews: AtomicU64,
     presses: Mutex<Presses>,
-    streaming: AtomicBool,
     session: Mutex<Option<Arc<Control>>>,
     fillers: Fillers,
+    facts: Mutex<Facts>,
+    link: OnceLock<Link>,
+    commands: mpsc::SyncSender<Input>,
+    inputs: Mutex<mpsc::Receiver<Input>>,
 }
 
 #[derive(Clone)]
@@ -373,6 +384,7 @@ impl Voice {
     }
 
     fn new(settings: Settings, muted: bool, file: MuteFile) -> Self {
+        let (commands, inputs) = mpsc::sync_channel(COMMAND_QUEUE);
         Voice {
             shared: Arc::new(Shared {
                 settings: Mutex::new(settings.clone()),
@@ -390,9 +402,12 @@ impl Voice {
                 changes: AtomicU64::new(0),
                 previews: AtomicU64::new(0),
                 presses: Mutex::new(Presses::default()),
-                streaming: AtomicBool::new(false),
                 session: Mutex::new(None),
                 fillers: Fillers::default(),
+                facts: Mutex::new(Facts::default()),
+                link: OnceLock::new(),
+                commands,
+                inputs: Mutex::new(inputs),
             }),
         }
     }
@@ -583,14 +598,49 @@ impl Voice {
         self.update(|settings| settings.wake_words = wake_words.clone());
     }
 
-    pub fn streaming(&self) -> bool {
-        self.shared.streaming.load(Ordering::SeqCst)
+    pub fn attach(&self, link: Link) {
+        let facts = self.shared.facts.lock().unwrap();
+        if self.shared.link.set(link).is_ok() {
+            self.publish(&facts);
+        }
     }
 
-    fn set_streaming(&self, streaming: bool) {
-        if self.shared.streaming.swap(streaming, Ordering::SeqCst) != streaming {
-            crate::push::notify();
+    fn publish(&self, facts: &Facts) {
+        if let Some(link) = self.shared.link.get() {
+            link.publish_voice(facts.line(self.mode(), self.muted()));
         }
+    }
+
+    fn event(&self, line: String) {
+        if let Some(link) = self.shared.link.get() {
+            link.push_event(line, false);
+        }
+    }
+
+    pub(crate) fn update_facts<T>(&self, change: impl FnOnce(&mut Facts) -> T) -> T {
+        let mut facts = self.shared.facts.lock().unwrap();
+        let changed = change(&mut facts);
+        self.publish(&facts);
+        changed
+    }
+
+    pub(crate) fn report_outcome(&self, outcome: Outcome) {
+        self.update_facts(|facts| facts.outcome = Some(outcome));
+        self.event(outcome.event());
+    }
+
+    pub(crate) fn refuse(&self, refusal: Refusal) {
+        self.event(refusal.event());
+    }
+
+    pub fn send_command(&self, input: Input) {
+        if self.shared.commands.try_send(input).is_err() {
+            crate::log_notice!("voice: the panel UI is sending faster than the voice thread reads, a message was dropped");
+        }
+    }
+
+    fn take_commands(&self) -> Vec<Input> {
+        self.shared.inputs.lock().unwrap().try_iter().collect()
     }
 
     pub fn status(&self) -> &'static str {
@@ -614,6 +664,7 @@ impl Voice {
     fn changed(&self) {
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
         crate::push::notify();
+        self.publish(&self.shared.facts.lock().unwrap());
     }
 
     pub fn set_wake_sound(&self, on: bool) {
@@ -691,11 +742,10 @@ impl Voice {
         }
     }
 
-    fn report_session(&self, control: &Arc<Control>, status: &'static str, streaming: bool) {
+    fn report_session(&self, control: &Arc<Control>, status: &'static str) {
         let current = self.shared.session.lock().unwrap();
         if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, control)) {
             self.set_status(status);
-            self.set_streaming(streaming);
         }
     }
 
@@ -768,9 +818,13 @@ pub fn listen(device: &Device) {
     }
     if device.voice.muted() {
         crate::log_notice!("voice: Listen refused while muted");
+        device.voice.refuse(Refusal::Muted);
         session::play_error_tone(device);
-    } else if device.voice.mode() != Mode::Off {
+    } else if device.voice.mode() == Mode::Off {
+        device.voice.refuse(Refusal::Off);
+    } else {
         crate::log_notice!("voice: Listen while Home Assistant has no voice session, playing the error tone");
+        device.voice.refuse(Refusal::NoSession);
         session::play_error_tone(device);
     }
 }

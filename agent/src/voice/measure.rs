@@ -164,6 +164,10 @@ impl Run {
         self.error.is_some()
     }
 
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn mark(&mut self, stage: Stage, now: Instant) {
         let mark = &mut self.marks[index(stage)];
         if mark.is_none() {

@@ -1,0 +1,114 @@
+use serde_json::Value;
+
+use super::facts::Microphone;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Levels(bool),
+    Shown { run: Option<u64>, microphone: Microphone },
+    Stop(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Command(u64, Command),
+    Closed(u64),
+}
+
+impl Command {
+    pub fn parse(message: &Value) -> Option<Command> {
+        match message.get("type")?.as_str()? {
+            "voice_levels" => Some(Command::Levels(message.get("on")?.as_bool()?)),
+            "voice_shown" => {
+                let microphone = Microphone::from_key(message.get("microphone")?.as_str()?)?;
+                let run = message.get("run").and_then(Value::as_u64);
+                (run.is_some() == (microphone == Microphone::Speech)).then_some(Command::Shown { run, microphone })
+            }
+            "voice_stop" => Some(Command::Stop(message.get("run")?.as_u64()?)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Ui {
+    connection: Option<u64>,
+    levels: bool,
+    shown: Option<(Option<u64>, Microphone)>,
+}
+
+impl Ui {
+    pub fn apply(&mut self, input: Input) {
+        match input {
+            Input::Command(connection, command) => {
+                if self.connection != Some(connection) {
+                    *self = Ui { connection: Some(connection), ..Ui::default() };
+                    crate::log_info!("voice: the panel UI is connection {connection}");
+                }
+                match command {
+                    Command::Levels(on) => self.levels = on,
+                    Command::Shown { run, microphone } => self.shown = Some((run, microphone)),
+                    Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
+                }
+            }
+            Input::Closed(connection) if self.connection == Some(connection) => {
+                *self = Ui::default();
+                crate::log_info!("voice: the panel UI left");
+            }
+            Input::Closed(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_the_three_messages_of_the_ui() {
+        assert_eq!(Command::parse(&json!({"type": "voice_levels", "on": true})), Some(Command::Levels(true)));
+        assert_eq!(
+            Command::parse(&json!({"type": "voice_shown", "run": 12, "microphone": "speech"})),
+            Some(Command::Shown { run: Some(12), microphone: Microphone::Speech })
+        );
+        assert_eq!(
+            Command::parse(&json!({"type": "voice_shown", "run": null, "microphone": "wake"})),
+            Some(Command::Shown { run: None, microphone: Microphone::Wake })
+        );
+        assert_eq!(Command::parse(&json!({"type": "voice_stop", "run": 12})), Some(Command::Stop(12)));
+    }
+
+    #[test]
+    fn refuses_messages_that_do_not_fit() {
+        for message in [
+            json!({"type": "voice_levels"}),
+            json!({"type": "voice_levels", "on": "yes"}),
+            json!({"type": "voice_shown", "microphone": "speech"}),
+            json!({"type": "voice_shown", "run": 1, "microphone": "wake"}),
+            json!({"type": "voice_shown", "run": 1, "microphone": "loud"}),
+            json!({"type": "voice_stop"}),
+            json!({"type": "voice_stop", "run": -1}),
+            json!({"type": "voice_level"}),
+            json!({"type": "screen", "name": "voice"}),
+        ] {
+            assert_eq!(Command::parse(&message), None, "{message}");
+        }
+    }
+
+    #[test]
+    fn follows_the_connection_that_spoke_last_and_forgets_it_when_it_closes() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(4, Command::Levels(true)));
+        ui.apply(Input::Command(4, Command::Shown { run: Some(2), microphone: Microphone::Speech }));
+        assert_eq!((ui.connection, ui.levels, ui.shown), (Some(4), true, Some((Some(2), Microphone::Speech))));
+        ui.apply(Input::Closed(3));
+        assert_eq!(ui.connection, Some(4));
+        ui.apply(Input::Command(5, Command::Levels(false)));
+        assert_eq!((ui.connection, ui.levels, ui.shown), (Some(5), false, None));
+        ui.apply(Input::Closed(4));
+        assert_eq!(ui.connection, Some(5));
+        ui.apply(Input::Closed(5));
+        assert_eq!((ui.connection, ui.levels, ui.shown), (None, false, None));
+    }
+}

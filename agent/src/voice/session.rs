@@ -21,6 +21,8 @@ use crate::sound::SPEAKER_HOLD_OFF;
 
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
+use super::commands::Ui;
+use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
 use super::fillers::{FillerRun, Skip};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
@@ -181,7 +183,7 @@ struct Ending {
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.voice.report_session(&self.control, STATUS_DISCONNECTED, false);
+        self.voice.report_session(&self.control, STATUS_DISCONNECTED);
         self.voice.end_session(&self.control);
         self.control.finish();
     }
@@ -190,7 +192,7 @@ impl Drop for Ending {
 fn launch(voice: &Voice, body: impl FnOnce(Arc<Control>, bool) + Send + 'static) -> io::Result<(Arc<Control>, JoinHandle<()>)> {
     let control = Arc::new(Control::default());
     let previous = voice.replace_session(control.clone());
-    voice.report_session(&control, STATUS_DISCONNECTED, false);
+    voice.report_session(&control, STATUS_DISCONNECTED);
     if let Some(previous) = &previous {
         crate::log_notice!("voice: a new Home Assistant session replaces the previous one, stopping it");
         previous.stop();
@@ -370,6 +372,9 @@ struct Worker {
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
+    ui: Ui,
+    block_sent: bool,
+    ended_by: Option<Finish>,
 }
 
 impl Worker {
@@ -425,6 +430,9 @@ impl Worker {
             pending_press: None,
             levels_run: None,
             mutings,
+            ui: Ui::default(),
+            block_sent: false,
+            ended_by: None,
         }
     }
 
@@ -456,7 +464,17 @@ impl Worker {
                 None => Vec::new(),
             };
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
-            actions.extend(self.pipeline.set_follow_up(now, self.device.voice.follow_up()));
+            for input in self.device.voice.take_commands() {
+                self.ui.apply(input);
+            }
+            if mode == Mode::Off && self.run.is_some() {
+                self.ended_by.get_or_insert(if muted { Finish::Muted } else { Finish::Off });
+            }
+            let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up());
+            if !follow_up_stopped.is_empty() && self.run.is_some() {
+                self.ended_by.get_or_insert(Finish::Stopped);
+            }
+            actions.extend(follow_up_stopped);
             if self.mode.replace(mode) != Some(mode) {
                 self.microphone_failed = false;
             }
@@ -468,15 +486,18 @@ impl Worker {
                     self.pending_press = Some(self.device.voice.last_listen().unwrap_or(now));
                 } else if muted {
                     crate::log_notice!("voice: Listen refused while muted");
+                    self.device.voice.refuse(Refusal::Muted);
                     self.error_tone();
                 } else if mode == Mode::Off {
                     crate::log_info!("voice: Listen ignored while off");
+                    self.device.voice.refuse(Refusal::Off);
                 } else if self.pipeline.announcing() {
                     crate::log_info!("voice: Listen ignored during an announcement");
                 } else if self.pipeline.press_answered() {
                     crate::log_info!("voice: Listen ignored, a Listen run is in progress");
                 } else {
                     crate::log_notice!("voice: Listen refused while busy, playing the error tone");
+                    self.device.voice.refuse(Refusal::Busy);
                     self.error_tone();
                 }
                 actions.extend(started);
@@ -511,7 +532,8 @@ impl Worker {
             if self.run.is_some() && !self.pipeline.in_conversation() {
                 self.finish_run();
             }
-            self.device.voice.report_session(&self.control, self.status(mode), self.pipeline.streaming());
+            self.device.voice.report_session(&self.control, self.status(mode));
+            self.report_facts();
             self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
             self.device.sound.tick(now);
             self.hold_speaker();
@@ -533,8 +555,9 @@ impl Worker {
         if !failed {
             failed = refuse_queued_announcements(&self.sender, &self.inbox, &messages).is_err();
         }
+        self.device.voice.update_facts(|facts| *facts = facts.resting());
         self.control.finish();
-        self.device.voice.report_session(&self.control, STATUS_DISCONNECTED, false);
+        self.device.voice.report_session(&self.control, STATUS_DISCONNECTED);
         if failed {
             if !self.control.stopping() {
                 crate::log_notice!("voice: cannot reach Home Assistant, closing the connection");
@@ -564,8 +587,31 @@ impl Worker {
         }
     }
 
+    fn report_facts(&self) {
+        let pipeline = &self.pipeline;
+        let microphone = Microphone::of(pipeline.speech_starting(), pipeline.streaming_stage());
+        let activity = Activity {
+            announcing: pipeline.announcing(),
+            answer_heard: self.playback_answer && self.playback.as_ref().is_some_and(|playback| playback.first_written().get().is_some()),
+            timer_chime: self.playback_chime && self.playback.is_some(),
+            microphone,
+            speech_starting: pipeline.speech_starting(),
+            block_sent: self.block_sent,
+            in_conversation: self.run.is_some() && pipeline.in_conversation(),
+        };
+        let run = self.run.as_ref().map(Run::id);
+        let follow_up = run.is_some() && pipeline.follow_up_run();
+        self.device.voice.update_facts(|facts| {
+            facts.microphone = microphone;
+            facts.phase = activity.phase();
+            facts.follow_up = follow_up;
+            facts.run = run.unwrap_or(facts.run);
+        });
+    }
+
     fn begin_run(&mut self, trigger: Trigger, origin: Instant) {
         self.finish_run();
+        self.block_sent = false;
         let previous = std::mem::take(&mut self.filler);
         if trigger == Trigger::Continue && previous.played {
             self.filler.block();
@@ -580,6 +626,7 @@ impl Worker {
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
+            self.device.voice.report_outcome(Outcome::ended(run.id(), Finish::of(self.ended_by.take(), run.error())));
             crate::log_info!("voice: {}", run.finish());
         }
     }
@@ -775,6 +822,7 @@ impl Worker {
                     if self.playback.is_some() || cue_due || now < self.levels_held_until {
                         self.levels.hold(&stream, self.device.voice.gain());
                     } else {
+                        self.block_sent |= !self.pipeline.awaiting_start() && self.pipeline.streaming_stage() == Some("speech");
                         self.levels.add(&stream, self.device.voice.gain());
                         if self.pipeline.listening(now) && self.speech.add(now, &stream) {
                             self.pipeline.speech_on_the_panel(now);
@@ -1907,12 +1955,12 @@ mod tests {
                 return;
             }
             let busy = microphone.swap(true, Ordering::SeqCst);
-            voice.report_session(&control, status, true);
+            voice.report_session(&control, status);
             report.send(busy).unwrap();
             wait_until_stopped(&control);
             exit();
             microphone.store(false, Ordering::SeqCst);
-            voice.report_session(&control, STATUS_DISCONNECTED, false);
+            voice.report_session(&control, STATUS_DISCONNECTED);
         }
     }
 
@@ -1934,11 +1982,11 @@ mod tests {
             let busy = new_microphone.swap(true, Ordering::SeqCst);
             new_report.send(busy).unwrap();
             started.recv().unwrap();
-            new_voice.report_session(&control, STATUS_BUTTON, true);
+            new_voice.report_session(&control, STATUS_BUTTON);
             new_report.send(false).unwrap();
             wait_until_stopped(&control);
             new_microphone.store(false, Ordering::SeqCst);
-            new_voice.report_session(&control, STATUS_DISCONNECTED, false);
+            new_voice.report_session(&control, STATUS_DISCONNECTED);
         })
         .unwrap();
         assert!(old_control.stopping());
@@ -1947,7 +1995,6 @@ mod tests {
         assert!(!new_reports.recv().unwrap(), "the new session found the microphone still open");
         old_worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
-        assert!(!voice.streaming());
 
         go.send(()).unwrap();
         new_reports.recv().unwrap();
@@ -1956,7 +2003,6 @@ mod tests {
         new_control.stop();
         new_worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
-        assert!(!voice.streaming());
     }
 
     #[test]
@@ -2022,7 +2068,7 @@ mod tests {
     fn a_session_that_ended_on_its_own_is_not_stopped_again() {
         let voice = Voice::unmuted();
         let report = voice.clone();
-        let (first, worker) = launch(&voice, move |control, _| report.report_session(&control, STATUS_BUTTON, false)).unwrap();
+        let (first, worker) = launch(&voice, move |control, _| report.report_session(&control, STATUS_BUTTON)).unwrap();
         worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
         let (second, worker) = launch(&voice, |control, _| wait_until_stopped(&control)).unwrap();
@@ -2036,17 +2082,16 @@ mod tests {
         let voice = Voice::unmuted();
         let old = Arc::new(Control::default());
         assert!(voice.replace_session(old.clone()).is_none());
-        voice.report_session(&old, STATUS_WAKE_WORD, true);
+        voice.report_session(&old, STATUS_WAKE_WORD);
         let new = Arc::new(Control::default());
         assert!(voice.replace_session(new.clone()).is_some_and(|previous| Arc::ptr_eq(&previous, &old)));
-        voice.report_session(&old, STATUS_DISCONNECTED, false);
+        voice.report_session(&old, STATUS_DISCONNECTED);
         voice.end_session(&old);
         assert_eq!(voice.status(), STATUS_WAKE_WORD);
-        assert!(voice.streaming());
-        voice.report_session(&new, STATUS_BUTTON, false);
+        voice.report_session(&new, STATUS_BUTTON);
         assert_eq!(voice.status(), STATUS_BUTTON);
         voice.end_session(&new);
-        voice.report_session(&new, STATUS_DISCONNECTED, false);
+        voice.report_session(&new, STATUS_DISCONNECTED);
         assert_eq!(voice.status(), STATUS_BUTTON);
     }
 }
