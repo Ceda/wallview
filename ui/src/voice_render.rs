@@ -90,7 +90,7 @@ pub fn prepare() {
     backdrop();
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     area: Area,
     pixels: Vec<u8>,
@@ -427,6 +427,10 @@ pub fn paint(figure: &Figure, label: Option<(&Label, f32)>, under: Option<&[u8]>
     if let Some((label, alpha)) = label {
         paint_label(label, alpha, area, target);
     }
+}
+
+pub fn stamp(label: &Label, area: Area, target: &mut [u8]) {
+    paint_label(label, 1.0, area, target);
 }
 
 pub fn pixmap(bytes: &[u8]) -> Pixmap {

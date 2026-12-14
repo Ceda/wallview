@@ -71,6 +71,9 @@ pub fn draw(canvas: &mut Canvas, view: &View) {
     match &figure {
         Some(figure) => {
             voice_render::paint(figure, label.as_ref().map(|label| (label, 1.0)), None, Area::WHOLE, &mut bytes);
+            if let Some(badge) = overlay.badge.and_then(|_| badge_layer(canvas.fonts)) {
+                voice_render::stamp(&badge, Area::WHOLE, &mut bytes);
+            }
             canvas.cover(&voice_render::pixmap(&bytes));
         }
         None => {
@@ -87,9 +90,12 @@ pub fn layer(fonts: &Fonts, overlay: &Overlay, strings: &'static Strings) -> Opt
     if let Some(look) = &overlay.look {
         label(&mut canvas, look, strings);
     }
-    if overlay.badge.is_some() {
-        badge(&mut canvas, false);
-    }
+    Label::cut(&canvas.pixmap)
+}
+
+pub fn badge_layer(fonts: &Fonts) -> Option<Label> {
+    let mut canvas = Canvas::new(fonts, Color::TRANSPARENT);
+    badge(&mut canvas, false);
     Label::cut(&canvas.pixmap)
 }
 

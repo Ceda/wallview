@@ -16,6 +16,8 @@ pub struct Stage {
     motion: Motion,
     overlay: Overlay,
     label: Option<Label>,
+    badge: Option<Label>,
+    solid: bool,
     worded: Look,
     pending: Option<(u64, Option<Label>)>,
     under: Option<Vec<u8>>,
@@ -38,12 +40,14 @@ impl Stage {
         let look = overlay.look.clone()?;
         let mut motion = Motion::new(look.pose, seed, now);
         if !look.chip.is_some_and(Chip::listens) {
-            motion.label_in(now, 0);
+            motion.label_appear(now);
         }
         Some(Stage {
+            solid: under.as_deref().is_some_and(solid),
             motion,
             overlay,
             label,
+            badge: None,
             worded: look,
             pending: None,
             under,
@@ -58,6 +62,13 @@ impl Stage {
 
     pub fn overlay(&self) -> &Overlay {
         &self.overlay
+    }
+
+    pub fn set_badge(&mut self, badge: Option<&Label>) {
+        if self.badge.as_ref() != badge {
+            self.badge = badge.cloned();
+            self.filled = [false; BUFFERS];
+        }
     }
 
     pub fn show(&mut self, overlay: Overlay, label: Option<Label>, now: u64) {
@@ -116,6 +127,7 @@ impl Stage {
     pub fn leave(&mut self, under: Option<Vec<u8>>, now: u64) {
         if self.motion.leaving() {
             if self.under != under {
+                self.solid = under.as_deref().is_some_and(solid);
                 self.under = under;
                 self.filled = [false; BUFFERS];
             }
@@ -126,6 +138,7 @@ impl Stage {
         if self.overlay.look.as_ref().and_then(|look| look.chip).is_some_and(|chip| chip.listens()) {
             self.label = None;
         }
+        self.solid = under.as_deref().is_some_and(solid);
         self.under = under;
         self.filled = [false; BUFFERS];
     }
@@ -139,7 +152,7 @@ impl Stage {
     }
 
     pub fn opaque(&self, now: u64) -> bool {
-        self.under.is_some() || self.motion.covers(now)
+        self.solid || self.motion.covers(now)
     }
 
     pub fn level(&mut self, source: Source, level: u8, at: u64) {
@@ -190,11 +203,19 @@ impl Stage {
         let damage = if full { Area::WHOLE } else { content.union(self.shown) };
         let repaint = if full { Area::WHOLE } else { content.union(self.drawn[index]) };
         voice_render::paint(&figure, label, self.under.as_deref(), repaint, target);
+        if let Some(badge) = &self.badge {
+            voice_render::stamp(badge, repaint, target);
+        }
         self.filled[index] = figure.backdrop >= 1.0;
         self.drawn[index] = content;
         self.shown = if full { Area::WHOLE } else { content };
-        Painted { damage, labelled: label.is_some_and(|(_, alpha)| alpha >= 1.0) }
+        let badged = self.badge.is_some() && self.overlay.listening_run.is_none();
+        Painted { damage, labelled: badged || label.is_some_and(|(_, alpha)| alpha >= 1.0) }
     }
+}
+
+fn solid(picture: &[u8]) -> bool {
+    picture.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == u8::MAX)
 }
 
 #[cfg(test)]
@@ -283,7 +304,40 @@ mod tests {
         assert_eq!(label_at(&mut stage, 4_000), 1.0);
         let mut refused = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
         assert_eq!(label_at(&mut refused, 1_000), 0.0);
-        assert_eq!(label_at(&mut refused, 1_200), 1.0);
+        assert!(label_at(&mut refused, 1_200) < 0.6);
+        assert_eq!(label_at(&mut refused, 1_400), 1.0);
+    }
+
+    #[test]
+    fn a_chip_that_comes_back_after_the_eyes_left_fades_in() {
+        let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
+        whole(&mut stage, 3_000);
+        stage.leave(None, 3_000);
+        whole(&mut stage, 3_320);
+        stage.show(showing(Some(Chip::Busy), None), text(), 3_320);
+        assert_eq!(label_at(&mut stage, 3_320), 0.0);
+        assert_eq!(label_at(&mut stage, 3_720), 1.0);
+    }
+
+    #[test]
+    fn the_badge_stays_while_the_chip_changes() {
+        let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
+        stage.set_badge(text().as_ref());
+        let mut target = vec![0; BUFFER_BYTES];
+        assert!(stage.paint(0, &mut target, 1_000).labelled);
+        assert_eq!(target[..4], [255; 4]);
+        stage.show(showing(Some(Chip::Timer), None), text(), 3_000);
+        assert!(whole(&mut stage, 3_000)[..4] == [255; 4]);
+        stage.set_badge(None);
+        assert_eq!(stage.paint(0, &mut target, 3_016).damage, Area::WHOLE);
+        assert_ne!(target[..4], [255; 4]);
+    }
+
+    #[test]
+    fn a_translucent_picture_below_is_not_opaque() {
+        let faded = [0, 0, 0, 128].repeat(BUFFER_BYTES / 4);
+        let stage = Stage::enter(listening(), None, Some(faded), 1, 1_000).expect("a look");
+        assert!(!stage.opaque(1_100) && stage.opaque(1_000 + BACKDROP_IN));
     }
 
     #[test]

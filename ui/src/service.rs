@@ -506,6 +506,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut stage: Option<Stage> = None;
     let mut left_for: Option<Option<Drawn>> = None;
     let mut levels_sent = false;
+    let badge = crate::voice_screen::badge_layer(&fonts);
     loop {
         let now = Instant::now();
         let clock_ms = monotonic_ms();
@@ -575,6 +576,9 @@ pub fn run(options: Options) -> Result<(), String> {
                 left_for = Some(wanted.clone());
             }
             _ => {}
+        }
+        if let Some(active) = stage.as_mut() {
+            active.set_badge(overlay.badge.and(badge.as_ref()));
         }
         if stage.as_ref().is_some_and(|active| active.gone(clock_ms)) {
             if let Some(done) = stage.take() {
@@ -751,7 +755,7 @@ pub fn run(options: Options) -> Result<(), String> {
         if let Some(active) = stage.as_mut() {
             let at = monotonic_ms();
             if active.due(at) {
-                let contents = Contents { speech: active.overlay().listening_run, badge: active.overlay().badge };
+                let contents = Contents { speech: active.overlay().listening_run, badge: overlay.badge };
                 let opaque = active.opaque(at);
                 let started = Instant::now();
                 let mut labelled = false;

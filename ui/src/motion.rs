@@ -80,6 +80,9 @@ const FACING_REACH: f32 = 10.0;
 const FACING_MOST: f32 = 1.8;
 const SHAKE: [(f32, u64); 6] = [(-5.0, 90), (14.0, 130), (-12.0, 170), (8.0, 160), (-4.0, 150), (0.0, 140)];
 const SHAKE_AFTER: u64 = 90;
+const PEEK_FROM: f32 = 0.1;
+const PEEK_FOR: f32 = 0.3;
+const PEEK_OTHER_EYE: f32 = 0.55;
 const LONGEST_STEP: u64 = 100;
 
 #[derive(Clone, Copy, Debug)]
@@ -143,11 +146,11 @@ impl Track {
             if now < step.start {
                 break;
             }
-            if now >= step.start + step.length {
-                value = step.to;
-                continue;
-            }
-            return step.from + (step.to - step.from) * step.ease.at((now - step.start) as f32 / step.length as f32);
+            value = if now >= step.start + step.length {
+                step.to
+            } else {
+                step.from + (step.to - step.from) * step.ease.at((now - step.start) as f32 / step.length as f32)
+            };
         }
         value
     }
@@ -222,6 +225,7 @@ enum Param {
     GlanceY,
     Turn,
     Cock,
+    Peek,
     Shake,
 }
 
@@ -244,6 +248,7 @@ struct Mood {
     cock: f32,
     hop: f32,
     asymmetry: f32,
+    peek: f32,
 }
 
 fn mood(pose: Pose) -> Mood {
@@ -263,6 +268,7 @@ fn mood(pose: Pose) -> Mood {
         cock: 3.0,
         hop: 0.0,
         asymmetry: 0.0,
+        peek: 0.0,
     };
     match pose {
         Pose::Wake => calm,
@@ -310,7 +316,7 @@ fn mood(pose: Pose) -> Mood {
             roll: (4.0, 1.0),
             turn: 0.04,
             cock: 2.0,
-            hop: 7.0,
+            hop: 14.0,
             ..calm
         },
         Pose::Error => Mood {
@@ -323,7 +329,8 @@ fn mood(pose: Pose) -> Mood {
             glance_every: (1400, 2600),
             blink_every: (2400, 4800),
             roll: (3.0, 4.5),
-            asymmetry: 0.06,
+            turn: 0.02,
+            asymmetry: 0.03,
             ..calm
         },
         Pose::Unreachable => Mood {
@@ -332,11 +339,12 @@ fn mood(pose: Pose) -> Mood {
             breath: 0.1,
             pulse: (0.04, 0.14),
             pulse_period: 3.4,
-            glance: (6.0, 3.0),
+            glance: (18.0, 9.0),
+            glance_every: (900, 1900),
             blink_every: (2800, 5600),
             roll: (5.0, 5.8),
             turn: 0.05,
-            asymmetry: 0.08,
+            asymmetry: 0.04,
             ..calm
         },
         Pose::MicrophoneOff | Pose::VoiceOff => Mood {
@@ -352,6 +360,7 @@ fn mood(pose: Pose) -> Mood {
             roll: (4.0, 7.6),
             turn: 0.0,
             cock: 4.0,
+            peek: 0.3,
             ..calm
         },
         Pose::Busy => Mood {
@@ -478,6 +487,14 @@ fn lid(elapsed: u64) -> f32 {
     } else {
         BLINK_SHUT + (1.0 - BLINK_SHUT) * Ease::Enter.at((elapsed - BLINK_CLOSE) as f32 / BLINK_OPEN as f32)
     }
+}
+
+fn peeking(phase: f32) -> f32 {
+    let along = (phase - PEEK_FROM) / PEEK_FOR;
+    if !(0.0..1.0).contains(&along) {
+        return 0.0;
+    }
+    (along * std::f32::consts::PI).sin().powi(2)
 }
 
 fn opens_eyes(pose: Pose) -> bool {
@@ -657,6 +674,7 @@ impl Motion {
             if self.value(Param::Eyes, now) <= 0.001 {
                 let backdrop = self.value(Param::Backdrop, now);
                 self.appear(pose, now);
+                self.label_appear(now);
                 self.jump(Param::Backdrop, backdrop);
                 self.set(Param::Backdrop, 1.0, now, BACKDROP_IN, Ease::Smooth);
                 return;
@@ -727,6 +745,7 @@ impl Motion {
             (Param::Roll, mood.roll.0),
             (Param::RollPeriod, mood.roll.1),
             (Param::Hop, mood.hop),
+            (Param::Peek, mood.peek),
         ];
         for (param, value) in values {
             if now == self.born {
@@ -784,7 +803,6 @@ impl Motion {
                 self.jump(Param::Glance, 1.0);
             }
             Pose::Speaking | Pose::Announcement => {
-                self.speech.clear();
                 if previous.is_some() {
                     self.bounce(now);
                 }
@@ -805,7 +823,7 @@ impl Motion {
                 self.shake(1.0, now);
             }
             Pose::Unreachable => {
-                self.set_in(Param::Squint, 0.5, now, 260);
+                self.set_in(Param::Squint, 0.6, now, 260);
                 self.set_in(Param::Dim, 0.6, now, 260);
                 self.set_in(Param::Grey, 1.0, now, 300);
                 self.shake(0.7, now);
@@ -825,18 +843,15 @@ impl Motion {
             self.set_in(Param::Squint, self.tracks[Param::Squint as usize].target(), now + 90, 240);
         }
         if !matches!(pose, Pose::MicrophoneOff | Pose::VoiceOff) && self.tracks[Param::Open as usize].target() < 1.0 {
-            self.set(Param::Open, 1.0, now, 200, Ease::Enter);
+            self.set_in(Param::Open, 1.0, now, 200);
         }
     }
 
     fn shake(&mut self, amount: f32, now: u64) {
         let mut start = now + SHAKE_AFTER;
-        let mut from = 0.0;
         for (offset, length) in SHAKE {
-            let to = offset * amount;
-            self.track(Param::Shake).steps.push(Step { start, length, from, to, ease: Ease::Move });
+            self.set_in(Param::Shake, offset * amount, start, length);
             start += length;
-            from = to;
         }
     }
 
@@ -855,15 +870,10 @@ impl Motion {
         self.filler = None;
         self.blink_since = None;
         self.set_in(Param::Tilt, 0.0, now, 90);
-        if self.value(Param::Open, now) > CLOSED + 0.001 {
-            self.set(Param::Open, 1.07, now, ANTICIPATE, Ease::Move);
-            self.track(Param::Open).steps.push(Step {
-                start: now + ANTICIPATE,
-                length: CLOSE_OUT,
-                from: 1.07,
-                to: CLOSED,
-                ease: Ease::Exit,
-            });
+        let open = self.value(Param::Open, now);
+        if open > CLOSED + 0.001 {
+            self.set(Param::Open, open * 1.07, now, ANTICIPATE, Ease::Move);
+            self.set(Param::Open, CLOSED, now + ANTICIPATE, CLOSE_OUT, Ease::Exit);
             self.set_in(Param::Rise, self.value(Param::Rise, now) + DROWSY_SINK, now, ANTICIPATE + CLOSE_OUT);
             self.set(Param::Eyes, 0.0, now + EYES_OUT_AFTER, EYES_OUT, Ease::Smooth);
         } else {
@@ -890,6 +900,11 @@ impl Motion {
 
     pub fn label_now(&mut self) {
         self.jump(Param::Label, 1.0);
+    }
+
+    pub fn label_appear(&mut self, now: u64) {
+        self.jump(Param::Label, 0.0);
+        self.set(Param::Label, 1.0, now, BACKDROP_IN, Ease::Smooth);
     }
 
     pub fn label_in(&mut self, now: u64, after_out: u64) {
@@ -1112,9 +1127,12 @@ impl Motion {
         let bob = self.value(Param::Bob, now);
         let filler_bob = self.value(Param::FillerBob, now);
         let breath = idle * self.value(Param::Breath, now) * float_cosine * (1.0 - eye_in * level_height);
-        let taller = 1.0 + 0.12 * eye_in * level_height + 0.15 * eye_out * bob + 0.08 * eye_out * filler_bob + breath;
+        let lift = (self.float_phase * tau).sin().abs();
+        let stretch = idle * self.value(Param::Hop, now) * (lift - 0.5) / 100.0;
+        let taller = 1.0 + 0.12 * eye_in * level_height + 0.15 * eye_out * bob + 0.08 * eye_out * filler_bob + breath + stretch;
         let narrower = 1.0 - 0.05 * eye_in * level_height - 0.06 * eye_out * bob - 0.03 * eye_out * filler_bob
-            + idle * self.value(Param::Widen, now) * float_cosine;
+            + idle * self.value(Param::Widen, now) * float_cosine
+            - 0.7 * stretch;
         let float = (
             idle * self.value(Param::FloatX, now) * (self.float_phase * tau * 0.618).sin(),
             idle * self.value(Param::FloatY, now) * float_sine,
@@ -1122,7 +1140,9 @@ impl Motion {
         let glance = self.glance(now);
         let glance = (idle * glance.0, idle * glance.1);
         let scale = self.value(Param::Scale, now);
-        let lids = blink.map(|lid| self.value(Param::Open, now) * self.value(Param::Raise, now) * lid);
+        let peek = idle * self.value(Param::Peek, now) * peeking(self.roll_phase);
+        let lids = [(blink[0], peek), (blink[1], PEEK_OTHER_EYE * peek)]
+            .map(|(lid, peek)| (self.value(Param::Open, now) + peek) * self.value(Param::Raise, now) * lid);
         let squint = self.value(Param::Squint, now);
         let asymmetry = self.value(Param::Asymmetry, now);
         let thinking = self.value(Param::Glance, now);
@@ -1136,7 +1156,7 @@ impl Motion {
             let saccade = if thinking > 0.0 { thinking * self.gaze(now, side) } else { 0.0 };
             saccade + frozen * self.frozen[usize::from(side > 0.0)] + sway
         });
-        let hop = idle * self.value(Param::Hop, now) * (self.float_phase * tau).sin().abs();
+        let hop = idle * self.value(Param::Hop, now) * lift;
         let roll = idle * self.value(Param::Roll, now) * (self.roll_phase * tau).sin();
         let shake = self.value(Param::Shake, now);
         let facing = ((glance.0 + (gaze[0] + gaze[1]) / 2.0) / FACING_REACH).clamp(-FACING_MOST, FACING_MOST);
@@ -1374,6 +1394,54 @@ mod tests {
         late.show(Pose::Wake, START + 2_300);
         let after = late.figure(START + 2_316);
         assert!((before.backdrop - after.backdrop).abs() < 0.08, "{} {}", before.backdrop, after.backdrop);
+    }
+
+    #[test]
+    fn an_interrupted_entry_or_exit_never_blinks() {
+        for pose in POSES {
+            for left_after in [32, 80, 200, 600, 2_000] {
+                for back_after in [16, 64, 128, 144, 240, 320, 400] {
+                    let mut motion = Motion::new(pose, 3, START);
+                    motion.blink_at = u64::MAX;
+                    let left = START + left_after;
+                    let mut frames = run(&mut motion, START, left);
+                    motion.leave(left);
+                    frames.extend(run(&mut motion, left, left + back_after));
+                    motion.show(Pose::Wake, left + back_after);
+                    motion.blink_at = u64::MAX;
+                    frames.extend(run(&mut motion, left + back_after, left + back_after + 800));
+                    for pair in frames.windows(2) {
+                        let case = format!("{pose:?} left after {left_after}, back after {back_after}");
+                        assert!((pair[0].backdrop - pair[1].backdrop).abs() <= 0.12, "{case}: backdrop");
+                        assert!((pair[0].opacity - pair[1].opacity).abs() <= 0.2, "{case}: opacity");
+                        if pair[0].opacity > 0.05 && pair[1].opacity > 0.05 {
+                            assert!(moved(&pair[0], &pair[1]) <= 34.0, "{case}: {}", moved(&pair[0], &pair[1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_level_that_comes_before_the_speaking_pose_is_kept() {
+        let mut motion = Motion::new(Pose::Thinking, 1, START);
+        run(&mut motion, START, START + 1_000);
+        motion.level(Source::Speech, 200, START + 1_100);
+        motion.show(Pose::Speaking, START + 1_008);
+        assert_eq!(heard_at(&motion.speech, START + 1_100), Some(200));
+    }
+
+    #[test]
+    fn a_sleeping_face_peeks_and_dozes_off_again() {
+        for pose in [Pose::MicrophoneOff, Pose::VoiceOff] {
+            let mut motion = Motion::new(pose, 1, START);
+            let frames = run(&mut motion, START, START + 4_000);
+            let widest = frames.iter().map(|frame| frame.eyes[0].height).fold(0.0, f32::max);
+            assert!((30.0..50.0).contains(&widest), "{pose:?}: {widest}");
+            assert!(frames.iter().all(|frame| frame.eyes[1].height <= frame.eyes[0].height + 0.5), "{pose:?}");
+            assert!(frames.last().is_some_and(|frame| frame.eyes[0].height < 12.0), "{pose:?}");
+        }
     }
 
     #[test]
