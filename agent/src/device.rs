@@ -12,7 +12,7 @@ use crate::dark_room::DarkRoom;
 use crate::engine::Engine;
 use crate::kiosk::{self, Restart, Running};
 use crate::language::{Choice, Language};
-use crate::backlight_sign::Sign;
+use crate::backlight_sign::{forget_level, remember_level, restore_level, Sign, LEVEL_FILE};
 use crate::brightness::{Backlight, Brightness, Curve};
 use crate::presence::Presence;
 use crate::radio::Radio;
@@ -133,8 +133,12 @@ fn light_step(scale: f64, integration_s: f64) -> Option<f64> {
     (integration_s > 0.0).then(|| scale * LONGEST_LIGHT_INTEGRATION_S / integration_s.min(LONGEST_LIGHT_INTEGRATION_S))
 }
 
-fn write_duty(duty: u32) {
-    let _ = fs::write(Path::new(BACKLIGHT).join("brightness"), duty.to_string());
+fn write_duty(duty: u32) -> bool {
+    fs::write(Path::new(BACKLIGHT).join("brightness"), duty.to_string()).is_ok()
+}
+
+fn set_duty(duty: u32) {
+    write_duty(duty);
 }
 
 fn write_backlight(on: bool) {
@@ -144,6 +148,9 @@ fn write_backlight(on: bool) {
 
 impl Device {
     pub fn detect() -> Self {
+        if let Some(level) = restore_level(Path::new(LEVEL_FILE), set_duty) {
+            crate::log_notice!("voice: the agent died during the backlight sign, the level {level} is written back");
+        }
         let mac = read("/sys/class/net/wlan0/address").unwrap_or_default().to_uppercase();
         let compact = mac.replace(':', "").to_lowercase();
         let id = if compact.is_empty() { "unknown".to_string() } else { compact };
@@ -352,11 +359,20 @@ impl Device {
 
     pub fn write_brightness(&self, value: u32) {
         let max_brightness = self.max_brightness().max(1);
-        self.backlight_sign.write_level(value, max_brightness, Instant::now(), write_duty);
+        self.backlight_sign.write_level(value, max_brightness, Instant::now(), set_duty);
     }
 
     pub fn start_backlight_sign(&self) -> bool {
-        let started = self.backlight_sign.start(self.brightness().max(1), self.max_brightness().max(1), Instant::now(), write_duty);
+        let read = || read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32;
+        let remember = |level| {
+            if let Err(error) = remember_level(Path::new(LEVEL_FILE), level) {
+                crate::log_notice!("voice: cannot keep the backlight level in {LEVEL_FILE}: {error}");
+            }
+        };
+        let started = self.backlight_sign.start(self.max_brightness().max(1), Instant::now(), read, remember, write_duty);
+        if !started && !self.backlight_sign.active() {
+            forget_level(Path::new(LEVEL_FILE));
+        }
         if started {
             self.brightness_control.kick();
         }
@@ -364,7 +380,7 @@ impl Device {
     }
 
     pub fn stop_backlight_sign(&self) -> bool {
-        let stopped = self.backlight_sign.stop(write_duty);
+        let stopped = self.backlight_sign.stop(set_duty, || forget_level(Path::new(LEVEL_FILE)));
         if stopped {
             self.brightness_control.kick();
         }
@@ -376,7 +392,7 @@ impl Device {
     }
 
     pub fn backlight_sign_frame(&self, now: Instant) {
-        self.backlight_sign.frame(self.max_brightness().max(1), now, write_duty);
+        self.backlight_sign.frame(self.max_brightness().max(1), now, set_duty);
     }
 
     pub fn set_backlight(&self, on: bool) {
