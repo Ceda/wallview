@@ -1426,8 +1426,8 @@ mod tests {
         let mut reference = ReferenceConditioner::new(high_pass(), SETTLE_SAMPLES);
         for (period, (reference_bytes, microphone_bytes)) in scene.reference.iter().zip(&scene.microphone).enumerate() {
             echo::deliver(&mut reference, reference_bytes, &loopback);
-            let first = conditioner.begin(microphone_bytes, 12, 0);
             let expected = plain.push(microphone_bytes, 12);
+            let first = conditioner.begin(microphone_bytes, 12, 0);
             assert_eq!(first.len(), expected.len(), "period {period}");
             for (chunk, plain) in first.iter().zip(&expected) {
                 assert_eq!(chunk.stream, plain.stream, "period {period}");
