@@ -26,6 +26,8 @@ pub enum Event {
     Frame,
     Presented(u64),
     Discarded,
+    Callback(u64),
+    Feedback { serial: u64, presented: bool },
     Released,
     Touch(Contact),
     Closed,
@@ -91,6 +93,7 @@ pub struct Presenter {
     solids: Vec<wl_buffer::WlBuffer>,
     _solid_memory: Memory,
     window: Option<Window>,
+    serial: u64,
     pub globals: Vec<String>,
 }
 
@@ -156,6 +159,7 @@ impl Presenter {
             solids,
             _solid_memory: solid_memory,
             window: None,
+            serial: 0,
             globals: names,
         };
         presenter.roundtrip()?;
@@ -262,6 +266,10 @@ impl Presenter {
         self.window.is_some()
     }
 
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     pub fn has_feedback(&self) -> bool {
         self.presentation.is_some()
     }
@@ -330,9 +338,10 @@ impl Presenter {
         }
         surface.set_opaque_region(Some(&region));
         region.destroy();
-        surface.frame(&self.handle, ());
+        self.serial += 1;
+        surface.frame(&self.handle, self.serial);
         if let Some(presentation) = &self.presentation {
-            presentation.feedback(surface, &self.handle, ());
+            presentation.feedback(surface, &self.handle, self.serial);
         }
         surface.commit();
         self.window = Some(window);
@@ -437,20 +446,28 @@ impl Dispatch<wl_buffer::WlBuffer, Solid> for State {
     fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &Solid, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for State {
-    fn event(state: &mut Self, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+impl Dispatch<wl_callback::WlCallback, u64> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        serial: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_callback::Event::Done { .. } = event {
             state.events.push(Event::Frame);
+            state.events.push(Event::Callback(*serial));
         }
     }
 }
 
-impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, ()> for State {
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
     fn event(
         state: &mut Self,
         _: &wp_presentation_feedback::WpPresentationFeedback,
         event: wp_presentation_feedback::Event,
-        _: &(),
+        serial: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -458,8 +475,12 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, ()> for State {
             wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, .. } => {
                 let seconds = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
                 state.events.push(Event::Presented(seconds * 1_000_000_000 + tv_nsec as u64));
+                state.events.push(Event::Feedback { serial: *serial, presented: true });
             }
-            wp_presentation_feedback::Event::Discarded => state.events.push(Event::Discarded),
+            wp_presentation_feedback::Event::Discarded => {
+                state.events.push(Event::Discarded);
+                state.events.push(Event::Feedback { serial: *serial, presented: false });
+            }
             _ => {}
         }
     }
