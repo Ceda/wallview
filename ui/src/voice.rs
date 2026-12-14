@@ -352,7 +352,7 @@ impl Voice {
             Message::Outcome(outcome) => {
                 let ending = if self.line.is_some_and(|line| pose_of(&line).is_none()) { self.held(now) } else { None };
                 self.outcome(outcome, ending, now);
-                if self.line.is_some_and(|line| matches!(line.phase, Phase::Announcing | Phase::Timer)) {
+                if self.line.is_some_and(|line| self.ringing(line.phase)) {
                     self.hold = None;
                 }
             }
@@ -392,7 +392,7 @@ impl Voice {
             let ending = if pose.is_none() { before_pose.or_else(|| self.held(now)) } else { None };
             self.outcome(outcome, ending, now);
         }
-        if announced {
+        if self.ringing(line.phase) {
             self.hold = None;
         }
         if starts {
@@ -405,6 +405,14 @@ impl Voice {
             self.last_pose = Some((line.run, pose));
         }
         self.line = Some(line);
+    }
+
+    fn ringing(&self, phase: Phase) -> bool {
+        match phase {
+            Phase::Timer => true,
+            Phase::Announcing => self.hold.is_none_or(|hold| hold.chip != Some(Chip::Failed)),
+            _ => false,
+        }
     }
 
     fn implicit_hold(&self, before: Option<Pose>, line: &Line, now: u64) -> Option<Hold> {
@@ -454,6 +462,8 @@ impl Voice {
         let until = (outcome.ended_at + span).min(now + span);
         if until > now {
             self.hold = Some(Hold { run: outcome.run, pose, chip, until });
+        } else if self.hold.is_some_and(|hold| hold.run == outcome.run && hold.chip.is_none()) {
+            self.hold = None;
         }
     }
 
@@ -931,6 +941,31 @@ mod tests {
         voice.apply(Message::Line(line(Phase::Speaking, None, 3)), NOW + 6, true);
         voice.apply(Message::Line(line(Phase::Idle, None, 3)), NOW + 50, true);
         assert_eq!((pose(&voice, NOW + 50), chip(&voice, NOW + 50)), (Some(Pose::Error), Some(Chip::Failed)));
+    }
+
+    #[test]
+    fn a_failed_announcement_shows_its_error_after_it() {
+        for in_line in [false, true] {
+            let mut voice = voice(&[line(Phase::Announcing, None, 3)]);
+            if in_line {
+                let ended = Some(outcome(3, Finish::Failed, NOW));
+                voice.apply(Message::Line(Line { outcome: ended, ..line(Phase::Announcing, None, 3) }), NOW, true);
+            } else {
+                voice.apply(Message::Outcome(outcome(3, Finish::Failed, NOW)), NOW, true);
+            }
+            voice.apply(Message::Line(line(Phase::Announcing, None, 3)), NOW + 10, true);
+            assert_eq!(pose(&voice, NOW + 10), Some(Pose::Announcement), "{in_line}");
+            voice.apply(Message::Line(line(Phase::Idle, None, 3)), NOW + 50, true);
+            assert_eq!((pose(&voice, NOW + 50), chip(&voice, NOW + 50)), (Some(Pose::Error), Some(Chip::Failed)), "{in_line}");
+        }
+    }
+
+    #[test]
+    fn an_expired_ok_ends_the_hold_of_its_run() {
+        let mut voice = voice(&[line(Phase::Speaking, None, 3), line(Phase::Idle, None, 3)]);
+        assert_eq!(pose(&voice, NOW + 10), Some(Pose::Speaking));
+        voice.apply(Message::Outcome(outcome(3, Finish::Ok, NOW - HOLD_ANSWER)), NOW + 10, true);
+        assert_eq!(pose(&voice, NOW + 10), None);
     }
 
     #[test]
