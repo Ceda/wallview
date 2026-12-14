@@ -1,6 +1,8 @@
 mod facts;
 #[cfg(any(target_os = "linux", test))]
 mod fade;
+#[cfg(any(target_os = "linux", test))]
+mod indicator;
 mod paint;
 mod screen;
 mod screens;
@@ -13,6 +15,8 @@ mod svgpath;
 mod text;
 #[cfg(any(target_os = "linux", test))]
 mod touch;
+mod voice;
+mod voice_screen;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -28,6 +32,7 @@ use screen::{Screen, Situation};
 use screens::{Kind, LocalTime, View};
 use strings::Language;
 use text::Fonts;
+use voice::Overlay;
 
 const USAGE: &str = "usage: wallview-ui render <fonts> <output directory>
        wallview-ui follow <fonts> <socket> <png> [en|cs]
@@ -93,7 +98,8 @@ fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), Str
 fn spike_ui(fonts: &Path, uid: &str, cycles: &str, shown: &str, hidden: &str) -> Result<(), String> {
     let fonts = Fonts::load(fonts).map_err(|error| format!("fonts: {error}"))?;
     let (name, kind, facts, time) = fixtures().swap_remove(7);
-    let view = View { kind, facts: &facts, strings: Language::ENGLISH.strings(), time };
+    let overlay = Overlay::NONE;
+    let view = View { kind, facts: &facts, strings: Language::ENGLISH.strings(), time, overlay: &overlay };
     eprintln!("wallview-ui: spike shows {name}");
     let (pixmap, ..) = draw(&fonts, &view);
     spike::ui(&pixmap, optional_uid(uid)?, number(cycles)?, Duration::from_millis(number(shown)?), Duration::from_millis(number(hidden)?))
@@ -337,8 +343,11 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     for language in Language::all() {
         let directory = output.join(language.code());
         std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-        for (name, kind, facts, time) in fixtures() {
-            let view = View { kind, facts: &facts, strings: language.strings(), time };
+        let voice =
+            voice_screen::fixtures(language.code()).into_iter().map(|(name, kind, overlay, time)| (name, kind, sample(), time, overlay));
+        let others = fixtures().into_iter().map(|(name, kind, facts, time)| (name, kind, facts, time, Overlay::NONE));
+        for (name, kind, facts, time, overlay) in others.chain(voice) {
+            let view = View { kind, facts: &facts, strings: language.strings(), time, overlay: &overlay };
             let (pixmap, clipped, shortened) = draw(&fonts, &view);
             save(&pixmap, &directory.join(format!("{name}.png")))?;
             let at = |text: String, kind: &str| format!("{}/{name}: {kind}: {text}", language.code());
@@ -388,6 +397,7 @@ fn kind(screen: Screen, situation: &Situation) -> Option<Kind> {
         Screen::Info => Some(Kind::Info),
         Screen::SignedOut => Some(Kind::SignedOut { help: situation.signed_out_help }),
         Screen::DashboardProblem => Some(Kind::DashboardProblem),
+        Screen::Voice => Some(Kind::Voice),
         _ => None,
     }
 }
@@ -463,7 +473,7 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         }
         match surface {
             Surface::Frame(kind) => {
-                let view = View { kind, facts: current, strings: current.language(language).strings(), time };
+                let view = View { kind, facts: current, strings: current.language(language).strings(), time, overlay: &Overlay::NONE };
                 save(&draw(&fonts, &view).0, png)?;
             }
             Surface::Black => save(&black(), png)?,
