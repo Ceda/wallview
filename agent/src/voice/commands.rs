@@ -7,6 +7,7 @@ pub enum Command {
     Levels(bool),
     Shown { run: Option<u64>, microphone: Microphone },
     Stop(u64),
+    Screen(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,12 +29,17 @@ impl Command {
             _ => None,
         }
     }
+
+    pub fn screen(message: &Value) -> Option<Command> {
+        (message.get("type")?.as_str()? == "screen").then(|| Command::Screen(message.get("name").and_then(Value::as_str) == Some("voice")))
+    }
 }
 
 #[derive(Default)]
 pub struct Ui {
     pub(super) connection: Option<u64>,
-    levels: bool,
+    pub(super) levels: bool,
+    pub(super) screen: bool,
     shown: Option<(Option<u64>, Microphone)>,
 }
 
@@ -45,14 +51,15 @@ impl Ui {
                     *self = Ui { connection: Some(connection), ..Ui::default() };
                     crate::log_info!("voice: the panel UI is connection {connection}");
                 }
-                let before = (self.levels, self.shown);
+                let before = (self.levels, self.screen, self.shown);
                 match command {
                     Command::Levels(on) => self.levels = on,
                     Command::Shown { run, microphone } => self.shown = Some((run, microphone)),
+                    Command::Screen(voice) => self.screen = voice,
                     Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
                 }
-                if (self.levels, self.shown) != before {
-                    crate::log_info!("voice: panel UI levels {}, shown {:?}", self.levels, self.shown);
+                if (self.levels, self.screen, self.shown) != before {
+                    crate::log_info!("voice: panel UI levels {}, voice screen {}, shown {:?}", self.levels, self.screen, self.shown);
                 }
             }
             Input::Closed(connection) if self.connection == Some(connection) => {
@@ -95,6 +102,22 @@ mod tests {
             Some(Command::Shown { run: None, microphone: Microphone::Wake })
         );
         assert_eq!(Command::parse(&json!({"type": "voice_stop", "run": 12})), Some(Command::Stop(12)));
+    }
+
+    #[test]
+    fn the_screen_message_tells_whether_the_voice_screen_shows() {
+        assert_eq!(Command::screen(&json!({"type": "screen", "name": "voice"})), Some(Command::Screen(true)));
+        assert_eq!(Command::screen(&json!({"type": "screen", "name": "dashboard"})), Some(Command::Screen(false)));
+        assert_eq!(Command::screen(&json!({"type": "screen"})), Some(Command::Screen(false)));
+        assert_eq!(Command::screen(&json!({"type": "voice_levels", "on": true})), None);
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(1, Command::Screen(true)));
+        assert!(ui.screen);
+        ui.apply(Input::Command(1, Command::Screen(false)));
+        assert!(!ui.screen);
+        ui.apply(Input::Command(1, Command::Screen(true)));
+        ui.apply(Input::Command(2, Command::Levels(true)));
+        assert!(!ui.screen);
     }
 
     #[test]

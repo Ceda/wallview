@@ -264,6 +264,9 @@ pub fn run(device: Device, keys: KeyStore) {
                         voice.command(input);
                     }
                 } else {
+                    if let Some(input) = ui.then(|| Command::screen(&message)).flatten().map(|command| Input::Command(id, command)) {
+                        voice.command(input);
+                    }
                     let _ = events.send(Event::Message(id, message));
                 }
             });

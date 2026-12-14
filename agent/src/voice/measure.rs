@@ -15,6 +15,9 @@ use super::prelude::Report;
 
 pub const TEST_DIRECTORY: &str = "/run/wallview/voice-test";
 const INPUT: &str = "input.raw";
+const FILLER_HOLD_FILE: &str = "filler-hold-ms";
+const FILLER_HOLD_LIMIT_MS: usize = 1000;
+static HOOK_LOGGED: AtomicBool = AtomicBool::new(false);
 const INPUT_USED: &str = "input.used";
 const WAKE_INPUT: &str = "wake-input.raw";
 const WAKE_INPUT_USED: &str = "wake-input.used";
@@ -114,6 +117,15 @@ pub struct Run {
 pub fn test_directory() -> Option<PathBuf> {
     let directory = PathBuf::from(TEST_DIRECTORY);
     directory.is_dir().then_some(directory)
+}
+
+pub fn filler_hold_samples() -> Option<usize> {
+    let text = fs::read_to_string(test_directory()?.join(FILLER_HOLD_FILE)).ok()?;
+    let milliseconds = text.trim().parse::<usize>().ok()?.min(FILLER_HOLD_LIMIT_MS);
+    if !HOOK_LOGGED.swap(true, Ordering::SeqCst) {
+        crate::log_notice!("voice: the test hook {FILLER_HOLD_FILE} holds the filler word for {milliseconds} ms");
+    }
+    Some(milliseconds * SAMPLE_RATE as usize / 1000)
 }
 
 fn next_id() -> u64 {

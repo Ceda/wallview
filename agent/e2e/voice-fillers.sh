@@ -85,11 +85,18 @@ cat > "$WORK/bin/aplay" <<'EOF'
 #!/usr/bin/env python3
 import os, sys, time
 rate = int(sys.argv[sys.argv.index("-r") + 1])
-with open(f"{os.environ['STUBS']}/played/{time.time_ns()}.raw", "wb") as played:
-    while chunk := os.read(0, 1024):
+name = f"{os.environ['STUBS']}/played/{time.time_ns()}"
+offset = 0
+due = time.monotonic()
+with open(f"{name}.raw", "wb") as played, open(f"{name}.times", "w") as times:
+    while chunk := os.read(0, 320):
+        times.write(f"{time.monotonic_ns()} {offset}\n")
+        times.flush()
         played.write(chunk)
         played.flush()
-        time.sleep(len(chunk) / (2 * rate))
+        offset += len(chunk)
+        due = max(due, time.monotonic() - 0.5) + len(chunk) / (2 * rate)
+        time.sleep(max(0, due - time.monotonic()))
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/amixer"
 chmod +x "$WORK/bin/arecord" "$WORK/bin/amixer" "$WORK/bin/aplay"
@@ -105,14 +112,21 @@ mount --bind '$WORK/data' /data
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /sys/class
 mount -t tmpfs tmpfs /sys/bus
+cp /etc/passwd '$WORK/passwd'
+echo 'wallview-ui:x:64990:64990::/nonexistent:/bin/false' >> '$WORK/passwd'
+mount --bind '$WORK/passwd' /etc/passwd
+cp /etc/group '$WORK/group'
+echo 'wallview-ui:x:64990:' >> '$WORK/group'
+mount --bind '$WORK/group' /etc/group
 mkdir -p /data/wallview /run/wallview/voice-test
 touch /run/wallview/storage-ready
 printf 'version=2\nmode=button\ngain=0\nwake-sound=off\nspeaker-tuning=off\nfollow-up=on\n' > /data/wallview/voice
 '$PYTHON' -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())' > /data/wallview/api.key
 chmod 600 /data/wallview/api.key
 export STUBS='$WORK'
+export MEASURE='${MEASURE:-}'
 status=0
-for phase in pushed restarted unkeyed; do
+for phase in pushed restarted events unkeyed; do
 	[ \$phase != unkeyed ] || rm /data/wallview/api.key
 	PATH='$WORK/bin':\$PATH FAKE_PCM='$WORK/pcm' LD_PRELOAD='$WORK/pcm.so' '$AGENT' >> '$WORK/agent.log' 2>&1 &
 	agent=\$!

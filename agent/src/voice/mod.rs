@@ -7,6 +7,7 @@ mod echo;
 pub(crate) mod facts;
 pub mod filler_store;
 mod fillers;
+mod levels;
 mod listener;
 mod measure;
 mod microphone;
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use prost::Message;
 
 use crate::api::{VoiceAssistantConfigurationResponse, VoiceAssistantSetConfiguration, VoiceAssistantWakeWord};
+use crate::clock;
 use crate::device::Device;
 use crate::storage;
 use crate::ui::Link;
@@ -326,6 +328,7 @@ struct Shared {
     facts: Mutex<Slot>,
     link: OnceLock<Link>,
     ui: Mutex<Ui>,
+    levels: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -413,6 +416,7 @@ impl Voice {
                 facts: Mutex::new(Slot::default()),
                 link: OnceLock::new(),
                 ui: Mutex::new(Ui::default()),
+                levels: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -626,8 +630,42 @@ impl Voice {
     }
 
     fn event(&self, line: String) {
+        self.push(line, false);
+    }
+
+    fn push(&self, line: String, level: bool) {
         if let Some(link) = self.shared.link.get() {
-            link.push_event(line, false);
+            link.push_event(line, level);
+        }
+    }
+
+    pub(crate) fn facts(&self) -> Facts {
+        self.shared.facts.lock().unwrap().facts
+    }
+
+    pub(crate) fn levels_flag(&self) -> Arc<AtomicBool> {
+        self.shared.levels.clone()
+    }
+
+    pub(crate) fn levels_wanted(&self) -> bool {
+        self.shared.levels.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn report_in_level(&self, level: u8) {
+        self.push(levels::level_line(self.facts().run, Some(level), None, clock::monotonic_ms()), true);
+    }
+
+    pub(crate) fn report_out_level(&self, level: u8, at: Instant) {
+        self.push(levels::level_line(self.facts().run, None, Some(level), levels::monotonic_ms(at)), true);
+    }
+
+    pub(crate) fn report_filler(&self, at: Instant, until: Instant, envelope: Vec<u8>) {
+        self.event(levels::filler_line(self.facts().run, levels::monotonic_ms(at), levels::monotonic_ms(until), &envelope));
+    }
+
+    pub(crate) fn report_heard(&self, run: u64, text: &str) {
+        if self.shared.ui.lock().unwrap().screen {
+            self.event(levels::heard_line(run, text));
         }
     }
 
@@ -655,7 +693,9 @@ impl Voice {
     }
 
     pub fn command(&self, input: Input) {
-        self.shared.ui.lock().unwrap().apply(input);
+        let mut ui = self.shared.ui.lock().unwrap();
+        ui.apply(input);
+        self.shared.levels.store(ui.levels, Ordering::SeqCst);
     }
 
     pub fn status(&self) -> &'static str {
