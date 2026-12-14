@@ -79,6 +79,9 @@ def windows_of_tone(data, frequency):
     return found
 
 
+STARTED = []
+
+
 class Ui:
     def __init__(self, as_ui, confirm=None, limit=None, stale=False):
         self.as_ui = as_ui
@@ -87,13 +90,15 @@ class Ui:
         self.stale = stale
         self.lines = []
         self.answered = set()
-        self.finished = set()
+        self.ended = set()
+        self.previous_ids = []
         self.shown_at = []
 
     async def start(self):
         command = ["setpriv", "--reuid=64990", "--regid=64990", "--clear-groups"] if self.as_ui else []
         self.process = await asyncio.create_subprocess_exec(*command, "/usr/bin/python3", "-c", UI_SOURCE, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         self.reader = asyncio.create_task(self.read())
+        STARTED.append(self)
         await asyncio.sleep(0.3)
         return self
 
@@ -103,9 +108,11 @@ class Ui:
             self.lines.append(entry)
             line = entry["line"]
             if line["type"] == "voice" and line["microphone"] is None and line["run"]:
-                self.finished.add(line["run"])
+                self.ended.add(line["run"])
+            if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
+                self.previous_ids.append(line)
             wanted = self.confirm is not None and line["type"] == "voice" and line["microphone"] == "speech" and line["run"]
-            if wanted and line["run"] not in self.finished and line["run"] not in self.answered and (self.limit is None or len(self.answered) < self.limit):
+            if wanted and line["run"] not in self.answered and (self.limit is None or len(self.answered) < self.limit):
                 self.answered.add(line["run"])
                 asyncio.get_running_loop().call_later(self.confirm, self.answer, line["run"] - 1 if self.stale else line["run"])
 
@@ -615,12 +622,14 @@ async def gate(panel):
     dropped = log_count(DROPPED_LINE)
     await panel.run(LOCAL, continued=True)
     flags = await asyncio.wait_for(panel.starts.get(), 6)
+    played = set(glob.glob(f"{STUBS}/played/*.raw"))
     started = panel.start_times[-1]
     chunks, mark = panel.chunks, time.monotonic()
     await asyncio.sleep(1.5)
     stopped = [moment - started for moment in panel.stop_times if moment > started]
     print(f"the follow-up run is stopped {stopped} s after its start", flush=True)
     check("a follow-up run that gets no voice_shown is stopped after 500 ms and ends the conversation", flags == 0 and len(stopped) == 1 and 0.45 <= stopped[0] <= 0.9 and log_count(DROPPED_LINE) == dropped + 1)
+    check("a dropped follow-up plays no cue", set(glob.glob(f"{STUBS}/played/*.raw")) == played)
     check("no block was sent for it and the backlight stayed", panel.chunks == chunks and [sample for sample in backlight.since(mark) if sample[2] != LEVEL] == [])
     check("and no further run starts", panel.starts.empty())
     await ui.stop()
@@ -629,10 +638,12 @@ async def gate(panel):
     await drain()
     await panel.run(LOCAL, continued=True)
     flags = await asyncio.wait_for(panel.starts.get(), 6)
+    played = set(glob.glob(f"{STUBS}/played/*.raw"))
     panel.chunk_log = []
     panel.api.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_START, {})
     panel.api.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_START, {})
     await asyncio.sleep(1.0)
+    check("its cue plays once its own voice_shown has arrived", len(set(glob.glob(f"{STUBS}/played/*.raw")) - played) >= 1)
     check("a follow-up run with its own voice_shown goes on", flags == 0 and log_count(DROPPED_LINE) == dropped + 1 and len(panel.chunk_log) > 5 and len(ui.shown_at) == 2)
     panel.api.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_END, {})
     await ui.stop()
@@ -661,6 +672,7 @@ async def gate(panel):
     await asyncio.sleep(0.5)
     check("and turning it on works again", backlight_power() == "0")
     await ui.stop()
+    check("the voice line never shows speech with the previous run's id", all(not ui.previous_ids for ui in STARTED))
 
 
 async def unkeyed(panel):
