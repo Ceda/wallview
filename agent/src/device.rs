@@ -354,6 +354,10 @@ impl Device {
         self.backlight_on() && self.screensaver.sleep() == Sleep::None
     }
 
+    pub fn display_lit(&self) -> bool {
+        self.backlight_on() && self.screensaver.sleep().lit()
+    }
+
     pub fn turn_display_off(&self) {
         self.set_backlight(false);
         self.brightness_control.clear_adjustment();

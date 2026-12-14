@@ -22,8 +22,9 @@ use crate::sound::SPEAKER_HOLD_OFF;
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
+use super::badge::{Badge, Observation as BadgeObservation, Verdict};
 use super::fillers::{FillerRun, Skip};
-use super::gate::{treat, Gate, Observation, Step};
+use super::gate::{treat, Gate, Observation, Step, MARGIN};
 use super::levels::{self, OutQueue, Tap, OUT_HORIZON};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
@@ -32,7 +33,7 @@ use super::pipeline::{Action, Event, Pipeline, FLAG_USE_WAKE_WORD, OPEN_MICROPHO
 use super::prelude::{self, Ended};
 use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
-use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
+use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_DISPLAY_OFF, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_SCREEN, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
 
 const TICK: Duration = Duration::from_millis(50);
 const MICROPHONE_RETRY: Duration = Duration::from_secs(5);
@@ -379,6 +380,9 @@ struct Worker {
     block_sent: bool,
     ended_by: Option<Finish>,
     gate: Gate,
+    badge: Badge,
+    wake_verdict: Verdict,
+    wake_fallback: bool,
     cue_skipped: bool,
     cue_held: bool,
     run_signed: bool,
@@ -443,6 +447,9 @@ impl Worker {
             block_sent: false,
             ended_by: None,
             gate: Gate::default(),
+            badge: Badge::default(),
+            wake_verdict: Verdict::Inactive,
+            wake_fallback: false,
             cue_skipped: false,
             cue_held: false,
             run_signed: false,
@@ -478,7 +485,8 @@ impl Worker {
                 None => Vec::new(),
             };
             self.report_facts(&actions);
-            let mode = if muted { Mode::Off } else { self.device.voice.mode() };
+            let chosen = if muted { Mode::Off } else { self.device.voice.mode() };
+            let mode = self.pipeline_mode(now, chosen);
             let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up() && !self.run_signed);
             if !follow_up_stopped.is_empty() && self.run.is_some() {
                 self.ended_by.get_or_insert(Finish::Stopped);
@@ -549,7 +557,7 @@ impl Worker {
             if self.run.is_some() && !self.pipeline.in_conversation() {
                 self.finish_run();
             }
-            self.device.voice.report_session(&self.control, self.status(mode));
+            self.device.voice.report_session(&self.control, self.status(chosen));
             self.report_facts(&[]);
             self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
             self.device.sound.tick(now);
@@ -814,6 +822,34 @@ impl Worker {
         }
     }
 
+    fn wake_verdict_now(&mut self, now: Instant, chosen: Mode) -> Verdict {
+        let (confirmed, connected, left) = self.device.voice.wake_badge();
+        let observation = BadgeObservation { active: chosen == Mode::WakeWord, lit: self.device.display_lit(), confirmed, connected, left };
+        let verdict = self.badge.step(now, observation);
+        if std::mem::replace(&mut self.wake_verdict, verdict) != verdict && matches!(verdict, Verdict::Dark | Verdict::Unseen | Verdict::Confirmed(_)) {
+            match verdict {
+                Verdict::Dark => crate::log_notice!("voice: the display is dark, the wake word stream to Home Assistant stops"),
+                Verdict::Unseen => crate::log_notice!("voice: no badge confirmed within {} s, no wake word stream to Home Assistant", super::badge::WINDOW.as_secs()),
+                _ => crate::log_info!("voice: the badge is confirmed, the wake word stream to Home Assistant is open"),
+            }
+        }
+        verdict
+    }
+
+    fn pipeline_mode(&mut self, now: Instant, chosen: Mode) -> Mode {
+        let verdict = self.wake_verdict_now(now, chosen);
+        if chosen != Mode::WakeWord {
+            self.wake_fallback = false;
+            return chosen;
+        }
+        self.wake_fallback = wake_fallback(self.wake_fallback, verdict, self.pipeline.in_conversation());
+        if self.wake_fallback {
+            Mode::PanelWakeWord
+        } else {
+            chosen
+        }
+    }
+
     fn status(&self, mode: Mode) -> &'static str {
         if mode == Mode::Off {
             STATUS_OFF
@@ -821,6 +857,8 @@ impl Worker {
             STATUS_MICROPHONE
         } else if self.pipeline.in_conversation() {
             STATUS_CONVERSATION
+        } else if let Some(status) = wake_status(mode, self.wake_verdict) {
+            status
         } else if mode == Mode::Button {
             STATUS_BUTTON
         } else if mode == Mode::PanelWakeWord {
@@ -917,9 +955,19 @@ impl Worker {
                 actions.extend(gate_actions);
                 let admitted = self.gate.admits(captured, self.device.backlight_sign_active());
                 if self.pipeline.streaming() {
-                    let speech = self.pipeline.streaming_stage() == Some("speech");
+                    let stage = self.pipeline.streaming_stage();
+                    let speech = stage == Some("speech");
+                    let passes = if stage == Some("wake") {
+                        let verdict = if self.mode == Some(Mode::WakeWord) { self.wake_verdict_now(now, Mode::WakeWord) } else { Verdict::Inactive };
+                        match wake_block(verdict, captured) {
+                            Some(passes) => passes,
+                            None => return Ok(actions),
+                        }
+                    } else {
+                        admitted || !speech
+                    };
                     let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound(), self.signed());
-                    let treatment = treat(admitted || !speech, self.mode == Some(Mode::Button), self.playback.is_some() || cue_due, now < self.levels_held_until);
+                    let treatment = treat(passes, self.mode == Some(Mode::Button), self.playback.is_some() || cue_due, now < self.levels_held_until);
                     if !treatment.send {
                         return Ok(actions);
                     }
@@ -1038,7 +1086,7 @@ impl Worker {
     }
 
     fn wake_word_heard(&mut self, now: Instant, detection: Detection) -> Vec<Action> {
-        let actions = self.pipeline.wake_word(now, self.device.voice.active_mode());
+        let actions = self.pipeline.wake_word(now, self.mode.unwrap_or(Mode::Off));
         if !actions.iter().any(|action| matches!(action, Action::Start { .. })) {
             return actions;
         }
@@ -1643,6 +1691,30 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     }
 }
 
+fn wake_block(verdict: Verdict, captured: Instant) -> Option<bool> {
+    match verdict {
+        Verdict::Confirmed(at) => Some(captured >= at + MARGIN),
+        Verdict::Awaiting => Some(false),
+        Verdict::Inactive | Verdict::Dark | Verdict::Unseen => None,
+    }
+}
+
+fn wake_status(mode: Mode, verdict: Verdict) -> Option<&'static str> {
+    match (mode, verdict) {
+        (Mode::WakeWord, Verdict::Dark) => Some(STATUS_DISPLAY_OFF),
+        (Mode::WakeWord, Verdict::Unseen) => Some(STATUS_NO_SCREEN),
+        _ => None,
+    }
+}
+
+fn wake_fallback(fallback: bool, verdict: Verdict, in_conversation: bool) -> bool {
+    if in_conversation {
+        fallback
+    } else {
+        !verdict.streams()
+    }
+}
+
 fn ended_by_off(muted: bool, mode: Mode, has_run: bool, wants_microphone: bool) -> Option<Finish> {
     (mode == Mode::Off && has_run && wants_microphone).then_some(if muted { Finish::Muted } else { Finish::Off })
 }
@@ -1736,6 +1808,137 @@ fn cue_plays(follow_up: bool, wake_sound: bool, sign: bool) -> bool {
 mod tests {
     use super::*;
     use crate::api::VoiceAssistantEventData;
+    use crate::voice::badge::Observation as BadgeObservation;
+
+    struct Wake {
+        badge: Badge,
+        fallback: bool,
+        start: Instant,
+        confirmed: Option<Instant>,
+        connected: Option<Instant>,
+        left: u64,
+        lit: bool,
+    }
+
+    impl Wake {
+        fn new(start: Instant, connected: bool) -> Wake {
+            let mut wake = Wake { badge: Badge::default(), fallback: false, start, confirmed: None, connected: connected.then_some(start), left: 0, lit: true };
+            wake.verdict(0);
+            wake
+        }
+
+        fn at(&self, millis: u64) -> Instant {
+            self.start + Duration::from_millis(millis)
+        }
+
+        fn verdict(&mut self, millis: u64) -> Verdict {
+            let observation = BadgeObservation { active: true, lit: self.lit, confirmed: self.confirmed, connected: self.connected, left: self.left };
+            let verdict = self.badge.step(self.at(millis), observation);
+            self.fallback = wake_fallback(self.fallback, verdict, false);
+            verdict
+        }
+
+        fn mode(&self) -> Mode {
+            if self.fallback {
+                Mode::PanelWakeWord
+            } else {
+                Mode::WakeWord
+            }
+        }
+
+        fn block(&mut self, millis: u64) -> Option<bool> {
+            let verdict = self.verdict(millis);
+            wake_block(verdict, self.at(millis))
+        }
+    }
+
+    #[test]
+    fn no_audio_reaches_home_assistant_before_the_badge_is_confirmed_and_zeros_wait_for_it() {
+        let mut wake = Wake::new(Instant::now(), true);
+        assert_eq!(wake.block(0), Some(false));
+        assert_eq!(wake.block(900), Some(false));
+        wake.confirmed = Some(wake.at(1000));
+        assert_eq!(wake.block(1010), Some(false));
+        assert_eq!(wake.block(1031), Some(false));
+        assert_eq!(wake.block(1032), Some(true));
+        assert_eq!(wake.mode(), Mode::WakeWord);
+    }
+
+    #[test]
+    fn a_block_captured_before_the_confirmation_is_never_sent_as_audio() {
+        let mut wake = Wake::new(Instant::now(), true);
+        wake.verdict(0);
+        wake.confirmed = Some(wake.at(500));
+        let verdict = wake.verdict(600);
+        let captured: Vec<Option<bool>> = [100, 400, 531, 532].iter().map(|millis| wake_block(verdict, wake.at(*millis))).collect();
+        assert_eq!(captured, [Some(false), Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn without_a_confirmation_the_stream_ends_after_two_seconds_and_the_panel_listens_instead() {
+        let mut wake = Wake::new(Instant::now(), true);
+        assert_eq!(wake.block(1999), Some(false));
+        assert_eq!(wake.mode(), Mode::WakeWord);
+        assert_eq!(wake.block(2000), None);
+        assert_eq!(wake.mode(), Mode::PanelWakeWord);
+        assert_eq!(wake_status(Mode::WakeWord, wake.verdict(2100)), Some(STATUS_NO_SCREEN));
+        assert_eq!(wake.block(9000), None);
+        wake.confirmed = Some(wake.at(9500));
+        assert_eq!(wake.block(9600), None);
+    }
+
+    #[test]
+    fn a_dark_display_stops_the_stream_says_so_and_needs_a_new_confirmation_when_it_comes_on() {
+        let mut wake = Wake::new(Instant::now(), true);
+        wake.confirmed = Some(wake.at(100));
+        assert_eq!(wake.block(200), Some(true));
+        wake.lit = false;
+        assert_eq!(wake.block(300), None);
+        assert_eq!(wake.mode(), Mode::PanelWakeWord);
+        assert_eq!(wake_status(Mode::WakeWord, wake.verdict(400)), Some(STATUS_DISPLAY_OFF));
+        wake.lit = true;
+        assert_eq!(wake.block(5000), Some(false));
+        assert_eq!(wake.mode(), Mode::WakeWord);
+        assert_eq!(wake.block(5500), Some(false));
+        wake.confirmed = Some(wake.at(5600));
+        assert_eq!(wake.block(5700), Some(true));
+    }
+
+    #[test]
+    fn the_close_of_the_ui_connection_stops_the_stream() {
+        let mut wake = Wake::new(Instant::now(), true);
+        wake.confirmed = Some(wake.at(100));
+        assert_eq!(wake.block(200), Some(true));
+        wake.connected = None;
+        wake.confirmed = None;
+        wake.left = 1;
+        assert_eq!(wake.block(300), None);
+        assert_eq!(wake.mode(), Mode::PanelWakeWord);
+        assert_eq!(wake_status(Mode::WakeWord, wake.verdict(400)), Some(STATUS_NO_SCREEN));
+    }
+
+    #[test]
+    fn a_new_ui_connection_after_a_timeout_streams_again_once_it_confirms() {
+        let mut wake = Wake::new(Instant::now(), false);
+        assert_eq!(wake.block(1000), Some(false));
+        assert_eq!(wake.block(2000), None);
+        wake.connected = Some(wake.at(6000));
+        assert_eq!(wake.block(6001), Some(false));
+        assert_eq!(wake.mode(), Mode::WakeWord);
+        wake.confirmed = Some(wake.at(6100));
+        assert_eq!(wake.block(6200), Some(true));
+    }
+
+    #[test]
+    fn the_wake_statuses_belong_to_the_wake_word_mode_and_a_conversation_keeps_the_mode() {
+        assert_eq!(wake_status(Mode::PanelWakeWord, Verdict::Unseen), None);
+        assert_eq!(wake_status(Mode::WakeWord, Verdict::Awaiting), None);
+        assert_eq!(wake_status(Mode::WakeWord, Verdict::Inactive), None);
+        assert!(!wake_fallback(true, Verdict::Awaiting, false));
+        assert!(!wake_fallback(false, Verdict::Dark, true));
+        assert!(wake_fallback(true, Verdict::Confirmed(Instant::now()), true));
+        assert!(wake_fallback(false, Verdict::Unseen, false));
+    }
 
     #[test]
     fn a_run_that_starts_without_a_cue_drops_the_preview_that_is_playing() {

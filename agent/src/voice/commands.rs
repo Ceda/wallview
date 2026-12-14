@@ -45,6 +45,8 @@ pub struct Ui {
     pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone)>,
     speech: Option<(u64, Instant)>,
+    wake: Option<Instant>,
+    connected: Option<Instant>,
 }
 
 impl Ui {
@@ -52,11 +54,19 @@ impl Ui {
         self.speech.filter(|(shown, _)| *shown == run).map(|(_, at)| at)
     }
 
+    pub fn wake_confirmed(&self) -> Option<Instant> {
+        self.wake
+    }
+
+    pub fn connected_at(&self) -> Option<Instant> {
+        self.connected
+    }
+
     pub fn apply(&mut self, input: Input) {
         match input {
             Input::Command(connection, command) => {
                 if self.connection != Some(connection) {
-                    *self = Ui { connection: Some(connection), left: self.left, ..Ui::default() };
+                    *self = Ui { connection: Some(connection), left: self.left, connected: Some(Instant::now()), ..Ui::default() };
                     crate::log_info!("voice: the panel UI is connection {connection}");
                 }
                 let before = (self.levels, self.screen, self.shown);
@@ -64,8 +74,10 @@ impl Ui {
                     Command::Levels(on) => self.levels = on,
                     Command::Shown { run, microphone } => {
                         self.shown = Some((run, microphone));
-                        if let (Some(run), Microphone::Speech) = (run, microphone) {
-                            self.speech = Some((run, Instant::now()));
+                        match (run, microphone) {
+                            (Some(run), Microphone::Speech) => self.speech = Some((run, Instant::now())),
+                            (_, Microphone::Wake) => self.wake = Some(Instant::now()),
+                            _ => {}
                         }
                     }
                     Command::Screen(voice) => self.screen = voice,
@@ -175,7 +187,9 @@ mod tests {
         let at = ui.confirmed(7).unwrap();
         assert!(at >= before && ui.confirmed(8).is_none());
         assert_eq!(ui.left, 0);
+        assert!(ui.wake_confirmed().is_none());
         ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake }));
+        assert!(ui.wake_confirmed().is_some());
         assert_eq!(ui.confirmed(7), Some(at));
         ui.apply(Input::Closed(9));
         assert_eq!(ui.confirmed(7), Some(at));
@@ -185,5 +199,21 @@ mod tests {
         ui.apply(Input::Command(6, Command::Levels(true)));
         ui.apply(Input::Closed(6));
         assert_eq!(ui.left, 2);
+    }
+
+    #[test]
+    fn the_wake_confirmation_and_the_connection_time_go_with_their_connection() {
+        let mut ui = Ui::default();
+        assert!(ui.connected_at().is_none() && ui.wake_confirmed().is_none());
+        ui.apply(Input::Command(4, Command::Screen(false)));
+        let connected = ui.connected_at().unwrap();
+        ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake }));
+        assert_eq!(ui.connected_at(), Some(connected));
+        assert!(ui.wake_confirmed().unwrap() >= connected);
+        ui.apply(Input::Command(5, Command::Levels(true)));
+        assert!(ui.connected_at().unwrap() >= connected && ui.wake_confirmed().is_none());
+        ui.apply(Input::Command(5, Command::Shown { run: None, microphone: Microphone::Wake }));
+        ui.apply(Input::Closed(5));
+        assert!(ui.connected_at().is_none() && ui.wake_confirmed().is_none());
     }
 }
