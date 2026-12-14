@@ -65,6 +65,8 @@ printf 'rate: 16000 (16000/1)\n' > "$WORK/pcm/pcm0p/sub0/hw_params"
 cat > "$WORK/bin/arecord" <<'EOF'
 #!/usr/bin/env python3
 import math, struct, sys, time
+for _ in range(100):
+    print("overrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
 out = sys.stdout.buffer
 n = 0
 begin = time.monotonic()
@@ -84,6 +86,7 @@ EOF
 cat > "$WORK/bin/aplay" <<'EOF'
 #!/usr/bin/env python3
 import os, sys, time
+print("underrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
 rate = int(sys.argv[sys.argv.index("-r") + 1])
 name = f"{os.environ['STUBS']}/played/{time.time_ns()}"
 offset = 0
@@ -130,12 +133,13 @@ chmod 600 /data/wallview/api.key
 export STUBS='$WORK'
 export MEASURE='${MEASURE:-}'
 status=0
-for phase in pushed restarted events gate stop unkeyed; do
+for phase in pushed restarted events gate stop sleep_return unkeyed; do
 	[ \$phase != unkeyed ] || rm /data/wallview/api.key
 	PATH='$WORK/bin':\$PATH FAKE_PCM='$WORK/pcm' LD_PRELOAD='$WORK/pcm.so' '$AGENT' >> '$WORK/agent.log' 2>&1 &
 	agent=\$!
 	for i in \$(seq 1 50); do sleep 0.2; nc -z 127.0.0.1 6053 2>/dev/null && break; done
 	'$PYTHON' '$HERE/voice_fillers.py' \$phase || status=\$?
+	[ \$phase != sleep_return ] || rm -f /data/wallview/screensaver
 	kill \$agent 2>/dev/null || true
 	wait \$agent 2>/dev/null || true
 	[ \$status -eq 0 ] || break
