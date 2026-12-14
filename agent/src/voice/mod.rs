@@ -754,6 +754,10 @@ impl Voice {
         (ui.confirmed(run), ui.left)
     }
 
+    pub(crate) fn take_stops(&self) -> Vec<(u64, Option<u64>)> {
+        self.shared.ui.lock().unwrap().take_stops()
+    }
+
     pub fn command(&self, input: Input) {
         let mut ui = self.shared.ui.lock().unwrap();
         ui.apply(input);

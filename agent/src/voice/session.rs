@@ -356,6 +356,7 @@ struct Worker {
     pending_cue: bool,
     playback: Option<Playback>,
     playback_answer: bool,
+    answer_passed: bool,
     announcement: Option<Announcement>,
     announcement_source: Option<Source>,
     playback_announcement: bool,
@@ -373,6 +374,7 @@ struct Worker {
     playback_preview: bool,
     conversation: Option<Claim>,
     run: Option<Run>,
+    last_ended: Option<u64>,
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
@@ -391,6 +393,7 @@ impl Worker {
         let listen_requests = device.voice.open_session();
         let previews_seen = device.voice.preview_requests();
         let mutings = device.voice.mutings();
+        device.voice.take_stops();
         Worker {
             sender,
             device,
@@ -420,6 +423,7 @@ impl Worker {
             pending_cue: false,
             playback: None,
             playback_answer: false,
+            answer_passed: false,
             announcement: None,
             announcement_source: None,
             playback_announcement: false,
@@ -437,6 +441,7 @@ impl Worker {
             playback_preview: false,
             conversation: None,
             run: None,
+            last_ended: None,
             pending_press: None,
             levels_run: None,
             mutings,
@@ -469,14 +474,18 @@ impl Worker {
                 self.levels_held_until = now + LEVEL_HOLD_OFF;
             }
             let muted = muted_this_turn(self.device.voice.muted(), &mut self.mutings, self.device.voice.mutings());
-            let mut actions = match message.map(|message| self.receive(now, message)) {
-                Some(Ok(actions)) => actions,
+            let mut actions = Vec::new();
+            for (run, confirmed) in self.device.voice.take_stops() {
+                actions.extend(self.stop_from_panel(now, run, confirmed));
+            }
+            match message.map(|message| self.receive(now, message)) {
+                Some(Ok(received)) => actions.extend(received),
                 Some(Err(_)) => {
                     failed = true;
                     break;
                 }
-                None => Vec::new(),
-            };
+                None => {}
+            }
             self.report_facts(&actions);
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
             let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up() && !self.run_signed);
@@ -728,6 +737,7 @@ impl Worker {
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
+            self.last_ended = Some(run.id());
             self.device.voice.report_outcome(Outcome::ended(run.id(), Finish::of(self.ended_by.take(), run.error())));
             crate::log_info!("voice: {}", run.finish());
         }
@@ -998,6 +1008,7 @@ impl Worker {
                 if let (Ok(audio), Some(playback), true) = (VoiceAssistantAudio::decode(data), &self.playback, self.playback_answer) {
                     if !audio.data.is_empty() {
                         self.filler.block();
+                        self.answer_passed = true;
                         self.last_answer_audio = now;
                         self.playing_until = self.playing_until.max(now) + audio::duration(audio.data.len());
                         playback.write(audio.data);
@@ -1225,6 +1236,10 @@ impl Worker {
     fn finish_announcement(&mut self, now: Instant, announcement: Announcement) -> Vec<Action> {
         let success = announcement.succeeded();
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
+        self.end_announcement(now, success)
+    }
+
+    fn end_announcement(&mut self, now: Instant, success: bool) -> Vec<Action> {
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
             self.play_chime();
@@ -1234,6 +1249,67 @@ impl Worker {
             self.play_sound(self.sound(Sound::Error), true);
         }
         vec![Action::AnnouncementFinished { success }]
+    }
+
+    fn stop_from_panel(&mut self, now: Instant, run: u64, confirmed: Option<u64>) -> Vec<Action> {
+        let latest = self.device.voice.facts().run;
+        let follow_up_unconfirmed = self.run.is_some() && self.pipeline.follow_up_run() && confirmed != Some(latest);
+        if !accepts_stop(run, latest, follow_up_unconfirmed, self.last_ended) {
+            crate::log_info!("voice: stop for run {run} ignored, the last run is {latest}");
+            return Vec::new();
+        }
+        let plan = stop_plan(self.pipeline.announcing(), self.run.is_some());
+        let mut actions = Vec::new();
+        let mut stopped = self.stop_chime();
+        if plan.announcement {
+            self.announcement = None;
+            self.announcement_source = None;
+            if std::mem::take(&mut self.playback_announcement) {
+                self.playback = None;
+            }
+            actions = self.end_announcement(now, true);
+            stopped = true;
+        }
+        if plan.abort {
+            self.filler.block();
+            self.ended_by.get_or_insert(Finish::Stopped);
+            self.pending_error_tone = false;
+            self.stop_answer(now, &mut actions);
+            actions.extend(self.pipeline.stop(now));
+            stopped = true;
+        }
+        let cancelled = plan.cancel_follow_up && self.pipeline.cancel_follow_up();
+        if stopped {
+            crate::log_info!("voice: stopped on the panel");
+        }
+        if cancelled {
+            crate::log_info!("voice: follow-up cancelled on the panel");
+        }
+        actions
+    }
+
+    fn stop_answer(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        if !self.playback_answer {
+            return;
+        }
+        if std::mem::take(&mut self.answer_passed) {
+            actions.extend(self.playback_ended(now, None));
+        } else if let Some(playback) = &mut self.playback {
+            playback.finish();
+            self.playback_answer = false;
+            self.playback_finishing = true;
+            self.playing_until = self.playing_until.max(now);
+        }
+    }
+
+    fn stop_chime(&mut self) -> bool {
+        let ringing = self.playback_chime && self.playback.is_some();
+        if ringing {
+            self.playback = None;
+            self.playback_chime = false;
+            self.chime_held = false;
+        }
+        ringing
     }
 
     fn ring(&mut self) {
@@ -1488,6 +1564,7 @@ impl Worker {
                 self.last_answer_audio = Instant::now();
                 self.begin_answer_stream();
                 self.playback_answer = self.playback.is_some();
+                self.answer_passed = false;
                 if let (Some(run), Some(playback)) = (&mut self.run, &self.playback) {
                     run.watch_first_audio(playback.first_written());
                 }
@@ -1644,6 +1721,21 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     for id in active.iter().filter(|id| !listener.ids().contains(id)) {
         crate::log_warning!("voice: cannot load the wake word {id}: it is not among the counted models, no run starts on it");
     }
+}
+
+fn accepts_stop(run: u64, latest: u64, follow_up_unconfirmed: bool, last_ended: Option<u64>) -> bool {
+    run == latest || (follow_up_unconfirmed && last_ended == Some(run))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StopPlan {
+    announcement: bool,
+    abort: bool,
+    cancel_follow_up: bool,
+}
+
+fn stop_plan(announcing: bool, run_active: bool) -> StopPlan {
+    StopPlan { announcement: announcing, abort: !announcing && run_active, cancel_follow_up: !run_active }
 }
 
 fn ended_by_off(muted: bool, mode: Mode, has_run: bool, wants_microphone: bool) -> Option<Finish> {
@@ -1962,6 +2054,25 @@ mod tests {
         assert_eq!(ended_by_off(true, Mode::Off, true, false), None);
         assert_eq!(ended_by_off(false, Mode::Off, false, true), None);
         assert_eq!(ended_by_off(false, Mode::Button, true, true), None);
+    }
+
+    #[test]
+    fn a_stop_counts_for_the_latest_run_or_the_run_before_an_unconfirmed_follow_up() {
+        assert!(accepts_stop(7, 7, false, None));
+        assert!(accepts_stop(7, 7, false, Some(7)));
+        assert!(!accepts_stop(6, 7, false, Some(6)));
+        assert!(!accepts_stop(6, 7, false, None));
+        assert!(accepts_stop(6, 7, true, Some(6)));
+        assert!(!accepts_stop(5, 7, true, Some(6)));
+        assert!(!accepts_stop(8, 7, true, Some(6)));
+    }
+
+    #[test]
+    fn a_stop_cancels_the_follow_up_whenever_no_run_is_active_even_with_a_chime_ringing() {
+        assert_eq!(stop_plan(false, false), StopPlan { announcement: false, abort: false, cancel_follow_up: true });
+        assert_eq!(stop_plan(false, true), StopPlan { announcement: false, abort: true, cancel_follow_up: false });
+        assert_eq!(stop_plan(true, false), StopPlan { announcement: true, abort: false, cancel_follow_up: true });
+        assert_eq!(stop_plan(true, true), StopPlan { announcement: true, abort: false, cancel_follow_up: false });
     }
 
     #[test]
