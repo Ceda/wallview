@@ -10,12 +10,19 @@ if [ $# -ne 4 ]; then
 	exit 2
 fi
 HERE=$(cd "$(dirname "$0")" && pwd)
-AGENT=$(realpath "$1")
 OTBR=$(realpath "$2")
 RCP=$(realpath "$3")
 PYTHON=$4
+SOURCE=$(cd "$HERE/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+
+BUILD_USER=${SUDO_USER:-root}
+BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6)
+PINS=$("$PYTHON" "$HERE/thread.py" --pins)
+sudo -u "$BUILD_USER" env HOME="$BUILD_HOME" PATH="$BUILD_HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$SOURCE/target/thread-test-pins" \
+	WALLVIEW_RADIO_EXTRA_PINS="$PINS" cargo build --locked --features radio-test-pins --bin wallview-agent --manifest-path "$SOURCE/Cargo.toml"
+AGENT=$SOURCE/target/thread-test-pins/debug/wallview-agent
 
 dd if=/dev/zero of="$WORK/data.img" bs=1M count=16 status=none
 mkfs.ext4 -q -F "$WORK/data.img"
