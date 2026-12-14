@@ -477,8 +477,14 @@ function showOverlay(opening, glowAlpha) {
 	clearTimeout(darkTimer);
 	const now = performance.now();
 	const fromLeave = state === "leaving";
-	if (fromLeave) Object.keys(params).forEach(n => jump(n, value(n, now)));
-	else {
+	const live = fromLeave && value("eyes", now) > 0.001;
+	wordsEl.classList.remove("leaving");
+	wordsEl.style.transition = "";
+	if (fromLeave) {
+		startedDark = false;
+		Object.keys(params).forEach(n => jump(n, live || n === "backdrop" ? value(n, now) : DEFAULTS[n]));
+		if (!live) { frozenX = [0, 0]; frozenY = 0; }
+	} else {
 		startedDark = sleepNow === "black" || sleepNow === "off";
 		if (refusing && pendingReturn && darkTimer) {
 			wokeFrom = pendingReturn.back;
@@ -498,14 +504,13 @@ function showOverlay(opening, glowAlpha) {
 	else set("backdrop", 1, 180, "enter");
 	if (opening === "cut") {
 		set("eyes", 1, 180, "enter");
-		return opening;
+		return live ? "morph" : opening;
 	}
-	if (!fromLeave) jump("open", CLOSED);
-	const delay = fromLeave ? 0 : 30;
+	const delay = live ? 0 : 30;
 	set("eyes", 1, 100, "enter", delay);
 	set("open", 1, 320, "spring", delay);
 	const c = opening === "sound" ? COLOR.violet : COLOR.cyan;
-	if (fromLeave) ["gr", "gg", "gb"].forEach((n, i) => set(n, c[i], 300));
+	if (live) ["gr", "gg", "gb"].forEach((n, i) => set(n, c[i], 300));
 	else ["gr", "gg", "gb"].forEach((n, i) => jump(n, c[i]));
 	set("glowA", glowAlpha, 260, "enter", delay);
 	return opening;
