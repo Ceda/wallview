@@ -403,6 +403,7 @@ def milliseconds(entry):
 
 
 async def events(panel):
+    played_at_start = len(glob.glob(f"{STUBS}/played/*.raw"))
     await panel.use(FIRST_KEY)
     root = await Ui(False).start()
     root.send({"type": "screen", "name": "voice"})
@@ -425,12 +426,24 @@ async def events(panel):
     ui.send({"type": "screen", "name": "voice"})
     ui.send({"type": "voice_levels", "on": True})
     await asyncio.sleep(0.3)
+    played_before = set(glob.glob(f"{STUBS}/played/*.raw"))
     begin = time.monotonic()
     _, record, _, _ = await panel.run(SLOW, request="Zapni světlo v " + "obývacím pokoji " * 20)
     voices = [entry for entry in ui.of("voice", begin)]
     run_id = voices[-1]["line"]["run"]
     heard = ui.of("voice_heard", begin)
     check("the recognised words are sent once, within 200 bytes, with the end kept", len(heard) == 1 and heard[0]["line"]["run"] == run_id and len(heard[0]["line"]["text"].encode()) <= 200 and heard[0]["line"]["text"].startswith("…") and heard[0]["line"]["text"].endswith("pokoji "))
+
+    await asyncio.sleep(0.5)
+    troubles = [entry["line"]["audio_trouble"] for entry in ui.of("voice", 0.0)]
+    before = [entry["line"]["audio_trouble"] for entry in ui.of("voice", 0.0) if entry["t"] < begin]
+    growth = troubles[-1] - (before[-1] if before else 0)
+    plays = len(set(glob.glob(f"{STUBS}/played/*.raw")) - played_before)
+    check("the voice line carries the count of overruns and underruns, which never falls", troubles == sorted(troubles))
+    check("one run adds at least the 100 overruns of its capture and the underrun of each aplay it started", plays >= 1 and growth >= 100 + plays)
+    everything = len(glob.glob(f"{STUBS}/played/*.raw")) - played_at_start
+    check("every capture adds 100 and every aplay of the session one, answers, cues and sounds included", troubles[-1] % 100 == everything % 100 and troubles[-1] >= 100 + everything)
+    check("the thinking sound's run record counts the underrun aplay logged", record["prelude"]["underruns"] == 1)
 
     listening = [entry for entry in voices if entry["line"]["microphone"] == "speech"]
     quiet = [entry for entry in voices if entry["line"]["microphone"] is None and entry["t"] > listening[-1]["t"]][0]
