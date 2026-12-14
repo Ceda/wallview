@@ -378,9 +378,31 @@ struct Core {
     settings: Settings,
     saver: Saver,
     screens: Screens,
+    speech: bool,
+    off_pending: bool,
 }
 
 impl Core {
+    fn display_off(&mut self, now: Instant) {
+        if self.speech {
+            self.off_pending = true;
+        } else {
+            self.saver.display_off(now);
+        }
+    }
+
+    fn turn_on(&mut self, now: Instant) {
+        self.off_pending = false;
+        self.saver.turn_on(now);
+    }
+
+    fn hold_for_speech(&mut self, on: bool, now: Instant) {
+        self.speech = on;
+        if !on && std::mem::take(&mut self.off_pending) {
+            self.saver.display_off(now);
+        }
+    }
+
     fn show(&mut self, client: u64, name: &str, now: Instant) {
         let before = self.screens.current();
         self.screens.shown(client, name);
@@ -393,7 +415,7 @@ impl Core {
         let settings = self.settings;
         self.saver.dark_room(dark);
         self.saver.presence(near, &settings, self.screens.connected(), now);
-        let situation = Situation { ui: self.screens.connected(), held: self.screens.held(), clock: clock_known && self.screens.present(now) };
+        let situation = Situation { ui: self.screens.connected(), held: self.screens.held() || self.speech, clock: clock_known && self.screens.present(now) };
         self.saver.tick(&settings, situation, now);
     }
 }
@@ -455,7 +477,7 @@ impl Screensaver {
         if !backlight_on {
             saver.display_off(now);
         }
-        let core = Core { settings: read_settings(), saver, screens: Screens::default() };
+        let core = Core { settings: read_settings(), saver, screens: Screens::default(), speech: false, off_pending: false };
         Screensaver {
             shared: Arc::new(Shared { core: Mutex::new(core), store: Mutex::new(()), unsaved: AtomicBool::new(false), changes: AtomicU64::new(0) }),
         }
@@ -588,7 +610,7 @@ impl Screensaver {
     }
 
     pub fn turn_on(&self, device: &Device) {
-        self.change_and_enforce(device, |core, now| core.saver.turn_on(now), true);
+        self.change_and_enforce(device, |core, now| core.turn_on(now), true);
     }
 
     pub fn enforce_backlight(&self, device: &Device) {
@@ -596,20 +618,27 @@ impl Screensaver {
         device.set_backlight(core.saver.sleep().lit());
     }
 
+    pub fn hold_for_speech(&self, device: &Device, on: bool) {
+        let mut core = self.lock();
+        if core.speech != on {
+            self.change_locked(&mut core, device, |core, now| core.hold_for_speech(on, now), false);
+        }
+    }
+
     pub fn display_on(&self, device: &Device) {
         self.change_and_enforce(device, |core, now| core.saver.wake(now), true);
     }
 
     pub fn display_off(&self, device: &Device) {
-        self.change_and_enforce(device, |core, now| core.saver.display_off(now), true);
+        self.change_and_enforce(device, |core, now| core.display_off(now), true);
     }
 
     pub fn apply_light(&self, device: &Device, command: &LightCommand) {
         let mut core = self.lock();
         for setting in command.settings(core.saver.sleep().lit()) {
             match setting {
-                Setting::Display(true) => self.change_locked(&mut core, device, |core, now| core.saver.turn_on(now), true),
-                Setting::Display(false) => self.change_locked(&mut core, device, |core, now| core.saver.display_off(now), true),
+                Setting::Display(true) => self.change_locked(&mut core, device, |core, now| core.turn_on(now), true),
+                Setting::Display(false) => self.change_locked(&mut core, device, |core, now| core.display_off(now), true),
                 setting => settings::apply(device, setting, Phase::Set),
             }
         }
@@ -950,7 +979,7 @@ mod tests {
     #[test]
     fn a_ui_that_leaves_during_the_clock_keeps_it_for_ten_seconds() {
         let start = Instant::now();
-        let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default() };
+        let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default(), speech: false, off_pending: false };
         core.show(1, "dashboard", start);
         core.tick(Some(false), true, None, seconds(start, 120));
         assert_eq!(core.saver.sleep(), Sleep::Clock);
@@ -968,12 +997,66 @@ mod tests {
     fn a_prompt_or_identify_wakes_and_the_update_screen_does_not() {
         for (screen, sleep) in [("prompt", Sleep::None), ("identify", Sleep::None), ("update", Sleep::Clock), ("restart", Sleep::Clock), ("dashboard", Sleep::Clock)] {
             let start = Instant::now();
-            let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default() };
+            let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default(), speech: false, off_pending: false };
             core.show(1, "dashboard", start);
             core.tick(Some(false), true, None, seconds(start, 120));
             core.show(1, screen, seconds(start, 121));
             assert_eq!(core.saver.sleep(), sleep, "{screen}");
         }
+    }
+
+    fn core_with_a_ui(start: Instant) -> Core {
+        let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default(), speech: false, off_pending: false };
+        core.show(1, "dashboard", start);
+        core
+    }
+
+    #[test]
+    fn the_idle_timer_waits_while_the_microphone_is_in_speech_and_counts_again_after_it() {
+        let start = Instant::now();
+        let mut core = core_with_a_ui(start);
+        core.hold_for_speech(true, seconds(start, 100));
+        core.tick(Some(false), true, None, seconds(start, 119));
+        core.tick(Some(false), true, None, seconds(start, 121));
+        core.tick(Some(false), true, None, seconds(start, 300));
+        assert_eq!(core.saver.sleep(), Sleep::None);
+        core.hold_for_speech(false, seconds(start, 300));
+        core.tick(Some(false), true, None, seconds(start, 419));
+        assert_eq!(core.saver.sleep(), Sleep::None);
+        core.tick(Some(false), true, None, seconds(start, 421));
+        assert_eq!(core.saver.sleep(), Sleep::Clock);
+    }
+
+    #[test]
+    fn a_display_light_turned_off_during_speech_waits_for_the_end_of_it() {
+        let start = Instant::now();
+        let mut core = core_with_a_ui(start);
+        core.hold_for_speech(true, seconds(start, 1));
+        core.display_off(seconds(start, 2));
+        assert_eq!(core.saver.sleep(), Sleep::None);
+        core.hold_for_speech(false, seconds(start, 3));
+        assert_eq!(core.saver.sleep(), Sleep::Off);
+        core.hold_for_speech(false, seconds(start, 4));
+        assert_eq!(core.saver.sleep(), Sleep::Off);
+    }
+
+    #[test]
+    fn turning_the_display_on_cancels_a_light_off_that_waits() {
+        let start = Instant::now();
+        let mut core = core_with_a_ui(start);
+        core.hold_for_speech(true, seconds(start, 1));
+        core.display_off(seconds(start, 2));
+        core.turn_on(seconds(start, 3));
+        core.hold_for_speech(false, seconds(start, 4));
+        assert_eq!(core.saver.sleep(), Sleep::None);
+    }
+
+    #[test]
+    fn a_display_light_turned_off_without_speech_applies_at_once() {
+        let start = Instant::now();
+        let mut core = core_with_a_ui(start);
+        core.display_off(seconds(start, 2));
+        assert_eq!(core.saver.sleep(), Sleep::Off);
     }
 
     #[test]
@@ -1035,7 +1118,7 @@ mod tests {
             (Some(false), Some(false), Sleep::Clock),
             (Some(false), Some(true), Sleep::Clock),
         ] {
-            let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default() };
+            let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default(), speech: false, off_pending: false };
             core.screens.shown(1, "dashboard");
             core.tick(Some(false), true, at_wake, start);
             core.saver.display_off(start);
@@ -1049,7 +1132,7 @@ mod tests {
     #[test]
     fn a_new_mode_forgets_the_black_after_off() {
         let start = Instant::now();
-        let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default() };
+        let mut core = Core { settings: settings(Mode::Clock), saver: Saver::new(Sleep::None, start), screens: Screens::default(), speech: false, off_pending: false };
         core.screens.shown(1, "dashboard");
         core.saver.display_off(start);
         core.saver.touch_down(true, start);
