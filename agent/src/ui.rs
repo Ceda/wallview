@@ -194,7 +194,7 @@ fn publisher(device: Device, keys: KeyStore, link: Link) {
             continue;
         };
         let mut line = general_state.clone();
-        line["display"] = display(device.backlight_on(), device.screensaver.sleep(), device.dark_room.get(), device.brightness_control.facts(&device.backlight()));
+        line["display"] = display(device.backlight_on(), device.screensaver.sleep(), device.dark_room.get(), device.voice.reduce_motion(), device.brightness_control.facts(&device.backlight()));
         line["voice"] = voice(&device);
         link.publish_state(line.to_string());
         let published_at = Instant::now();
@@ -536,7 +536,7 @@ pub(crate) fn origin(url: &str) -> Option<String> {
     (!host.is_empty() && origin.len() <= MAX_ORIGIN).then_some(origin)
 }
 
-fn display(on: bool, sleep: Sleep, dark_room: Option<bool>, facts: Facts) -> Value {
+fn display(on: bool, sleep: Sleep, dark_room: Option<bool>, reduce_motion: bool, facts: Facts) -> Value {
     json!({
         "on": on,
         "sleep": sleep.key(),
@@ -548,6 +548,7 @@ fn display(on: bool, sleep: Sleep, dark_room: Option<bool>, facts: Facts) -> Val
         "minimum": facts.minimum,
         "maximum": facts.maximum,
         "curve": facts.curve.key(),
+        "reduce_motion": reduce_motion,
     })
 }
 
@@ -699,28 +700,28 @@ mod tests {
 
     #[test]
     fn sends_the_dark_room_as_true_false_or_null() {
-        assert_eq!(display(true, Sleep::None, Some(true), FACTS)["dark_room"], json!(true));
-        assert_eq!(display(true, Sleep::None, Some(false), FACTS)["dark_room"], json!(false));
-        assert_eq!(display(false, Sleep::Off, None, FACTS)["dark_room"], Value::Null);
+        assert_eq!(display(true, Sleep::None, Some(true), false, FACTS)["dark_room"], json!(true));
+        assert_eq!(display(true, Sleep::None, Some(false), false, FACTS)["dark_room"], json!(false));
+        assert_eq!(display(false, Sleep::Off, None, false, FACTS)["dark_room"], Value::Null);
     }
 
     #[test]
     fn sends_the_brightness_facts_the_control_centre_needs() {
         assert_eq!(
-            display(true, Sleep::None, None, FACTS).to_string(),
-            r#"{"adjustment":"up","auto":true,"auto_level":35,"brightness":42,"curve":"perceptual","dark_room":null,"maximum":70,"minimum":10,"on":true,"sleep":"none"}"#
+            display(true, Sleep::None, None, false, FACTS).to_string(),
+            r#"{"adjustment":"up","auto":true,"auto_level":35,"brightness":42,"curve":"perceptual","dark_room":null,"maximum":70,"minimum":10,"on":true,"reduce_motion":false,"sleep":"none"}"#
         );
         let before_a_reading = Facts { auto_level: None, adjustment: crate::brightness::Adjustment::None, curve: crate::brightness::Curve::Linear, ..FACTS };
         assert_eq!(
-            display(true, Sleep::Clock, Some(false), before_a_reading).to_string(),
-            r#"{"adjustment":"none","auto":true,"auto_level":null,"brightness":42,"curve":"linear","dark_room":false,"maximum":70,"minimum":10,"on":true,"sleep":"clock"}"#
+            display(true, Sleep::Clock, Some(false), true, before_a_reading).to_string(),
+            r#"{"adjustment":"none","auto":true,"auto_level":null,"brightness":42,"curve":"linear","dark_room":false,"maximum":70,"minimum":10,"on":true,"reduce_motion":true,"sleep":"clock"}"#
         );
     }
 
     #[test]
     fn sends_every_sleep_state() {
         for sleep in [Sleep::None, Sleep::Clock, Sleep::Black, Sleep::Off] {
-            assert_eq!(display(sleep != Sleep::Black && sleep != Sleep::Off, sleep, None, FACTS)["sleep"], json!(sleep.key()));
+            assert_eq!(display(sleep != Sleep::Black && sleep != Sleep::Off, sleep, None, false, FACTS)["sleep"], json!(sleep.key()));
         }
     }
 
