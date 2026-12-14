@@ -74,9 +74,9 @@ The UI picks the pose from the agent's voice facts ([below](#agent-facts-over-ui
 
 - **Wake** (eyes open from 6 dp lines with Spring, cyan glow): only runs that open the microphone, that is `microphone` becoming `speech` (Listen accepted, wake word heard, a follow-up run).
 - **Violet opening** (the same Spring, violet glow from the first frame): Timer and Announcement, which never open the microphone.
-
-In both, the glow has its colour on the first frame (whatever the previous run left), and only its alpha ramps up, in 260 ms Enter from 30 ms, to the state's value (0.7; 0.75 for Announcement), so the light keeps up with the Spring; the state that follows does not restart it. When the screen opens again while it is still leaving, the colour crossfades in 300 ms Move instead. Every hide resets the pose (gaze, height, tilt, tint), so the next run never starts from the last one's.
 - **Cut in** (the eyes fade in with the backdrop, 180 ms Enter, already in their pose; no Spring, no cyan): Microphone off, Voice off, Busy, Home Assistant unreachable, any error outcome, and Thinking or Speaking, when one of them is the first thing the UI sees of a run (a UI that reconnects in the middle of it).
+
+In Wake and the violet opening, the glow has its colour on the first frame (whatever the previous run left), and only its alpha ramps up, in 260 ms Enter from 30 ms, to the state's value (0.7; 0.75 for Announcement), so the light keeps up with the Spring; the state that follows does not restart it. When the screen opens again while it is still leaving, the colour crossfades in 300 ms Move instead. Every hide resets the pose (gaze, height, tilt, tint), so the next run never starts from the last one's.
 
 When the screen already shows, every change morphs from the current pose. A run that starts while the screen is leaving reopens it from where everything is: the leave stops, its pending steps are dropped, and every value moves on from its current value (the eyes open from their current height, not from a line).
 
