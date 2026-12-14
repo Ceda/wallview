@@ -130,6 +130,21 @@ fn encode(message_type: u16, message: impl Message) -> Encoded {
     (message_type, message.encode_to_vec())
 }
 
+const STATE_LIMIT: usize = 255;
+
+fn bounded_state(state: String) -> String {
+    if state.chars().nth(STATE_LIMIT).is_none() {
+        return state;
+    }
+    state.chars().take(STATE_LIMIT - 1).chain(['…']).collect()
+}
+
+fn text_sensor_state(key: u32, state: Option<String>) -> Encoded {
+    let missing_state = state.is_none();
+    let state = state.map(bounded_state).unwrap_or_default();
+    encode(message_type::TEXT_SENSOR_STATE, TextSensorStateResponse { key, state, missing_state, ..Default::default() })
+}
+
 struct Sensor {
     key: u32,
     object_id: &'static str,
@@ -472,10 +487,7 @@ fn sensor_key(sensor: IncidentSensor) -> u32 {
 pub fn reading_state(sensor: IncidentSensor, reading: &Reading) -> Encoded {
     let key = sensor_key(sensor);
     match reading {
-        Reading::Text(value) => encode(
-            message_type::TEXT_SENSOR_STATE,
-            TextSensorStateResponse { key, state: value.clone().unwrap_or_default(), missing_state: value.is_none(), ..Default::default() },
-        ),
+        Reading::Text(value) => text_sensor_state(key, value.clone()),
         Reading::Count(value) => encode(
             message_type::SENSOR_STATE,
             SensorStateResponse { key, state: value.map_or(f32::NAN, |count| count as f32), missing_state: value.is_none(), ..Default::default() },
@@ -608,14 +620,8 @@ pub fn update_states(device: &Device) -> Vec<Encoded> {
         ),
         encode(message_type::TEXT_STATE, TextStateResponse { key: UPDATE_SOURCE, state: settings.source, missing_state: false, ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: AUTOMATIC_UPDATE_CHECK, state: settings.automatic, ..Default::default() }),
-        encode(
-            message_type::TEXT_SENSOR_STATE,
-            TextSensorStateResponse { key: LAST_UPDATE, state: last_update.phase.text().into(), missing_state: false, ..Default::default() },
-        ),
-        encode(
-            message_type::TEXT_SENSOR_STATE,
-            TextSensorStateResponse { key: LAST_UPDATE_DETAIL, state: last_update.detail, missing_state: false, ..Default::default() },
-        ),
+        text_sensor_state(LAST_UPDATE, Some(last_update.phase.text().into())),
+        text_sensor_state(LAST_UPDATE_DETAIL, Some(last_update.detail)),
     ]
 }
 
@@ -708,10 +714,7 @@ pub fn screensaver_states(device: &Device) -> Vec<Encoded> {
             NumberStateResponse { key: SCREENSAVER_DELAY, state: settings.delay as f32, missing_state: false, ..Default::default() },
         ),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: WAKE_ON_PRESENCE, state: settings.wake_on_presence, ..Default::default() }),
-        encode(
-            message_type::TEXT_SENSOR_STATE,
-            TextSensorStateResponse { key: SCREEN, state: screen.unwrap_or_default().into(), missing_state: screen.is_none(), ..Default::default() },
-        ),
+        text_sensor_state(SCREEN, screen.map(Into::into)),
     ]
 }
 
@@ -1143,10 +1146,7 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
             message_type::NUMBER_STATE,
             NumberStateResponse { key: MICROPHONE_GAIN, state: device.voice.gain() as f32, missing_state: false, ..Default::default() },
         ),
-        encode(
-            message_type::TEXT_SENSOR_STATE,
-            TextSensorStateResponse { key: VOICE_STATUS, state: device.voice.status().into(), missing_state: false, ..Default::default() },
-        ),
+        text_sensor_state(VOICE_STATUS, Some(device.voice.status().into())),
         media_player_state(device),
     ]
 }
@@ -1237,20 +1237,12 @@ pub fn sensor_states(device: &Device) -> Vec<Encoded> {
 pub fn text_sensor_states(device: &Device) -> Vec<Encoded> {
     [(IP_ADDRESS, device.ip_address()), (VERSION, os_release::version_or_unknown().to_string()), (SIGN_IN, device.tokens.status())]
         .into_iter()
-        .map(|(key, state)| {
-            encode(
-                message_type::TEXT_SENSOR_STATE,
-                TextSensorStateResponse { key, state, missing_state: false, ..Default::default() },
-            )
-        })
+        .map(|(key, state)| text_sensor_state(key, Some(state)))
         .collect()
 }
 
 pub fn sign_in_state(device: &Device) -> Encoded {
-    encode(
-        message_type::TEXT_SENSOR_STATE,
-        TextSensorStateResponse { key: SIGN_IN, state: device.tokens.status(), missing_state: false, ..Default::default() },
-    )
+    text_sensor_state(SIGN_IN, Some(device.tokens.status()))
 }
 
 fn radio_entities() -> Vec<Encoded> {
@@ -1336,7 +1328,7 @@ pub fn radio_states(device: &Device) -> Vec<Encoded> {
     let radio = &device.radio;
     let report = radio.update_report();
     let progress = radio.progress();
-    let text = |key, state: String| encode(message_type::TEXT_SENSOR_STATE, TextSensorStateResponse { key, state, missing_state: false, ..Default::default() });
+    let text = |key, state: String| text_sensor_state(key, Some(state));
     vec![
         encode(
             message_type::SELECT_STATE,
@@ -1623,6 +1615,23 @@ mod tests {
     use super::*;
     use crate::control_centre;
     use serde_json::json;
+
+    fn sent(state: &str) -> String {
+        let (kind, bytes) = text_sensor_state(RADIO_LAST_ERROR, Some(state.into()));
+        assert_eq!(kind, message_type::TEXT_SENSOR_STATE);
+        TextSensorStateResponse::decode(bytes.as_slice()).unwrap().state
+    }
+
+    #[test]
+    fn a_text_sensor_state_fits_what_home_assistant_accepts() {
+        for short in [String::new(), "The radio does not answer.".into(), "é".repeat(STATE_LIMIT)] {
+            assert_eq!(sent(&short), short);
+        }
+        let long = format!("installing failed: {}", "é".repeat(STATE_LIMIT));
+        let cut = sent(&long);
+        assert_eq!(cut.chars().count(), STATE_LIMIT);
+        assert_eq!(cut.strip_suffix('…'), Some(long.chars().take(STATE_LIMIT - 1).collect::<String>().as_str()));
+    }
 
     #[test]
     fn home_assistant_and_the_control_centre_give_the_same_setting() {
