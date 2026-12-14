@@ -843,7 +843,7 @@ impl Worker {
         let (confirmed, connected, left, screens) = self.device.voice.wake_badge();
         let observation = BadgeObservation {
             active: self.chosen == Mode::WakeWord,
-            lit: self.device.display_lit(),
+            lit: super::badge::can_show(self.device.display_lit(), self.device.screensaver.sleep(), crate::clock::known),
             published: self.pipeline.streaming_stage() == Some("wake"),
             confirmed,
             connected,

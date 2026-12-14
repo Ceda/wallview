@@ -7,6 +7,10 @@ pub const WINDOW: Duration = Duration::from_secs(2);
 
 pub type View = (Sleep, u64);
 
+pub fn can_show(lit: bool, sleep: Sleep, clock_known: impl FnOnce() -> bool) -> bool {
+    lit && (sleep != Sleep::Clock || clock_known())
+}
+
 static NEXT_PERIOD: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +210,14 @@ mod tests {
         assert_eq!(badge.step(at(start, 7000), watching(true, None, connected, 0)), Verdict::Awaiting);
         let id = period(&badge);
         assert_eq!(badge.step(at(start, 8900), watching(true, Some((at(start, 8900), id)), connected, 0)), Verdict::Confirmed(at(start, 8900)));
+    }
+
+    #[test]
+    fn a_clock_screensaver_without_a_time_is_black_and_shows_no_badge() {
+        assert!(!can_show(true, Sleep::Clock, || false));
+        assert!(can_show(true, Sleep::Clock, || true));
+        assert!(can_show(true, Sleep::None, || false));
+        assert!(!can_show(false, Sleep::None, || true));
     }
 
     #[test]
