@@ -45,12 +45,15 @@ impl Ui {
                     *self = Ui { connection: Some(connection), ..Ui::default() };
                     crate::log_info!("voice: the panel UI is connection {connection}");
                 }
+                let before = (self.levels, self.shown);
                 match command {
                     Command::Levels(on) => self.levels = on,
                     Command::Shown { run, microphone } => self.shown = Some((run, microphone)),
                     Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
                 }
-                crate::log_info!("voice: panel UI levels {}, shown {:?}", self.levels, self.shown);
+                if (self.levels, self.shown) != before {
+                    crate::log_info!("voice: panel UI levels {}, shown {:?}", self.levels, self.shown);
+                }
             }
             Input::Closed(connection) if self.connection == Some(connection) => {
                 *self = Ui::default();

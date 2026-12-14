@@ -739,6 +739,7 @@ mod tests {
             let link = link.clone();
             thread::spawn(move || serve(&server, &link, &mailbox, |message| sent.send(message).unwrap()))
         };
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let reader = std::io::BufReader::new(client.try_clone().unwrap());
         Connected { client, reader, messages, worker }
     }

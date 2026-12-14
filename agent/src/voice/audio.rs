@@ -415,7 +415,6 @@ impl FirstWritten {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub fn get(&self) -> Option<&Instant> {
         self.at.get()
     }
