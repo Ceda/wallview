@@ -7,30 +7,32 @@ use crate::facts::{Facts, Network, Signal};
 use crate::paint::{rgb, rgba, Background, Canvas, Frame, Glow, Icon};
 use crate::strings::Strings;
 use crate::text::{plain, runtime, runtime_spans, spans, Align, Span, Style, Weight};
+use crate::voice::Overlay;
+use crate::voice_screen;
 
 const SEPARATOR: &str = " · ";
-const SURFACE: u32 = 0x0F172A;
-const ELEVATED: u32 = 0x1E293B;
+pub(crate) const SURFACE: u32 = 0x0F172A;
+pub(crate) const ELEVATED: u32 = 0x1E293B;
 const BORDER: u32 = 0x2E3A4D;
-const TEXT: u32 = 0xF8FAFC;
-const TEXT_2: u32 = 0xA3B1C6;
+pub(crate) const TEXT: u32 = 0xF8FAFC;
+pub(crate) const TEXT_2: u32 = 0xA3B1C6;
 const TEXT_3: u32 = 0x8291A7;
 const PRIMARY: u32 = 0x0A84FF;
 const PRIMARY_LIGHT: u32 = 0x5AC8FF;
-const ACCENT: u32 = 0x22D3EE;
+pub(crate) const ACCENT: u32 = 0x22D3EE;
 const SUCCESS: u32 = 0x22C55E;
-const WARNING: u32 = 0xF59E0B;
+pub(crate) const WARNING: u32 = 0xF59E0B;
 const WARNING_TEXT: u32 = 0xFBBF24;
 const STEP_RING: u32 = 0x3A475B;
 const NIGHT_BACKGROUND: u32 = 0x000000;
 const NIGHT_TEXT_AMBIENT: u32 = 0x69788F;
 const NIGHT_ICON: u32 = 0x6B7588;
-const WIDTH: f32 = 320.0;
+pub(crate) const WIDTH: f32 = 320.0;
 const BESIDE_INFO_WIDTH: f32 = 264.0;
 const INFO_ZONE: f32 = 276.0;
 const VALUE_BREAKS: &[char] = &[':', '.', '+'];
 
-const BACKGROUND: Background = Background {
+pub(crate) const BACKGROUND: Background = Background {
     base: [(0.0, 0x0D1526), (0.6, 0x0F172A), (1.0, 0x0E1830)],
     glows: [
         Glow { centre: (0.08, 1.08), radii: (0.8125, 0.625), color: 0x0A84FF, alpha: 0.3, fade_at: 0.7 },
@@ -59,7 +61,8 @@ const SAVER_MINUTE_TOP: f32 = 160.0;
 
 const INFO: Icon = Icon(&["circle 12 12 9.5", "M12 11v5.5", "M12 7.5h.01"]);
 const CLOSE: Icon = Icon(&["M18 6L6 18M6 6l12 12"]);
-const ALERT: Icon = Icon(&["M10.3 3.9L2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4M12 17h.01"]);
+pub(crate) const ALERT: Icon =
+    Icon(&["M10.3 3.9L2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4M12 17h.01"]);
 const HOME_OFF: Icon = Icon(&["M3 10.5L12 3l9 7.5", "M5 9v11h14V9", "M2 2l20 20"]);
 const WIFI_OFF: Icon = Icon(&[
     "M12 20h.01",
@@ -97,6 +100,7 @@ pub enum Kind {
     SignedOut { help: bool },
     DashboardProblem,
     Clock { night: bool },
+    Voice,
 }
 
 pub struct View<'a> {
@@ -104,6 +108,7 @@ pub struct View<'a> {
     pub facts: &'a Facts,
     pub strings: &'static Strings,
     pub time: Option<LocalTime>,
+    pub overlay: &'a Overlay,
 }
 
 pub fn background() -> Color {
@@ -119,15 +124,17 @@ pub fn draw(canvas: &mut Canvas, view: &View) {
         Kind::SignedOut { help } => signed_out(canvas, view, help),
         Kind::DashboardProblem => dashboard_problem(canvas, view),
         Kind::Clock { night } => screensaver(canvas, view, night),
+        Kind::Voice => voice_screen::draw(canvas, view),
     }
 }
 
 #[cfg(target_os = "linux")]
 pub fn prepare() {
     dashboard_background();
+    voice_screen::prepare();
 }
 
-fn dashboard_background() -> &'static Pixmap {
+pub(crate) fn dashboard_background() -> &'static Pixmap {
     static PICTURE: OnceLock<Pixmap> = OnceLock::new();
     PICTURE.get_or_init(|| BACKGROUND.render())
 }
@@ -318,6 +325,8 @@ fn screensaver(canvas: &mut Canvas, view: &View, night: bool) {
     canvas.text(&plain(&hour), style, Frame::new(left, SAVER_HOUR_TOP, WIDTH, 1), (rgb(hour_color), rgb(hour_color)));
     let left = WIDTH - SAVER_EDGE - canvas.ink("00", &style).1;
     canvas.text(&plain(&minute), style, Frame::new(left, SAVER_MINUTE_TOP, WIDTH, 1), (rgb(minute_color), rgb(minute_color)));
+    canvas.shift(0, 0);
+    voice_screen::badge_over_clock(canvas, view.overlay, night);
 }
 
 fn beside_info_button(content_width: f32) -> (f32, f32) {
