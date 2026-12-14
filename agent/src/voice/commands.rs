@@ -45,9 +45,16 @@ pub struct Ui {
     pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone)>,
     speech: Option<(u64, Instant)>,
+    stops: Vec<u64>,
 }
 
+const STOPS_KEPT: usize = 8;
+
 impl Ui {
+    pub fn take_stops(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.stops)
+    }
+
     pub fn confirmed(&self, run: u64) -> Option<Instant> {
         self.speech.filter(|(shown, _)| *shown == run).map(|(_, at)| at)
     }
@@ -69,7 +76,12 @@ impl Ui {
                         }
                     }
                     Command::Screen(voice) => self.screen = voice,
-                    Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
+                    Command::Stop(run) => {
+                        crate::log_info!("voice: the panel UI asked to stop run {run}");
+                        if !self.stops.contains(&run) && self.stops.len() < STOPS_KEPT {
+                            self.stops.push(run);
+                        }
+                    }
                 }
                 if (self.levels, self.screen, self.shown) != before {
                     crate::log_info!("voice: panel UI levels {}, voice screen {}, shown {:?}", self.levels, self.screen, self.shown);
@@ -101,6 +113,31 @@ mod tests {
         assert!(!ui.levels);
         ui.apply(Input::Closed(5));
         assert_eq!(ui.connection, None);
+    }
+
+    #[test]
+    fn stops_wait_once_per_run_until_the_voice_thread_takes_them() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(3, Command::Stop(8)));
+        assert_eq!(ui.take_stops(), vec![7, 8]);
+        assert!(ui.take_stops().is_empty());
+        for run in 0..20 {
+            ui.apply(Input::Command(3, Command::Stop(run)));
+        }
+        assert_eq!(ui.take_stops().len(), STOPS_KEPT);
+    }
+
+    #[test]
+    fn stops_of_a_connection_that_left_are_dropped() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Closed(3));
+        assert!(ui.take_stops().is_empty());
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(4, Command::Levels(true)));
+        assert!(ui.take_stops().is_empty());
     }
 
     #[test]

@@ -373,6 +373,7 @@ struct Worker {
     playback_preview: bool,
     conversation: Option<Claim>,
     run: Option<Run>,
+    last_ended: Option<u64>,
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
@@ -437,6 +438,7 @@ impl Worker {
             playback_preview: false,
             conversation: None,
             run: None,
+            last_ended: None,
             pending_press: None,
             levels_run: None,
             mutings,
@@ -478,6 +480,9 @@ impl Worker {
                 None => Vec::new(),
             };
             self.report_facts(&actions);
+            for run in self.device.voice.take_stops() {
+                actions.extend(self.stop_from_panel(now, run));
+            }
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
             let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up() && !self.run_signed);
             if !follow_up_stopped.is_empty() && self.run.is_some() {
@@ -726,6 +731,7 @@ impl Worker {
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
+            self.last_ended = Some(run.id());
             self.device.voice.report_outcome(Outcome::ended(run.id(), Finish::of(self.ended_by.take(), run.error())));
             crate::log_info!("voice: {}", run.finish());
         }
@@ -1223,6 +1229,10 @@ impl Worker {
     fn finish_announcement(&mut self, now: Instant, announcement: Announcement) -> Vec<Action> {
         let success = announcement.succeeded();
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
+        self.end_announcement(now, success)
+    }
+
+    fn end_announcement(&mut self, now: Instant, success: bool) -> Vec<Action> {
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
             self.play_chime();
@@ -1232,6 +1242,50 @@ impl Worker {
             self.play_sound(self.sound(Sound::Error), true);
         }
         vec![Action::AnnouncementFinished { success }]
+    }
+
+    fn stop_from_panel(&mut self, now: Instant, run: u64) -> Vec<Action> {
+        let latest = self.device.voice.facts().run;
+        let follow_up_of_it = self.run.is_some() && self.pipeline.follow_up_run() && self.last_ended == Some(run);
+        if run != latest && !follow_up_of_it {
+            crate::log_info!("voice: stop for run {run} ignored, the last run is {latest}");
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        let mut stopped = self.stop_chime();
+        if self.pipeline.announcing() {
+            self.announcement = None;
+            self.announcement_source = None;
+            if std::mem::take(&mut self.playback_announcement) {
+                self.playback = None;
+            }
+            actions = self.end_announcement(now, true);
+            stopped = true;
+        } else if self.run.is_some() {
+            self.ended_by.get_or_insert(Finish::Stopped);
+            self.pending_error_tone = false;
+            if self.playback_answer {
+                actions.extend(self.playback_ended(now, None));
+            }
+            actions.extend(self.pipeline.stop(now));
+            stopped = true;
+        }
+        if stopped {
+            crate::log_info!("voice: stopped on the panel");
+        } else if self.pipeline.cancel_follow_up() {
+            crate::log_info!("voice: follow-up cancelled on the panel");
+        }
+        actions
+    }
+
+    fn stop_chime(&mut self) -> bool {
+        let ringing = self.playback_chime && self.playback.is_some();
+        if ringing {
+            self.playback = None;
+            self.playback_chime = false;
+            self.chime_held = false;
+        }
+        ringing
     }
 
     fn ring(&mut self) {

@@ -152,6 +152,26 @@ impl Pipeline {
         vec![self.stop_run()]
     }
 
+    pub fn stop(&mut self, now: Instant) -> Vec<Action> {
+        self.continue_conversation = false;
+        self.follow_up_run = false;
+        let mut actions = Vec::new();
+        if self.phase != Phase::Idle {
+            self.phase = Phase::Idle;
+            self.next_start = now + NEXT_RUN;
+            actions.push(self.stop_run());
+        }
+        if self.answering() {
+            self.answer_expected = None;
+            actions.extend(self.playback_finished(now, true));
+        }
+        actions
+    }
+
+    pub fn cancel_follow_up(&mut self) -> bool {
+        std::mem::take(&mut self.continue_conversation)
+    }
+
     pub fn follow_up_run(&self) -> bool {
         self.follow_up_run
     }
@@ -1020,6 +1040,83 @@ mod tests {
         pipeline.event(now, Event::TtsStreamStart);
         pipeline.event(now, Event::RunEnd);
         pipeline.playback_finished(now, true);
+    }
+
+    #[test]
+    fn a_stop_ends_a_listening_run_without_the_error_tone() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.listen(now, Mode::Button);
+        started(&mut pipeline, now);
+        assert_eq!(pipeline.stop(now), vec![Action::Stop]);
+        assert!(!pipeline.wants_microphone() && !pipeline.in_conversation() && !pipeline.follow_up_run());
+        assert!(pipeline.event(now, Event::RunEnd).is_empty());
+        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+        assert!(pipeline.stop(now).is_empty());
+    }
+
+    #[test]
+    fn a_stop_while_waiting_for_the_answer_ends_the_run_and_drops_a_question() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.listen(now, Mode::Button);
+        started(&mut pipeline, now);
+        pipeline.event(now, Event::SpeechEnd);
+        pipeline.event(now, Event::IntentEnd { conversation_id: "c1".into(), continue_conversation: true });
+        assert!(pipeline.in_conversation());
+        assert_eq!(pipeline.stop(now), vec![Action::Stop]);
+        assert!(!pipeline.in_conversation());
+        assert!(pipeline.event(now, Event::TtsEnd { has_audio: false }).is_empty());
+        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+    }
+
+    #[test]
+    fn a_stop_while_the_answer_plays_ends_it_and_tells_home_assistant() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.listen(now, Mode::Button);
+        started(&mut pipeline, now);
+        pipeline.event(now, Event::SpeechEnd);
+        pipeline.event(now, Event::IntentEnd { conversation_id: "c1".into(), continue_conversation: true });
+        pipeline.event(now, Event::TtsEnd { has_audio: true });
+        pipeline.event(now, Event::TtsStreamStart);
+        assert!(pipeline.answering());
+        assert_eq!(pipeline.stop(now), vec![Action::Stop, Action::AnswerFinished]);
+        assert!(!pipeline.answering());
+        assert!(pipeline.event(now, Event::RunEnd).is_empty());
+        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+    }
+
+    #[test]
+    fn a_stop_after_the_run_ended_with_the_answer_still_playing_only_finishes_the_answer() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.listen(now, Mode::Button);
+        started(&mut pipeline, now);
+        pipeline.event(now, Event::SpeechEnd);
+        pipeline.event(now, Event::IntentEnd { conversation_id: "c1".into(), continue_conversation: true });
+        pipeline.event(now, Event::TtsEnd { has_audio: true });
+        pipeline.event(now, Event::TtsStreamStart);
+        pipeline.event(now, Event::RunEnd);
+        assert_eq!(pipeline.stop(now), vec![Action::AnswerFinished]);
+        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_follow_up_keeps_the_microphone_closed_once() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.listen(now, Mode::Button);
+        answered_with_a_question(&mut pipeline, now);
+        assert!(pipeline.cancel_follow_up());
+        assert!(!pipeline.cancel_follow_up());
+        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+        assert!(!pipeline.wants_microphone());
     }
 
     #[test]
