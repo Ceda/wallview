@@ -530,7 +530,7 @@ class ExtraTick(unittest.TestCase):
         switches = ("GATE_TICK_PAIRING", "GATE_RETURN_CLASS", "GATE_ASYNC_SLOPES")
         self.assertEqual([getattr(accept, switch) for switch in switches + ("GATE_CHAIN_BOUND",)], [True] * 3 + [False])
         self.assertTrue(accept.CREDIT_WORDS_FETCHED_AGAIN)
-        self.assertFalse(accept.ALLOW_OTHER_ORDER)
+        self.assertTrue(accept.ALLOW_OTHER_ORDER)
         judged = ("ticks:", "returns:", "asynchronous_slopes:", "with every event", "flash words", "TICK read",
                   "no WFI", "none of them")
 
@@ -1075,7 +1075,8 @@ class ReturnSplit(unittest.TestCase):
     def test_a_chain_in_the_other_order_fails_until_its_switch_and_by_every_condition(self):
         from unittest import mock
         what = ["chain only of the vendor, other order"]
-        self.assertEqual(self.causes(*self.other_order()), what)
+        with mock.patch.object(accept, "ALLOW_OTHER_ORDER", False):
+            self.assertEqual(self.causes(*self.other_order()), what)
         with mock.patch.object(accept, "ALLOW_OTHER_ORDER", True):
             self.assertEqual(self.causes(*self.other_order()), [])
             self.assertEqual(self.causes(*self.other_order(offset=60)), what)

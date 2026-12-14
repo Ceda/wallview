@@ -1059,8 +1059,8 @@ of the frames check, one switch each at the top of `accept.py`:
     - a chain X to Y only in ours: the offset of Y in our X is below the vendor's body of X, and our Y enters no later;
     - X nested in Y only in the vendor's: our Y has returned before our X enters and entered no later, ours not longer;
     - a chain X to Y only of the vendor, shorter handler: the offset of Y in our X is between our body and the vendor's;
-    - the same with our Y arriving before our X ("other order"): a new relaxation, off (`ALLOW_OTHER_ORDER`), fails
-      until Jakub decides. Its conditions are built: the vendor's offset is below our body, a nested X meets the nested
+    - the same with our Y arriving before our X ("other order"): allowed (`ALLOW_OTHER_ORDER`, on since Jakub's
+      kind d grant of 2026-12-10) under these conditions: the vendor's offset is below our body, a nested X meets the nested
       rule, no body of ours is longer than its partner's except by credited words, and the exception cycles of the paired
       handlers (entry, body, return) are not above the vendor's in the run. The sum over the host phase sweep is open;
   - the report has the count, return cycles and entry cycles of every class, and the return cycles add up to the
@@ -1239,7 +1239,8 @@ run with early events; simulator before #296, our image `264cac22...`, firmware 
   nested entry only of the vendor (148), and a chain only of the vendor (237), where the two events come in the other
   order: the vendor runs exception 20 first and chains into 19. In 212 cases the byte nests into our 19, in 25
   (`three` at `line` 8) our 19 has already finished. None comes from a shorter handler of ours. The classes above
-  settle the first three on these recordings; the last one is the other order and fails.
+  settle the first three on these recordings; the last one is the other order and fails (allowed since, by Jakub's
+  kind d grant: `ALLOW_OTHER_ORDER` above).
 - The sums of the ROM thread are over in 12 pairs, as before. The cause given here first, the timer wake-ups of
   `main_scan`, was wrong: see the first vendor runs of `GATE_MAIN_SCAN`.
 
@@ -1273,7 +1274,7 @@ The same 43 pairs with the lower exposure and the return rules above (2026-12-10
   `GATE_MAIN_SCAN` alone passes in 35. No miss, no finding, every call returned.
 - Handler slopes fail in no pair (before: 8). 83 invocations are over, all exception 19, all by one word fetched
   again, and all are credited. E of ours is larger than the vendor's in no pair of invocations.
-- Returns without a class: 242 (464 before; 293 with the new rules alone). 237 are the other order, 5 in `palm` at
+- Returns without a class: 242 (464 before; 293 with the new rules alone). 237 are the other order (allowed since), 5 in `palm` at
   `line` 16 are fetched again only in ours, 24 cycles against 22 allowed.
 - Pairs that still fail, per rule: ROM thread instructions, wait and P(W>=1) 13 each, P(W>=2) 11; returns of another
   kind 8; `wfi` pairs 8; lost wake-ups 7; `main_scan` no more work 6, sleep matched 2; return no longer and total
