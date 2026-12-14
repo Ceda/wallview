@@ -259,6 +259,19 @@ class FramesGate(unittest.TestCase):
         profile.track_blocking()
         self.assertEqual(profile.blocking(), {"cycles": 30, "longest": 30})
 
+    def test_a_returning_instruction_is_counted_before_a_tail_chain_as_before_an_entry(self):
+        from types import SimpleNamespace
+        config = SimpleNamespace(tail_chain_cycles=6, exc_entry_cycles=12)
+        chip = SimpleNamespace(t=100, cycle_ps=1, config=config, fetch_model=False, exc_entries=3)
+        for data, entry in (({"tail_chain": True}, 6), ({}, 12)):
+            profile = accept.WaitProfile.__new__(accept.WaitProfile)
+            profile.__dict__.update(chip=chip, sleeps=0, t_last=None, prev_entries=2, settled=lambda *args: None,
+                                    hist={"flash handler": {}}, prev=(SimpleNamespace(address=0x100), 1, False,
+                                                                      chip.t - entry - 3))
+            profile.on_event("exception", chip.t, data)
+            self.assertEqual(profile.hist["flash handler"], {3: 1})
+            self.assertIsNone(profile.prev)
+
     def test_slopes_take_the_worst_mark_of_each_branch_weighting(self):
         vendor = frames({}, [], counts={"publish": [(10, 5, 1, 4, 2), (20, 9, 2, 8, 2)]})
         ours = frames({}, [], counts={"publish": [(11, 5, 1, 2, 3), (19, 9, 2, 8, 2)]})

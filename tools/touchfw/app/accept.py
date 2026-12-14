@@ -1147,10 +1147,9 @@ class WaitProfile:
         if self.prev is None:
             return
         if event == "exception":
-            tail = data.get("tail_chain")
-            if not tail and self.prev_entries == chip.exc_entries - 1:
-                self.settle(chip.t - chip.config.exc_entry_cycles * chip.cycle_ps
-                            - (chip.flash_read_ps if chip.fetch_model else 0))
+            entry = chip.config.tail_chain_cycles if data.get("tail_chain") else chip.config.exc_entry_cycles
+            if self.prev_entries == chip.exc_entries - 1:
+                self.settle(chip.t - entry * chip.cycle_ps - (chip.flash_read_ps if chip.fetch_model else 0))
             self.prev = None
         elif event == "sleep":
             self.settle(self.prev[3] + round(self.prev[0].cycles * chip.cycle_ps))

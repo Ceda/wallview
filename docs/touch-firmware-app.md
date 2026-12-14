@@ -882,7 +882,9 @@ Flash fetch models (2026-12-10, simulator of #291). `accept.py` runs the five F1
   `line` 16 N = 2 came from it: without it no frame of any corner is over the vendor (reviewer, 2026-12-10).
 - Instruction waits use measured durations (`insn_t0` to the next boundary) instead of static cycles, also in the IRQ4
   caps. Flash handler instructions are compared up to every `frame_start`; the total at the end of the run counted one
-  interrupt more for the image that is ahead.
+  interrupt more for the image that is ahead. A returning instruction followed by a tail chain is counted like one
+  followed by an entry; before, it was dropped, and in `idle` and `touch` at `line` 8 N = 2 `return=tail_chain` the
+  vendor's count was 1 below its own handler log (2585 against 2586), so ours read one over (reviewer, 2026-12-14).
 
 Exposure of the handlers (2026-12-10, the cycles in which an interruption costs a word, E, at N = 0, 1 and 2):
 
