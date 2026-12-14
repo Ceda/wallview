@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use speaker::{Claim, Speaker};
-pub(crate) use tuning::Biquad;
+pub(crate) use tuning::{Biquad, Limiter, CEILING_DBFS};
 pub use tuning::Tuning;
 pub use wav::Format;
 
@@ -110,6 +110,7 @@ impl Media {
     pub fn set_muted(&self, muted: bool) {
         *self.shared.muted.lock().unwrap() = muted;
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
+        crate::push::notify();
     }
 
     pub fn changes(&self) -> u64 {
@@ -308,6 +309,7 @@ impl Worker {
         if *current != state {
             *current = state;
             self.shared.changes.fetch_add(1, Ordering::SeqCst);
+            crate::push::notify();
         }
     }
 

@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, ChildStderr};
+use std::io::Read;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
 use super::aec::{low_pass, Canceller, Preset, BLOCK};
 use crate::media::Biquad;
@@ -14,8 +14,8 @@ pub const REFERENCE_CHANNELS: usize = 2;
 pub const PERIOD_MICROSECONDS: &str = "32000";
 pub const BUFFER_MICROSECONDS: &str = "256000";
 const REFERENCE_SAMPLE_BYTES: usize = 2;
-const DECIMATION: usize = 3;
-const DECIMATOR_TAPS: usize = 121;
+pub const DECIMATION: usize = 3;
+pub const DECIMATOR_TAPS: usize = 121;
 const DECIMATOR_HZ: f64 = 7600.0;
 const DECIMATOR_BETA: f64 = 7.0;
 const ALIGNMENT_MARGIN: usize = 256;
@@ -33,19 +33,23 @@ pub struct Decimator {
 impl Decimator {
     pub fn new() -> Self {
         let filter = low_pass(DECIMATOR_TAPS, DECIMATOR_HZ / REFERENCE_RATE as f64, DECIMATOR_BETA);
-        Decimator { history: vec![0.0; filter.len()], filter, position: 0, phase: 0 }
+        Decimator { history: vec![0.0; 2 * filter.len()], filter, position: 0, phase: 0 }
     }
 
     pub fn push(&mut self, sample: f64) -> Option<f64> {
-        let length = self.history.len();
+        let length = self.filter.len();
         self.history[self.position] = sample;
-        let newest = self.position;
-        self.position = (self.position + 1) % length;
+        self.history[self.position + length] = sample;
+        self.position += 1;
+        if self.position == length {
+            self.position = 0;
+        }
         self.phase = (self.phase + 1) % DECIMATION;
         if self.phase != 0 {
             return None;
         }
-        Some(self.filter.iter().enumerate().map(|(tap, weight)| weight * self.history[(newest + length - tap) % length]).sum())
+        let window = &self.history[self.position..self.position + length];
+        Some(self.filter.iter().zip(window.iter().rev()).map(|(weight, sample)| weight * sample).sum())
     }
 }
 
@@ -116,17 +120,6 @@ pub fn read_reference(mut stdout: impl Read, mut conditioner: ReferenceCondition
     loopback.lock().unwrap().ended = true;
 }
 
-pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
-    thread::Builder::new().name(name.into()).spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("{line}");
-            if line.contains("overrun") {
-                overrun.store(true, Ordering::SeqCst);
-            }
-        }
-    })
-}
-
 pub struct Reference {
     pub child: Child,
     pub threads: Vec<JoinHandle<()>>,
@@ -170,6 +163,10 @@ impl EchoPath {
             last_change: None,
             linear: None,
         }
+    }
+
+    pub fn held_samples(&self) -> usize {
+        self.microphone.len() + if self.holding { BLOCK } else { 0 }
     }
 
     pub fn push(&mut self, samples: &[f32]) -> Echo {
@@ -445,6 +442,30 @@ mod tests {
         assert!(level(7000.0) > -0.5);
         assert!(level(9000.0) < -70.0);
         assert!(level(15000.0) < -70.0);
+    }
+
+    #[test]
+    fn the_decimator_matches_the_direct_convolution() {
+        let filter = low_pass(DECIMATOR_TAPS, DECIMATOR_HZ / REFERENCE_RATE as f64, DECIMATOR_BETA);
+        let mut state = 0x2545_F491u32;
+        let input: Vec<f64> = (0..5000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as f64 / u32::MAX as f64 - 0.5
+            })
+            .collect();
+        let mut decimator = Decimator::new();
+        for (index, &sample) in input.iter().enumerate() {
+            let output = decimator.push(sample);
+            if (index + 1) % DECIMATION != 0 {
+                assert_eq!(output, None);
+                continue;
+            }
+            let expected: f64 = filter.iter().enumerate().map(|(tap, weight)| weight * if tap <= index { input[index - tap] } else { 0.0 }).sum();
+            assert_eq!(output.map(f64::to_bits), Some(expected.to_bits()), "{index}");
+        }
     }
 
     #[test]

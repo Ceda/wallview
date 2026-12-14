@@ -31,7 +31,7 @@ Dark theme only.
 | `text` | `#F8FAFC` | primary text | 17.1:1 |
 | `text-2` | `#A3B1C6` | secondary text: dates, labels, values that are not the point of the screen | 8.2:1 |
 | `text-3` | `#8291A7` | tertiary text: steps still to come, the (i) icon, chevrons (4.6:1 on `elevated`) | 5.6:1 |
-| `neutral` | `#94A3B8` | tints and lines: the dashboard's card line at 22 %, the (i) container and neutral strips at 12 %, hatching at 14 %; as text only for the unavailable Wake word segment (5.7:1 on the segment control) | 7.0:1 |
+| `neutral` | `#94A3B8` | tints and lines: the dashboard's card line at 22 %, neutral strips at 12 %, hatching at 14 %; as text only for the unavailable Wake word segment (5.7:1 on the segment control) | 7.0:1 |
 | `accent` | `#22D3EE` | the current-step dot, the background's third glow | 9.9:1 |
 | `success` | `#22C55E` | done steps, success marks | 7.8:1 |
 | `warning` | `#F59E0B` | icons and tinted fills of states that recover by themselves (no Wi-Fi, no Home Assistant) | 8.3:1 |
@@ -43,7 +43,7 @@ Dark theme only.
 | `error-fill`, `error-edge` | `#3A1518`, `#7F1D1D` | a prompt's destructive button and its border | `error-pale` on it 8.5:1 |
 | `step-ring` | `#3A475B` | the ring of a setup step still to come | – |
 | `muted-fill` | `#334155` | the volume fill while the media player is muted | – |
-| `grabber` | `#566680` | the control centre's grabber | – |
+| `grabber` | `#566680` | the chevron over Close at the foot of the control centre | – |
 | `warm`, `heat`, `media` | `#FBBF24`, `#F97316`, `#8B5CF6` | dashboard states: a light on, heating, media playing | – |
 | `heat-pale`, `media-pale` | `#FDBA74`, `#DDD6FE` | icons and text over a heating or playing tint: a tile's icon, the climate details' heating action, mode and row | – |
 | `card`, `card-line` | `rgba(30, 41, 59, 0.66)`, `rgba(148, 163, 184, 0.22)` | dashboard cards over the background | – |
@@ -52,7 +52,7 @@ Dark theme only.
 
 ### Night
 
-In a dark room (the light sensor at or below 1 lx for 1 min, [Night](../panel-ui.md#night)) the night clock, the Offline screen and the control centre are to use the `night` palette (specified, not implemented yet; it waits for the dark-room fact): black instead of the background, no glow, no motion, text at about 40 %. Prompts stay in the day palette. Setup, Info and Update have no night roles yet (their step, progress, success and accent colours); they stay in the day palette until those roles are designed and added here.
+In a dark room (the light sensor at or below 1 lx for 1 min, [Night](../panel-ui.md#night)) the night clock, the Offline screen and the control centre are to use the `night` palette (specified, not implemented yet; the agent sends the dark-room fact): black instead of the background, no glow, no motion, text at about 40 %. Prompts stay in the day palette. Setup, Info and Update have no night roles yet (their step, progress, success and accent colours); they stay in the day palette until those roles are designed and added here.
 
 | Token | Hex | Use |
 |---|---|---|
@@ -65,11 +65,11 @@ In a dark room (the light sensor at or below 1 lx for 1 min, [Night](../panel-ui
 | `icon`, `icon-quiet` | `#6B7588`, `#4D5B70` | the (i) icon on the sheet; on black (3.1:1) |
 | `fill`, `fill-edge` | `#1E3A5F`, `#3D6A9E` | filled controls and their 2 dp edge |
 | `muted-fill` | `#182233` | the volume fill while muted |
-| `grabber` | `#4E5E74` | the grabber (3.0:1) |
+| `grabber` | `#4E5E74` | the chevron over Close (3.0:1) |
 | `warning`, `warning-icon`, `warning-strip` | `#C9A35A`, `#9A6A16`, `#241A08` | warning text, warning icons on black, the voice status strip |
 | `error-fill`, `error-edge`, `error-strip`, `error-text` | `#4A1A1E`, `#7F1D1D`, `#2A1012`, `#E5A3A3` | the muted microphone and its border, the "Microphone off" strip, their text |
 | `logo-opacity` | 0.4 | the logo on night screens |
-| `dashboard-dim` | 0.25 | the dashboard under an open control centre |
+| `dashboard-dim` | 0.25 | the dashboard under a moving control centre; the open one covers it |
 
 ### States
 
@@ -111,7 +111,6 @@ So a state seen from across the room is never told by small text or a colour dot
 |---|---|---|
 | `radius.native.card`, `radius.native.button` | 14 | cards and banners; prompt buttons, sliders, segment controls |
 | `radius.native.control` | 10 | elements 4 dp inside a card or control (active segment, Auto chip, language pill), concentric with 14 |
-| `radius.native.sheet` | 24 | the control centre's bottom corners, concentric with 14 at the 10 dp inset |
 | `radius.dashboard.tile` | 20 | dashboard tiles and the editor's mark around a tile |
 | `radius.dashboard.large` | 18 | detail buttons, the Home card's status slot, the album art, the editor's add button |
 | `radius.dashboard.small` | 16 | compact tiles, the Home card's scenes, climate modes, the cover window and door, room buttons, colour swatches |
@@ -127,7 +126,7 @@ So a state seen from across the room is never told by small text or a colour dot
 | `space.opposite-actions` | 12 | between two buttons with opposite effects |
 | `space.edge-gesture` | 8 | top strip that belongs to the control centre's pull |
 
-Fully round shapes (dots, the (i) container, progress bars, the grabber) use half their height and are not on the scale.
+Fully round shapes (dots, progress bars) use half their height and are not on the scale.
 
 ## Motion
 
@@ -173,6 +172,10 @@ Static logo from U-Boot and the kernel, then an animated logo in Cog, then a cro
 Animation (chosen 2026-11-27, "breathing"): the logo stands still while a blurred copy of it and a wide blue halo behind it breathe in and out (opacity 0.1 to 0.9, period 3.2 s), and the bands slowly cross-fade into the alternative palette and back (opacity up to 0.7, period 6.4 s). Only opacity changes, so every layer is painted once and the compositor only blends. The frames are locked to 60 fps (Jakub, 2026-11-27): each keyframe interval is 0.1 s (breathing) or 0.2 s (colours) with `steps(6)` or `steps(12)`, so a value changes exactly every 16.7 ms, once per display refresh at 60 Hz; 30 fps would be `steps(3)` and `steps(6)`.
 
 ![Boot screen](boot-screen.png)
+
+## Voice assistant screen
+
+Two glowing capsule eyes, cyan to violet, that appear over the dashboard while someone talks to the assistant: [`voice-assistant-screen.md`](voice-assistant-screen.md), prototype in [`panel-ui/voice-assistant.html`](panel-ui/voice-assistant.html).
 
 ## Design kit
 

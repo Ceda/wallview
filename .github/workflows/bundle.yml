@@ -47,7 +47,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       variant: ${{ steps.version.outputs.variant }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -87,6 +87,8 @@ jobs:
 
   rootfs:
     needs: version
+    permissions:
+      contents: write
     uses: ./.github/workflows/rootfs.yml
     with:
       version: ${{ needs.version.outputs.version }}
@@ -103,7 +105,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       VARIANT: ${{ needs.version.outputs.variant }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -182,7 +184,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/dev-signing.key"
 
       - name: Upload the bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wallview-bundle
           path: |
@@ -202,7 +204,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

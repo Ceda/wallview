@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CLAIM_WAIT: Duration = Duration::from_secs(1);
 
@@ -10,6 +10,7 @@ struct State {
     media_open: bool,
     outputs: u32,
     waiting: u32,
+    last_sound: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -80,6 +81,11 @@ impl Speaker {
         self.state.lock().unwrap().voice > 0
     }
 
+    pub fn sounding_within(&self, now: Instant, after: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        state.media_open || state.outputs > 0 || state.last_sound.is_some_and(|last| now.saturating_duration_since(last) < after)
+    }
+
     pub fn open_media(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.voice > 0 {
@@ -90,7 +96,12 @@ impl Speaker {
     }
 
     pub fn close_media(&self) {
-        self.state.lock().unwrap().media_open = false;
+        let mut state = self.state.lock().unwrap();
+        if state.media_open {
+            state.last_sound = Some(Instant::now());
+        }
+        state.media_open = false;
+        drop(state);
         self.released.notify_all();
     }
 }
@@ -107,6 +118,7 @@ impl Drop for Claim {
         state.voice = state.voice.saturating_sub(1);
         if self.output {
             state.outputs = state.outputs.saturating_sub(1);
+            state.last_sound = Some(Instant::now());
             drop(state);
             self.speaker.released.notify_all();
         }
@@ -126,6 +138,29 @@ mod tests {
         assert!(speaker.tuned());
         speaker.set_tuned(false);
         assert!(!speaker.tuned());
+    }
+
+    #[test]
+    fn the_speaker_sounds_while_media_or_a_voice_sound_plays_and_shortly_after() {
+        let speaker = Arc::new(Speaker::default());
+        let after = Duration::from_millis(500);
+        assert!(!speaker.sounding_within(Instant::now(), after));
+        let hold = speaker.hold();
+        assert!(!speaker.sounding_within(Instant::now(), after));
+        drop(hold);
+        assert!(!speaker.sounding_within(Instant::now(), after));
+        let claim = speaker.claim();
+        assert!(speaker.sounding_within(Instant::now(), after));
+        drop(claim);
+        let released = Instant::now();
+        assert!(speaker.sounding_within(released, after));
+        assert!(!speaker.sounding_within(released + Duration::from_secs(1), after));
+        assert!(speaker.open_media());
+        assert!(speaker.sounding_within(released + Duration::from_secs(1), after));
+        speaker.close_media();
+        let closed = Instant::now();
+        assert!(speaker.sounding_within(closed, after));
+        assert!(!speaker.sounding_within(closed + Duration::from_secs(1), after));
     }
 
     #[test]

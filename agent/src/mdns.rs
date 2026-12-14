@@ -10,6 +10,7 @@ pub fn daemon() -> Option<&'static ServiceDaemon> {
         .get_or_init(|| {
             let daemon = ServiceDaemon::new().map_err(|error| crate::log_warning!("mdns: {error}")).ok()?;
             let _ = daemon.disable_interface(IfKind::Name("usb0".into()));
+            let _ = daemon.disable_interface(IfKind::IPv6);
             if let Err(error) = daemon.set_service_name_len_max(SERVICE_NAME_LEN_MAX) {
                 crate::log_warning!("mdns: {error}");
             }

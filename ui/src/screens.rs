@@ -7,27 +7,32 @@ use crate::facts::{Facts, Network, Signal};
 use crate::paint::{rgb, rgba, Background, Canvas, Frame, Glow, Icon};
 use crate::strings::Strings;
 use crate::text::{plain, runtime, runtime_spans, spans, Align, Span, Style, Weight};
+use crate::voice::Overlay;
+use crate::voice_screen;
 
 const SEPARATOR: &str = " · ";
-const SURFACE: u32 = 0x0F172A;
-const ELEVATED: u32 = 0x1E293B;
+pub(crate) const SURFACE: u32 = 0x0F172A;
+pub(crate) const ELEVATED: u32 = 0x1E293B;
 const BORDER: u32 = 0x2E3A4D;
-const TEXT: u32 = 0xF8FAFC;
-const TEXT_2: u32 = 0xA3B1C6;
+pub(crate) const TEXT: u32 = 0xF8FAFC;
+pub(crate) const TEXT_2: u32 = 0xA3B1C6;
 const TEXT_3: u32 = 0x8291A7;
 const PRIMARY: u32 = 0x0A84FF;
 const PRIMARY_LIGHT: u32 = 0x5AC8FF;
-const ACCENT: u32 = 0x22D3EE;
+pub(crate) const ACCENT: u32 = 0x22D3EE;
 const SUCCESS: u32 = 0x22C55E;
-const WARNING: u32 = 0xF59E0B;
+pub(crate) const WARNING: u32 = 0xF59E0B;
 const WARNING_TEXT: u32 = 0xFBBF24;
 const STEP_RING: u32 = 0x3A475B;
-const WIDTH: f32 = 320.0;
+const NIGHT_BACKGROUND: u32 = 0x000000;
+const NIGHT_TEXT_AMBIENT: u32 = 0x69788F;
+const NIGHT_ICON: u32 = 0x6B7588;
+pub(crate) const WIDTH: f32 = 320.0;
 const BESIDE_INFO_WIDTH: f32 = 264.0;
 const INFO_ZONE: f32 = 276.0;
 const VALUE_BREAKS: &[char] = &[':', '.', '+'];
 
-const BACKGROUND: Background = Background {
+pub(crate) const BACKGROUND: Background = Background {
     base: [(0.0, 0x0D1526), (0.6, 0x0F172A), (1.0, 0x0E1830)],
     glows: [
         Glow { centre: (0.08, 1.08), radii: (0.8125, 0.625), color: 0x0A84FF, alpha: 0.3, fade_at: 0.7 },
@@ -43,9 +48,21 @@ const CLOCK_WEIGHT: Weight = Weight::Light;
 const DATE_TOP: f32 = 94.0;
 const DATE_SIZE: f32 = 16.0;
 
+pub const SHIFT_EVERY_MINUTES: u32 = 2;
+const SAVER_EDGE: f32 = 34.0;
+const SAVER_DATE_TOP: f32 = 27.0;
+const SAVER_DATE_SIZE: f32 = 16.0;
+const SAVER_DATE_LINE: f32 = 20.0;
+const SAVER_DATE_TRACKING: f32 = 1.0;
+const SAVER_DIGITS_SIZE: f32 = 150.0;
+const SAVER_DIGITS_TRACKING: f32 = -6.0;
+const SAVER_HOUR_TOP: f32 = 40.0;
+const SAVER_MINUTE_TOP: f32 = 160.0;
+
 const INFO: Icon = Icon(&["circle 12 12 9.5", "M12 11v5.5", "M12 7.5h.01"]);
 const CLOSE: Icon = Icon(&["M18 6L6 18M6 6l12 12"]);
-const ALERT: Icon = Icon(&["M10.3 3.9L2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4M12 17h.01"]);
+pub(crate) const ALERT: Icon =
+    Icon(&["M10.3 3.9L2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4M12 17h.01"]);
 const HOME_OFF: Icon = Icon(&["M3 10.5L12 3l9 7.5", "M5 9v11h14V9", "M2 2l20 20"]);
 const WIFI_OFF: Icon = Icon(&[
     "M12 20h.01",
@@ -82,6 +99,8 @@ pub enum Kind {
     Info,
     SignedOut { help: bool },
     DashboardProblem,
+    Clock { night: bool },
+    Voice,
 }
 
 pub struct View<'a> {
@@ -89,6 +108,7 @@ pub struct View<'a> {
     pub facts: &'a Facts,
     pub strings: &'static Strings,
     pub time: Option<LocalTime>,
+    pub overlay: &'a Overlay,
 }
 
 pub fn background() -> Color {
@@ -103,15 +123,18 @@ pub fn draw(canvas: &mut Canvas, view: &View) {
         Kind::Info => info(canvas, view),
         Kind::SignedOut { help } => signed_out(canvas, view, help),
         Kind::DashboardProblem => dashboard_problem(canvas, view),
+        Kind::Clock { night } => screensaver(canvas, view, night),
+        Kind::Voice => voice_screen::draw(canvas, view),
     }
 }
 
 #[cfg(target_os = "linux")]
 pub fn prepare() {
     dashboard_background();
+    voice_screen::prepare();
 }
 
-fn dashboard_background() -> &'static Pixmap {
+pub(crate) fn dashboard_background() -> &'static Pixmap {
     static PICTURE: OnceLock<Pixmap> = OnceLock::new();
     PICTURE.get_or_init(|| BACKGROUND.render())
 }
@@ -245,13 +268,65 @@ fn status_line(canvas: &mut Canvas, icon: &Icon, text: &[Span]) {
 
 fn clock(canvas: &mut Canvas, view: &View, time: LocalTime) {
     let strings = view.strings;
-    let clock = format!("{}:{:02}", time.hour, time.minute);
+    let (hour, minute) = clock_digits(time);
+    let clock = format!("{hour}:{minute}");
     let style = Style::new(CLOCK_WEIGHT, CLOCK_SIZE, CLOCK_SIZE).tabular(CLOCK_TRACKING).align(Align::Centre);
     canvas.text(&plain(&clock), style, Frame::new(-CLOCK_TRACKING / 2.0, CLOCK_TOP, WIDTH, 1), colors(TEXT));
     let day = time.day.to_string();
     let date = spans(strings.date, &[("weekday", strings.weekdays[time.weekday]), ("day", &day), ("month", strings.months[time.month])]);
     let style = Style::new(Weight::Regular, DATE_SIZE, 19.0).tabular(0.0).align(Align::Centre);
     canvas.text(&date, style, Frame::new(12.0, DATE_TOP, 296.0, 1), colors(TEXT_2));
+}
+
+pub fn pixel_shift(time: LocalTime) -> (i32, i32) {
+    let step = ((time.hour * 60 + time.minute) / SHIFT_EVERY_MINUTES % 16) as i32;
+    let along = step % 4;
+    match step / 4 {
+        0 => (along - 2, -2),
+        1 => (2, along - 2),
+        2 => (2 - along, 2),
+        _ => (-2, 2 - along),
+    }
+}
+
+pub fn clock_digits(time: LocalTime) -> (String, String) {
+    (time.hour.to_string(), format!("{:02}", time.minute))
+}
+
+fn screensaver(canvas: &mut Canvas, view: &View, night: bool) {
+    let Some(time) = view.time else {
+        return;
+    };
+    let strings = view.strings;
+    let (hour_color, minute_color, date_color) = if night {
+        canvas.pixmap.fill(rgb(NIGHT_BACKGROUND));
+        (NIGHT_ICON, NIGHT_TEXT_AMBIENT, NIGHT_TEXT_AMBIENT)
+    } else {
+        canvas.cover(dashboard_background());
+        (PRIMARY_LIGHT, TEXT, TEXT_2)
+    };
+    let (x, y) = pixel_shift(time);
+    canvas.shift(x, y);
+    let day = time.day.to_string();
+    let date: Vec<Span> =
+        spans(strings.date, &[("weekday", strings.weekdays[time.weekday]), ("day", &day), ("month", strings.months[time.month])])
+            .into_iter()
+            .map(|span| Span { text: span.text.to_uppercase(), ..span })
+            .collect();
+    let style = Style::new(Weight::Medium, SAVER_DATE_SIZE, SAVER_DATE_LINE).tabular(SAVER_DATE_TRACKING);
+    let date_text: String = date.iter().map(|span| span.text.as_str()).collect();
+    let left = SAVER_EDGE - canvas.ink(&date_text, &style).0;
+    let frame = Frame::new(left, SAVER_DATE_TOP, WIDTH - SAVER_EDGE - left, 1);
+    canvas.text(&date, style, frame, (rgb(date_color), rgb(date_color)));
+    let (hour, minute) = clock_digits(time);
+    let hour = format!("{hour:0>2}");
+    let style = Style::new(Weight::SemiBold, SAVER_DIGITS_SIZE, SAVER_DIGITS_SIZE).tabular(SAVER_DIGITS_TRACKING);
+    let left = SAVER_EDGE - canvas.ink(&hour, &style).0;
+    canvas.text(&plain(&hour), style, Frame::new(left, SAVER_HOUR_TOP, WIDTH, 1), (rgb(hour_color), rgb(hour_color)));
+    let left = WIDTH - SAVER_EDGE - canvas.ink("00", &style).1;
+    canvas.text(&plain(&minute), style, Frame::new(left, SAVER_MINUTE_TOP, WIDTH, 1), (rgb(minute_color), rgb(minute_color)));
+    canvas.shift(0, 0);
+    voice_screen::badge_over_clock(canvas, view.overlay, night);
 }
 
 fn beside_info_button(content_width: f32) -> (f32, f32) {
@@ -500,7 +575,12 @@ fn active_card(canvas: &mut Canvas, view: &View, active: usize, top: f32) -> f32
     if active == 0 {
         y += 7.0;
         canvas.icon(&INFO, left, y, 17.0, rgb(WARNING_TEXT), 2.0);
-        canvas.text(&plain(strings.wifi_note), note_style, Frame::new(left + 23.0, y, width - 23.0, 1), colors(WARNING_TEXT));
+        canvas.text(
+            &spans(strings.wifi_note, &[("band", &strings.decimal(2.4, 1))]),
+            note_style,
+            Frame::new(left + 23.0, y, width - 23.0, 1),
+            colors(WARNING_TEXT),
+        );
     }
     top + height
 }
@@ -583,11 +663,43 @@ fn in_range(canvas: &mut Canvas, view: &View, top: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strings::ENGLISH;
+    use crate::strings::Language;
+
+    fn at(hour: u32, minute: u32) -> LocalTime {
+        LocalTime { hour, minute, weekday: 4, day: 11, month: 11 }
+    }
+
+    #[test]
+    fn the_pixel_shift_walks_a_four_pixel_square_one_pixel_at_a_time() {
+        let day: Vec<(i32, i32)> = (0..24 * 60).map(|minute| pixel_shift(at(minute / 60, minute % 60))).collect();
+        for (minute, shift) in day.iter().enumerate() {
+            assert!(shift.0.abs() <= 2 && shift.1.abs() <= 2, "{minute}: {shift:?}");
+            let next = day[(minute + 1) % day.len()];
+            let moved = (next.0 - shift.0).abs() + (next.1 - shift.1).abs();
+            match (minute + 1) % SHIFT_EVERY_MINUTES as usize {
+                0 => assert_eq!(moved, 1, "{minute}: {shift:?} to {next:?}"),
+                _ => assert_eq!(moved, 0, "{minute}: {shift:?} to {next:?}"),
+            }
+        }
+        let mut cycle: Vec<(i32, i32)> = day.iter().step_by(SHIFT_EVERY_MINUTES as usize).take(16).copied().collect();
+        cycle.sort();
+        cycle.dedup();
+        assert_eq!(cycle.len(), 16);
+        assert_eq!(pixel_shift(at(9, 0)), pixel_shift(at(9, 32)));
+    }
+
+    #[test]
+    fn both_clocks_use_twenty_four_hours() {
+        let digits = |hour, minute| clock_digits(at(hour, minute));
+        assert_eq!(digits(21, 43), ("21".to_string(), "43".to_string()));
+        assert_eq!(digits(9, 5), ("9".to_string(), "05".to_string()));
+        assert_eq!(digits(0, 0), ("0".to_string(), "00".to_string()));
+        assert_eq!(digits(12, 30), ("12".to_string(), "30".to_string()));
+    }
 
     #[test]
     fn the_dashboard_problem_names_the_first_reason_that_applies() {
-        let strings = &ENGLISH;
+        let strings = Language::ENGLISH.strings();
         let error = Facts { browser_page: Some("error".into()), home_assistant_connected: true, ..Facts::default() };
         let reason = |facts: &Facts| dashboard_problem_reason(facts, strings);
         assert_eq!(reason(&error), strings.dashboard_problem_page);
@@ -723,6 +835,9 @@ mod tests {
             ("/color/warning", WARNING),
             ("/color/warning-text", WARNING_TEXT),
             ("/color/step-ring", STEP_RING),
+            ("/night/background", NIGHT_BACKGROUND),
+            ("/night/text-ambient", NIGHT_TEXT_AMBIENT),
+            ("/night/icon", NIGHT_ICON),
         ];
         for (pointer, color) in colors {
             assert_eq!(hex(token_color(&tokens, pointer)), hex(color), "{pointer}");

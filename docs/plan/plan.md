@@ -268,7 +268,7 @@ Goal: HA discovers and adds the panel as an ESPHome device by itself; no MQTT br
 | Proximity | binary sensor | IR, range from a few to tens of cm, detects a hand, not a person in the room |
 | Backlight | light with brightness | |
 | Display | switch | |
-| Screensaver | switch + mode select (photos, clock, black) + delay | see phase 4 |
+| Screensaver | mode select (Off, Black, Clock) + delay + Wake on presence switch | photos stay in the dashboard; see phase 4 and [panel-ui.md](../panel-ui.md#display-off-screensaver-and-night) |
 | Displayed dashboard | select / text | central management of multiple panels |
 | Reload dashboard | button | page reload, instant |
 | Restart kiosk | button | restart Cog, frees memory, a few seconds |
@@ -438,6 +438,7 @@ Goal: the panel in the wall updates itself for years, safely and without removal
 - [ ] Browser memory leak: restarts controlled from HA + local safety net
 - [ ] Heat in the box: stop rendering with the display off, CPU temperature to HA
 - [ ] Hardware watchdog
+- [ ] Clean up the eMMC: remove the Android leftovers WallView no longer uses (`boot`, `kernel`, `resource`, `oem`; the Bluetooth firmware moved out of `vendor` first: since #305 a boot without a valid copy in `/data/wallview/bluetooth/` copies it from `vendor`; the clean-up must check that copy (and make it if missing) before removing `vendor`, keep it through the repartition and decide where a second copy lives, see `docs/wallview-os.md` "Bluetooth firmware") and give the free space, mainly `userdata`, to `/data`; once the open boot chain no longer needs the vendor U-Boot's fallback, as one repartition with a tested way back (Jakub, 2026-12-11)
 
 ### Real limits over 10+ years
 

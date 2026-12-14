@@ -150,6 +150,10 @@ impl WakeWord {
         f32::from(self.smoother.cutoff) / 255.0
     }
 
+    pub fn set_cutoff(&mut self, cutoff: u8) {
+        self.smoother.cutoff = cutoff;
+    }
+
     fn reset(&mut self) {
         self.model.reset();
         self.model.input_mut().fill(0);
@@ -201,6 +205,14 @@ impl Detector {
 
     pub fn words(&self) -> &[WakeWord] {
         &self.words
+    }
+
+    pub fn set_cutoffs(&mut self, cutoff: impl Fn(&str) -> Option<u8>) {
+        for word in &mut self.words {
+            if let Some(cutoff) = cutoff(&word.id) {
+                word.set_cutoff(cutoff);
+            }
+        }
     }
 
     pub fn take_highest(&mut self) -> Vec<f32> {

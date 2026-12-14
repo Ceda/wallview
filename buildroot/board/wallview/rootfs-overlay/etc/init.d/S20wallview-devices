@@ -7,5 +7,5 @@ amixer -q -c Pro sset "Mic Boost" 0 2>/dev/null
 for sensor in /sys/bus/iio/devices/iio:device*; do
 	[ "$(cat "$sensor/name" 2>/dev/null)" = stk3310 ] || continue
 	echo 0.1 > "$sensor/in_illuminance_scale"
-	echo 0.189440 > "$sensor/in_illuminance_integration_time"
+	echo 0.001480 > "$sensor/in_illuminance_integration_time"
 done

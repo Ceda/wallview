@@ -1,11 +1,14 @@
 mod api;
+mod backlight_sign;
 mod bluetooth;
 mod brightness;
 mod browser_allowed;
 mod browser_grant;
 mod clock;
+mod control_centre;
 mod command;
 mod config;
+mod dark_room;
 mod device;
 mod diagnostics;
 mod discovery;
@@ -15,6 +18,7 @@ mod improv;
 mod incidents;
 mod kiosk;
 mod kiosk_browser;
+mod language;
 mod log;
 mod mdns;
 mod media;
@@ -22,8 +26,12 @@ mod mqtt;
 mod mqtt_discovery;
 mod os_release;
 mod presence;
+mod push;
 mod radio;
 mod redact;
+mod screensaver;
+mod settings;
+mod sound;
 mod storage;
 mod tokens;
 mod ui;
@@ -65,6 +73,9 @@ fn main() {
     if arguments.get(1).map(String::as_str) == Some("redact") {
         std::process::exit(redact::cli());
     }
+    if arguments.get(1).map(String::as_str) == Some("radio-check") {
+        std::process::exit(radio::check_command(&arguments[2..]));
+    }
     let device = Device::detect();
     device.voice.apply_volume();
     device.media.speaker().set_tuned(device.voice.speaker_tuning());
@@ -73,6 +84,10 @@ fn main() {
         storage::remove_leftovers();
     }
     thread::spawn(browser_grant::run);
+    device.screensaver.resume_after_the_clock(&device);
+    if storage::ready() && device.language.enforce() {
+        device.restart_kiosk();
+    }
 
     if Path::new(MQTT_CONFIG).exists() {
         match Config::load(MQTT_CONFIG) {
@@ -90,6 +105,10 @@ fn main() {
     thread::spawn(move || brightness::run(brightness_device));
     let presence_device = device.clone();
     thread::spawn(move || presence::run(presence_device));
+    let dark_room_device = device.clone();
+    thread::spawn(move || dark_room::run(dark_room_device));
+    let screensaver_device = device.clone();
+    thread::spawn(move || screensaver::run(screensaver_device));
     start_improv_when_needed(device.clone());
     let update = device.update.clone();
     thread::spawn(move || update::run(update));

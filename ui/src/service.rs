@@ -7,11 +7,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::facts::{Facts, Tracker};
-use crate::screen::{self, Screen};
+use crate::fade::{Hide, Show};
+use crate::indicator::{Contents, Indicator};
+use crate::motion::Source;
+use crate::screen::{self, Screen, Sleep};
 use crate::screens::{Kind, View};
+use crate::stage::Stage;
 use crate::strings::Language;
 use crate::text::Fonts;
+use crate::touch::{Action, Contact, Tap, Touches};
+use crate::voice::{Message, Overlay, Voice};
+use crate::voice_render::BUFFER_BYTES;
 use crate::wayland::{copy_pixmap, Event, Presenter};
+use crate::Surface;
 
 const MAX_LINE: usize = 64 * 1024;
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
@@ -20,6 +28,11 @@ const TICK: Duration = Duration::from_secs(1);
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const HEARTBEAT_MIN: Duration = Duration::from_secs(1);
 const AGENT_SILENCE: Duration = Duration::from_secs(60);
+const MINUTE_LATE: Duration = Duration::from_millis(20);
+const AGENT_STALL: Duration = Duration::from_secs(5);
+const STUCK_TOUCH: Duration = Duration::from_secs(5);
+const OWN_WAKE: Duration = Duration::from_secs(2);
+const AFTER_LIFT: Duration = Duration::from_millis(250);
 
 pub struct Options {
     pub fonts: PathBuf,
@@ -36,14 +49,108 @@ struct Agent {
     path: PathBuf,
     stream: Option<UnixStream>,
     buffer: Vec<u8>,
+    outgoing: Vec<u8>,
+    reported: Option<Screen>,
+    stated: bool,
+    stalled_since: Option<Instant>,
     next_attempt: Instant,
     delay: Duration,
     failed_once: bool,
+    generation: u64,
+}
+
+pub fn levels_message(on: bool) -> String {
+    serde_json::json!({"type": "voice_levels", "on": on}).to_string()
+}
+
+fn picture_of(wanted: Option<&Drawn>, mut render: impl FnMut(Kind, &Overlay) -> tiny_skia::Pixmap) -> Option<Vec<u8>> {
+    match wanted? {
+        Drawn::Frame(kind, _, _, overlay) => {
+            let mut bytes = vec![0; BUFFER_BYTES];
+            copy_pixmap(&render(*kind, overlay), 255, &mut bytes);
+            Some(bytes)
+        }
+        Drawn::Black => Some([0, 0, 0, 255].repeat(BUFFER_BYTES / 4)),
+    }
+}
+
+pub fn screen_message(screen: Screen) -> String {
+    serde_json::json!({"type": "screen", "name": screen.name()}).to_string()
+}
+
+pub fn stop_message(run: u64) -> String {
+    serde_json::json!({"type": "voice_stop", "run": run}).to_string()
+}
+
+pub fn wake_message() -> String {
+    serde_json::json!({"type": "wake"}).to_string()
 }
 
 impl Agent {
     fn new(path: PathBuf, now: Instant) -> Agent {
-        Agent { path, stream: None, buffer: Vec::new(), next_attempt: now, delay: RECONNECT_FIRST, failed_once: false }
+        Agent {
+            path,
+            stream: None,
+            buffer: Vec::new(),
+            outgoing: Vec::new(),
+            reported: None,
+            stated: false,
+            stalled_since: None,
+            next_attempt: now,
+            delay: RECONNECT_FIRST,
+            failed_once: false,
+            generation: 0,
+        }
+    }
+
+    fn report(&mut self, screen: Screen, now: Instant) {
+        if self.stream.is_some() && self.stated && self.reported != Some(screen) {
+            self.reported = Some(screen);
+            self.send(&screen_message(screen), now);
+        }
+    }
+
+    fn send(&mut self, line: &str, now: Instant) -> bool {
+        if self.stream.is_none() {
+            return false;
+        }
+        self.outgoing.extend_from_slice(line.as_bytes());
+        self.outgoing.push(b'\n');
+        self.flush(now);
+        self.stream.is_some()
+    }
+
+    fn flush(&mut self, now: Instant) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        let waiting = self.outgoing.len();
+        let problem = loop {
+            if self.outgoing.is_empty() {
+                break None;
+            }
+            match stream.write(&self.outgoing) {
+                Ok(0) => break Some("the agent stopped reading".to_string()),
+                Ok(count) => {
+                    self.outgoing.drain(..count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break Some(error.to_string()),
+            }
+        };
+        if self.outgoing.is_empty() || self.outgoing.len() < waiting {
+            self.stalled_since = None;
+        } else {
+            self.stalled_since.get_or_insert(now);
+        }
+        if let Some(reason) = problem {
+            self.lost(reason, now);
+        } else if self.outgoing.len() > MAX_LINE {
+            self.lost(format!("more than {MAX_LINE} bytes wait to be sent"), now);
+        } else if self.stalled_since.is_some_and(|since| now.saturating_duration_since(since) >= AGENT_STALL) {
+            self.lost(format!("the agent has not read for {} s", AGENT_STALL.as_secs()), now);
+        }
     }
 
     fn connect(&mut self, now: Instant) {
@@ -55,8 +162,13 @@ impl Agent {
                 log(format!("connected to {}", self.path.display()));
                 self.stream = Some(stream);
                 self.buffer.clear();
+                self.outgoing.clear();
+                self.reported = None;
+                self.stated = false;
+                self.stalled_since = None;
                 self.delay = RECONNECT_FIRST;
                 self.failed_once = false;
+                self.generation += 1;
             }
             Err(error) => {
                 if !self.failed_once {
@@ -71,8 +183,13 @@ impl Agent {
 
     fn lost(&mut self, reason: impl std::fmt::Display, now: Instant) {
         log(format!("agent connection lost: {reason}"));
+        self.generation += 1;
         self.stream = None;
         self.buffer.clear();
+        self.outgoing.clear();
+        self.reported = None;
+        self.stated = false;
+        self.stalled_since = None;
         self.next_attempt = now + RECONNECT_FIRST;
         self.delay = RECONNECT_FIRST;
     }
@@ -168,10 +285,196 @@ pub fn heartbeat_text(pid: u32, screen: Screen, wayland: bool, pending: Option<D
     format!("{pid} {} software {} {pending}", screen.name(), u8::from(wayland))
 }
 
-type Shown = (Screen, Kind, Facts, Option<(u32, u32, u32)>);
+#[derive(Clone, PartialEq)]
+enum Drawn {
+    Frame(Kind, Box<Facts>, Option<(u32, u32, u32)>, Overlay),
+    Black,
+}
+
+enum Pending {
+    Frame(tiny_skia::Pixmap),
+    Black,
+    Showing(u8),
+    Fading(u8),
+}
+
+#[derive(Default)]
+struct FadeTiming {
+    steps: u32,
+    longest_step: Duration,
+    presented: u32,
+    last_presented: Option<u64>,
+    longest_gap: u64,
+}
+
+impl FadeTiming {
+    fn stepped(&mut self, took: Duration) {
+        self.steps += 1;
+        self.longest_step = self.longest_step.max(took);
+    }
+
+    fn presented(&mut self, at: u64) {
+        if let Some(last) = self.last_presented {
+            self.longest_gap = self.longest_gap.max(at.saturating_sub(last));
+        }
+        self.last_presented = Some(at);
+        self.presented += 1;
+    }
+
+    fn summary(&self) -> String {
+        let gap = if self.presented > 1 {
+            format!(", the longest gap between presented frames {} ms", self.longest_gap / 1_000_000)
+        } else {
+            String::new()
+        };
+        format!("{} fade steps, the longest {} ms, {} presented{gap}", self.steps, self.longest_step.as_millis(), self.presented)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hiding {
+    hide: Hide,
+    alpha: Option<u8>,
+    own_wake: bool,
+    touching: bool,
+    lifted: Option<Instant>,
+}
+
+impl Hiding {
+    fn guarded(&self, now: Instant) -> bool {
+        if self.own_wake {
+            self.hide.alpha(now).is_some()
+        } else {
+            self.hide.guarding(now)
+        }
+    }
+
+    fn touched(&mut self, held: bool, now: Instant) -> bool {
+        let claimed = !self.own_wake && !held && self.hide.phase(now) == "hold";
+        self.own_wake |= claimed;
+        claimed
+    }
+
+    fn lift_pending(&self, now: Instant) -> Option<Duration> {
+        self.lifted.map(|at| (at + AFTER_LIFT).saturating_duration_since(now)).filter(|left| !left.is_zero())
+    }
+
+    fn next_change(&self, now: Instant) -> Option<Duration> {
+        let hide = self.hide.next_change(now).filter(|_| self.hide.alpha(now).is_some() || self.guarded(now));
+        [hide, self.lift_pending(now)].into_iter().flatten().min()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Uncover {
+    Fade(u8),
+    Wait,
+    Remove,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uncover(
+    hiding: &mut Option<Hiding>,
+    asleep: bool,
+    own_wake: bool,
+    black: bool,
+    from: u8,
+    touching: bool,
+    lifted: Option<Instant>,
+    now: Instant,
+) -> Uncover {
+    if hiding.is_none() && asleep {
+        *hiding = Some(Hiding { hide: Hide::start(now, black, from), alpha: None, own_wake, touching, lifted: None });
+    }
+    let Some(current) = hiding else {
+        return Uncover::Remove;
+    };
+    if !touching {
+        if current.touching {
+            current.lifted = Some(now);
+        }
+        current.lifted = current.lifted.max(lifted);
+    }
+    current.touching = touching;
+    let alpha = match current.hide.alpha(now) {
+        Some(alpha) => alpha,
+        None if touching || current.guarded(now) || current.lift_pending(now).is_some() => 0,
+        None => {
+            *hiding = None;
+            return Uncover::Remove;
+        }
+    };
+    if current.alpha == Some(alpha) {
+        return Uncover::Wait;
+    }
+    current.alpha = Some(alpha);
+    Uncover::Fade(alpha)
+}
+
+fn stuck(held: bool, last_touch: Option<Instant>, now: Instant) -> bool {
+    held && last_touch.is_none_or(|at| now.saturating_duration_since(at) >= STUCK_TOUCH)
+}
+
+fn surface_name(drawn: &Drawn) -> &'static str {
+    match drawn {
+        Drawn::Frame(Kind::Clock { night: false }, ..) => "clock",
+        Drawn::Frame(Kind::Clock { night: true }, ..) => "night clock",
+        Drawn::Frame(Kind::Voice, ..) => "voice",
+        Drawn::Frame(..) => "frame",
+        Drawn::Black => "black",
+    }
+}
+
+struct Shown {
+    screen: Screen,
+    drawn: Drawn,
+}
 
 fn agent_silent(heard: Instant, now: Instant) -> bool {
     now.saturating_duration_since(heard) >= AGENT_SILENCE
+}
+
+fn chosen_screen(stated: Option<Screen>, silent: bool) -> Screen {
+    match stated {
+        Some(screen) if screen.asleep() => screen,
+        _ if silent => Screen::Dashboard,
+        Some(screen) => screen,
+        None => Screen::Boot,
+    }
+}
+
+fn drawn(kind: Kind, facts: &Facts, minute: Option<(u32, u32, u32)>, overlay: &Overlay) -> Drawn {
+    let language_only = || Box::new(Facts { language: facts.language.clone(), ..Facts::default() });
+    match kind {
+        Kind::Clock { .. } => Drawn::Frame(kind, language_only(), minute, overlay.over_clock()),
+        Kind::Voice => Drawn::Frame(kind, language_only(), None, overlay.clone()),
+        _ => Drawn::Frame(kind, Box::new(facts.clone()), minute, Overlay::NONE),
+    }
+}
+
+fn contents_of(drawn: &Drawn) -> Contents {
+    match drawn {
+        Drawn::Frame(Kind::Voice | Kind::Clock { .. }, _, _, overlay) => Contents { speech: overlay.listening_run, badge: overlay.badge },
+        _ => Contents::default(),
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    crate::wayland::now_ns() / 1_000_000
+}
+
+fn show(presenter: &mut Presenter, screen: Screen) -> Result<bool, String> {
+    if presenter.mapped() {
+        return Ok(false);
+    }
+    presenter.map()?;
+    match presenter.configured_size() {
+        Some((width, height)) if (width, height) != (0, 0) && (width, height) != (crate::wayland::WIDTH, crate::wayland::HEIGHT) => {
+            log(format!("screen {} shown, scaled to {width}x{height}", screen.name()))
+        }
+        _ => log(format!("screen {} shown", screen.name())),
+    }
+    Ok(true)
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -184,102 +487,437 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut agent = Agent::new(options.socket.clone(), start);
     let mut heartbeat = Heartbeat { path: options.heartbeat.clone(), written: None };
     let mut tracker = Tracker::default();
+    let mut touches = Touches::default();
+    let mut tap = Tap::default();
+    let mut voice_since = 0;
     let mut facts: Option<Facts> = None;
     let mut shown: Option<Shown> = None;
+    let mut pending: Option<Pending> = None;
     let mut frame: Option<tiny_skia::Pixmap> = None;
+    let mut hiding: Option<Hiding> = None;
+    let mut hidden: Option<Drawn> = None;
+    let mut woke_at: Option<Instant> = None;
+    let mut last_touch: Option<Instant> = None;
+    let mut last_lift: Option<Instant> = None;
+    let mut timing = FadeTiming::default();
+    let mut showing: Option<Show> = None;
+    let mut surface_alpha = 255u8;
     let mut committed_at: Option<Instant> = None;
+    let mut sleep_committed = false;
     let mut heard = start;
     let mut silent = false;
+    let mut voice = Voice::default();
+    let mut indicator = Indicator::default();
+    let mut seen_generation = 0;
+    let mut stage: Option<Stage> = None;
+    let mut left_for: Option<Option<Drawn>> = None;
+    let mut levels_sent = false;
+    let badge = crate::voice_screen::badge_layer(&fonts);
     loop {
         let now = Instant::now();
+        let clock_ms = monotonic_ms();
         agent.connect(now);
+        if agent.generation != seen_generation {
+            seen_generation = agent.generation;
+            voice.reset();
+            indicator.reset();
+            levels_sent = false;
+        }
         if agent.stream.is_some() && facts.is_some() {
             heard = now;
         }
         if agent_silent(heard, now) != silent {
             silent = !silent;
-            log(if silent { "no state from the agent for 60 s, the surface gives way to the browser" } else { "agent state is back" });
+            log(if silent { "no state from the agent for 60 s, the browser shows unless the panel sleeps" } else { "agent state is back" });
         }
         let current = facts.clone().unwrap_or_default();
-        let situation = facts.as_ref().map(|current| tracker.situation(current, now)).unwrap_or_default();
-        let screen = match &facts {
-            _ if silent => Screen::Dashboard,
-            Some(_) => screen::service_screen(&situation),
-            None => Screen::Boot,
-        };
+        let mut situation = facts.as_ref().map(|current| tracker.situation(current, now)).unwrap_or_default();
+        let overlay = voice.overlay(clock_ms);
+        situation.voice = voice.shows(clock_ms);
+        indicator.want(Contents { speech: overlay.listening_run, badge: overlay.badge });
+        if indicator.retry(clock_ms) {
+            shown = None;
+        }
+        let screen = chosen_screen(facts.as_ref().map(|_| screen::service_screen(&situation)), silent);
+        agent.report(screen, now);
         let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(crate::local_time);
         let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
-        match crate::kind(screen, &situation) {
-            Some(kind) => {
-                if !presenter.mapped() {
-                    presenter.map()?;
-                    shown = None;
-                    match presenter.configured_size() {
-                        Some((width, height))
-                            if (width, height) != (0, 0) && (width, height) != (crate::wayland::WIDTH, crate::wayland::HEIGHT) =>
-                        {
-                            log(format!("screen {} shown, scaled to {width}x{height}", screen.name()))
+        let wanted = match crate::surface(screen, &situation, time, current.dark_room) {
+            Surface::Frame(kind) => Some(drawn(kind, &current, minute, &overlay)),
+            Surface::Black => Some(Drawn::Black),
+            Surface::Nothing => None,
+        };
+        let strings = current.language(options.language).strings();
+        match (&wanted, stage.as_mut()) {
+            (Some(drawn @ Drawn::Frame(Kind::Voice, _, _, voiced)), active) if voiced.look.is_some() => {
+                let label = || crate::voice_screen::layer(&fonts, voiced, strings);
+                match active {
+                    Some(active) => {
+                        if active.resumes() {
+                            voice_since = clock_ms;
                         }
-                        _ => log(format!("screen {} shown", screen.name())),
+                        if active.resumes() || active.overlay() != voiced {
+                            active.show(voiced.clone(), label(), clock_ms);
+                        }
+                    }
+                    None => {
+                        let under = presenter.snapshot();
+                        show(&mut presenter, screen)?;
+                        stage = Stage::enter(voiced.clone(), label(), under, clock_ms, clock_ms);
+                        voice_since = clock_ms;
+                        log(format!("screen {}: voice", screen.name()));
+                        pending = None;
+                        showing = None;
+                        hiding = None;
+                        hidden = None;
+                        frame = None;
+                        sleep_committed = false;
+                        surface_alpha = 255;
                     }
                 }
-                let same = shown.as_ref().is_some_and(|(_, kind_shown, facts_shown, minute_shown)| {
-                    *kind_shown == kind && *facts_shown == current && *minute_shown == minute
+                left_for = None;
+                shown = Some(Shown { screen, drawn: drawn.clone() });
+            }
+            (_, Some(active)) if left_for.as_ref() != Some(&wanted) => {
+                let under = picture_of(wanted.as_ref(), |kind, overlay| {
+                    crate::draw(&fonts, &View { kind, facts: &current, strings, time, overlay }).0
                 });
-                if !same {
-                    if shown.as_ref().is_some_and(|(screen_shown, ..)| *screen_shown != screen) {
-                        log(format!("screen {}", screen.name()));
+                active.leave(under, clock_ms);
+                left_for = Some(wanted.clone());
+            }
+            _ => {}
+        }
+        if let Some(active) = stage.as_mut() {
+            active.set_badge(overlay.badge.and(badge.as_ref()));
+        }
+        if stage.as_ref().is_some_and(|active| active.gone(clock_ms)) {
+            if let Some(done) = stage.take() {
+                log(format!("screen {}, the voice screen left after {}", screen.name(), done.summary()));
+            }
+            left_for = None;
+            shown = None;
+            if wanted.is_none() {
+                presenter.unmap()?;
+                committed_at = None;
+                touches = Touches::default();
+            }
+        }
+        let levels_wanted = stage.as_ref().is_some_and(|active| !active.leaving());
+        if levels_wanted != levels_sent && agent.send(&levels_message(levels_wanted), now) {
+            levels_sent = levels_wanted;
+        }
+        match wanted {
+            _ if stage.is_some() => {}
+            Some(wanted) => {
+                let mapped_now = show(&mut presenter, screen)?;
+                if mapped_now {
+                    shown = None;
+                }
+                let mut resumed_at = None;
+                if let Some(stopped) = hiding.take() {
+                    log(format!("screen {}, the hide stops in the {}", screen.name(), stopped.hide.phase(now)));
+                    shown = None;
+                    resumed_at = Some(surface_alpha);
+                    if let (Some(drawn), Some(pixmap)) = (hidden.take(), &frame) {
+                        if drawn == wanted {
+                            pending = Some(Pending::Frame(pixmap.clone()));
+                            shown = Some(Shown { screen, drawn });
+                        }
                     }
-                    let view = View { kind, facts: &current, strings: options.language.strings(), time };
-                    frame = Some(crate::draw(&fonts, &view).0);
-                    shown = Some((screen, kind, current.clone(), minute));
+                }
+                if shown.as_ref().is_none_or(|shown| shown.drawn != wanted) {
+                    let before = shown.as_ref().map(|shown| (shown.screen, surface_name(&shown.drawn)));
+                    if before != Some((screen, surface_name(&wanted))) {
+                        log(format!("screen {}: {}", screen.name(), surface_name(&wanted)));
+                    }
+                    pending = Some(match &wanted {
+                        Drawn::Frame(kind, _, _, drawn_overlay) => {
+                            let view = View { kind: *kind, facts: &current, strings, time, overlay: drawn_overlay };
+                            Pending::Frame(crate::draw(&fonts, &view).0)
+                        }
+                        Drawn::Black => Pending::Black,
+                    });
+                    shown = Some(Shown { screen, drawn: wanted.clone() });
+                }
+                let clock = matches!(wanted, Drawn::Frame(Kind::Clock { .. }, ..));
+                if !clock && showing.take().is_some() {
+                    log(format!("screen {}, the clock's fade-in stops", screen.name()));
+                }
+                let from = if mapped_now { Some(0) } else { resumed_at.filter(|alpha| *alpha < 255) };
+                if let (true, None, Some(from)) = (clock, showing, from) {
+                    showing = Some(Show::start(now, from));
+                    timing = FadeTiming::default();
+                    log(format!("screen {}, the clock fades in from {from}", screen.name()));
+                }
+                if let Some(current) = showing {
+                    if let Some(Pending::Frame(pixmap)) = pending.take() {
+                        frame = Some(pixmap);
+                    }
+                    match (current.alpha(now), &frame) {
+                        (Some(alpha), Some(_)) => {
+                            if alpha != surface_alpha || !sleep_committed {
+                                pending = Some(Pending::Showing(alpha));
+                            }
+                        }
+                        (_, Some(pixmap)) => {
+                            showing = None;
+                            pending = Some(Pending::Frame(pixmap.clone()));
+                            log(format!("screen {}, the clock faded in after {}", screen.name(), timing.summary()));
+                        }
+                        (_, None) => showing = None,
+                    }
+                }
+            }
+            None if presenter.mapped() => {
+                let unseen = hiding.is_none() && !sleep_committed && shown.as_ref().is_some_and(|shown| shown.screen.asleep());
+                if unseen {
+                    log(format!("screen {}, the sleep surface was never committed and goes at once", screen.name()));
+                }
+                let asleep = shown.as_ref().is_some_and(|shown| shown.screen.asleep()) && sleep_committed;
+                let own_wake = woke_at.is_some_and(|at| now.saturating_duration_since(at) < OWN_WAKE);
+                if hiding.is_none() && asleep {
+                    match pending.take() {
+                        Some(Pending::Frame(pixmap)) if showing.is_none() => frame = Some(pixmap),
+                        Some(Pending::Black) => frame = None,
+                        _ => {}
+                    }
+                    if showing.take().is_some() {
+                        log(format!("screen {}, the clock's fade-in stops at {surface_alpha}", screen.name()));
+                    }
+                    hidden = shown.take().map(|shown| shown.drawn);
+                    woke_at = None;
+                    timing = FadeTiming::default();
+                    let fading = if frame.is_some() { "the clock" } else { "black" };
+                    let wake = if own_wake { "its own touch" } else { "the agent" };
+                    log(format!("screen {}, the surface uncovers the browser and fades {fading} (woken by {wake})", screen.name()));
+                }
+                shown = None;
+                if hiding.is_some() && stuck(touches.held(), last_touch, now) {
+                    log("a touch had no event for 5 s and is forgotten");
+                    touches = Touches::default();
+                }
+                match uncover(&mut hiding, asleep, own_wake, frame.is_none(), surface_alpha, touches.held(), last_lift, now) {
+                    Uncover::Fade(alpha) => pending = Some(Pending::Fading(alpha)),
+                    Uncover::Wait => {}
+                    Uncover::Remove => {
+                        presenter.unmap()?;
+                        sleep_committed = false;
+                        let steps = if timing.steps > 0 { format!(" after {}", timing.summary()) } else { String::new() };
+                        log(format!("screen {}, surface removed{steps}", screen.name()));
+                        pending = None;
+                        committed_at = None;
+                        frame = None;
+                        hidden = None;
+                        touches = Touches::default();
+                    }
                 }
             }
             None => {
-                if presenter.mapped() {
-                    presenter.unmap()?;
-                    log(format!("screen {}, surface removed", screen.name()));
-                }
                 shown = None;
-                frame = None;
+                pending = None;
                 committed_at = None;
+                showing = None;
             }
         }
-        if let Some(pixmap) = &frame {
+        if let Some(next) = pending.take() {
             if presenter.has_feedback() {
                 committed_at.get_or_insert(now);
             }
-            if presenter.present(|target| copy_pixmap(pixmap, target), true)? {
-                frame = None;
+            let started = Instant::now();
+            let presented = match &next {
+                Pending::Frame(pixmap) => presenter.present(|target| copy_pixmap(pixmap, 255, target), true)?,
+                Pending::Black => presenter.present_solid(255, true)?,
+                Pending::Showing(alpha) => match &frame {
+                    Some(pixmap) => presenter.present(|target| copy_pixmap(pixmap, *alpha, target), false)?,
+                    None => false,
+                },
+                Pending::Fading(0) => presenter.present_solid(0, false)?,
+                Pending::Fading(alpha) => match &frame {
+                    Some(pixmap) => presenter.present(|target| copy_pixmap(pixmap, *alpha, target), false)?,
+                    None => presenter.present_solid(*alpha, false)?,
+                },
+            };
+            match next {
+                next if !presented => pending = Some(next),
+                Pending::Frame(pixmap) => {
+                    let contents = shown.as_ref().map(|shown| contents_of(&shown.drawn)).unwrap_or_default();
+                    indicator.committed(presenter.serial(), contents, monotonic_ms());
+                    frame = (screen.asleep() || hiding.is_some()).then_some(pixmap);
+                    sleep_committed = screen.asleep();
+                    surface_alpha = 255;
+                }
+                Pending::Black => {
+                    frame = None;
+                    sleep_committed = screen.asleep();
+                    surface_alpha = 255;
+                }
+                Pending::Showing(alpha) => {
+                    sleep_committed = screen.asleep();
+                    surface_alpha = alpha;
+                    timing.stepped(started.elapsed());
+                }
+                Pending::Fading(alpha) => {
+                    surface_alpha = alpha;
+                    timing.stepped(started.elapsed());
+                }
             }
         }
+        if let Some(active) = stage.as_mut() {
+            let at = monotonic_ms();
+            if active.due(at) {
+                let contents = Contents { speech: active.overlay().listening_run, badge: active.confirms(overlay.badge) };
+                let opaque = active.opaque(at);
+                let started = Instant::now();
+                let mut labelled = false;
+                let presented = presenter.present_part(
+                    |index, target| {
+                        let painted = active.paint(index, target, at);
+                        labelled = painted.labelled;
+                        let area = painted.damage;
+                        (area.left as i32, area.top as i32, area.width() as i32, area.height() as i32)
+                    },
+                    opaque,
+                )?;
+                if presented {
+                    active.committed(presenter.serial(), at, started.elapsed());
+                    if presenter.has_feedback() {
+                        committed_at.get_or_insert(now);
+                    }
+                    if labelled {
+                        indicator.committed(presenter.serial(), contents, at);
+                    }
+                }
+            }
+        }
+        agent.flush(now);
         heartbeat.write(now, heartbeat_text(std::process::id(), screen, true, committed_at.map(|at| now.saturating_duration_since(at))));
-        let mut timeout = TICK.min(heartbeat.due(now)).max(Duration::from_millis(10));
+        let tick = if screen.asleep() { crate::until_next_minute() + MINUTE_LATE } else { TICK };
+        let mut timeout = tick.min(heartbeat.due(now)).max(Duration::from_millis(10));
         if let Some(grace) = tracker.next_change(now) {
             timeout = timeout.min(grace + Duration::from_millis(50));
         }
         if agent.stream.is_none() {
             timeout = timeout.min(agent.next_attempt.saturating_duration_since(now));
         }
-        let (events, agent_ready) = presenter.wait_with(timeout, agent.fd())?;
+        if shown.as_ref().is_some_and(|shown| matches!(shown.drawn, Drawn::Frame(Kind::Clock { .. }, ..))) {
+            timeout = timeout.min(crate::until_next_minute() + MINUTE_LATE);
+        }
+        if let Some(change) = hiding.and_then(|current| current.next_change(now)) {
+            timeout = timeout.min(change);
+        }
+        if let Some(change) = showing.and_then(|current| current.next_change(now)) {
+            timeout = timeout.min(change);
+        }
+        if let (Some(_), true, Some(at)) = (hiding, touches.held(), last_touch) {
+            timeout = timeout.min((at + STUCK_TOUCH).saturating_duration_since(now));
+        }
+        if let Some(since) = agent.stalled_since {
+            timeout = timeout.min((since + AGENT_STALL).saturating_duration_since(now));
+        }
+        let after_render = monotonic_ms();
+        if let Some(change) = voice.next_change(after_render) {
+            timeout = timeout.min(change);
+        }
+        if let Some(change) = indicator.next_change(after_render) {
+            timeout = timeout.min(change);
+        }
+        if let Some(active) = &stage {
+            timeout = timeout.min(active.wait(after_render));
+        }
+        let (events, agent_ready) = presenter.wait_with(timeout, agent.fd(), !agent.outgoing.is_empty())?;
         if !clock_checked && presenter.mapped() {
             clock_checked = true;
             if !presenter.clock_monotonic() {
                 log("the presentation clock is not CLOCK_MONOTONIC, presentation times are ignored");
             }
         }
+        let asleep = screen.asleep() && presenter.mapped() && hiding.is_none();
+        let mut woken = false;
+        let mut confirmations = Vec::new();
+        let mut newest_callback: Option<u64> = None;
         for event in events {
             match event {
-                Event::Presented(_) | Event::Discarded => committed_at = None,
+                Event::Presented(at) => {
+                    committed_at = None;
+                    if showing.is_some() || hiding.is_some_and(|current| current.hide.alpha(Instant::now()).is_some()) {
+                        timing.presented(at);
+                    }
+                }
+                Event::Discarded => committed_at = None,
+                Event::Feedback { serial, presented: true } => confirmations.extend(indicator.presented(serial)),
+                Event::Feedback { serial, presented: false } => indicator.discarded(serial, monotonic_ms()),
+                Event::Callback(serial) => {
+                    if let Some(active) = stage.as_mut() {
+                        active.callback(serial);
+                    }
+                    if !presenter.has_feedback() {
+                        newest_callback = newest_callback.max(Some(serial));
+                    }
+                }
                 Event::Closed => log("the compositor asked to close the surface, ignored"),
+                Event::Touch(contact) => {
+                    let now = Instant::now();
+                    if stuck(touches.held(), last_touch, now) {
+                        log("a touch had no event for 5 s and is forgotten");
+                        touches = Touches::default();
+                    }
+                    let held = touches.held();
+                    if matches!(contact, Contact::Down { .. }) && hiding.as_mut().is_some_and(|current| current.touched(held, now)) {
+                        log("a touch during the hold counts as the wake's own touch");
+                    }
+                    last_touch = Some(now);
+                    let shown_since = stage.as_ref().filter(|active| !active.leaving()).map(|_| voice_since);
+                    let at = monotonic_ms();
+                    if tap.handle(contact, !touches.held(), shown_since, at) {
+                        if let Some(run) = voice.tap(at) {
+                            let told = agent.send(&stop_message(run), now);
+                            log(format!("touch on the voice screen, stopping run {run}{}", if told { "" } else { ", no agent to tell" }));
+                        }
+                    }
+                    woken |= touches.handle(contact, asleep) == Some(Action::Wake);
+                    if held && !touches.held() {
+                        last_lift = Some(now);
+                    }
+                }
                 _ => {}
             }
+        }
+        if let Some(serial) = newest_callback {
+            confirmations.extend(indicator.presented(serial));
+        }
+        for line in confirmations {
+            agent.send(&line, Instant::now());
+        }
+        if woken {
+            woke_at = Some(Instant::now());
+            let told = agent.send(&wake_message(), Instant::now());
+            log(format!("touch on screen {}, waking{}", screen.name(), if told { "" } else { ", no agent to tell" }));
         }
         if agent_ready {
             for line in agent.read(Instant::now()) {
                 if let Some(new) = Facts::parse(&line) {
                     facts = Some(new);
+                    agent.stated = true;
                     heard = Instant::now();
+                } else if let Some(message) = Message::parse(&line) {
+                    let awake = facts.as_ref().is_some_and(|facts| facts.sleep == Sleep::None);
+                    match message {
+                        Message::Level { run, microphone, speech, at } => {
+                            if let Some(active) = stage.as_mut().filter(|_| voice.run() == Some(run)) {
+                                for (source, level) in [(Source::Microphone, microphone), (Source::Speech, speech)] {
+                                    if let Some(level) = level {
+                                        active.level(source, level, at);
+                                    }
+                                }
+                            }
+                        }
+                        Message::Filler { run, at, until, levels } => {
+                            if let Some(active) = stage.as_mut().filter(|_| voice.run() == Some(run)) {
+                                active.filler(at, until, levels, monotonic_ms());
+                            }
+                        }
+                        message => voice.apply(message, monotonic_ms(), awake),
+                    }
                 }
             }
         }
@@ -289,7 +927,7 @@ pub fn run(options: Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::{service_screen, Situation};
+    use crate::screen::{service_screen, Situation, Sleep};
 
     #[test]
     fn splits_complete_lines_and_keeps_the_rest() {
@@ -317,7 +955,7 @@ mod tests {
         assert_eq!(service_screen(&Situation { page_over_setup: true, ..setup }), Screen::Dashboard);
         assert_eq!(service_screen(&Situation { dashboard_problem: true, ..setup }), Screen::Setup);
         assert_eq!(service_screen(&Situation { dashboard_problem: true, page_over_setup: true, ..setup }), Screen::DashboardProblem);
-        assert_eq!(service_screen(&Situation { display_off: true, page_over_setup: true, ..setup }), Screen::DisplayOff);
+        assert_eq!(service_screen(&Situation { sleep: Sleep::Off, page_over_setup: true, ..setup }), Screen::DisplayOff);
     }
 
     #[test]
@@ -355,6 +993,284 @@ mod tests {
         assert_eq!(heartbeat_text(42, Screen::Dashboard, true, Some(Duration::from_millis(250))), "42 dashboard software 1 250");
     }
 
+    fn received(server: &mut UnixStream) -> Vec<String> {
+        std::thread::sleep(Duration::from_millis(50));
+        server.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(count @ 1..) = server.read(&mut chunk) {
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        String::from_utf8(bytes).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn reports_each_screen_once_per_connection_and_sends_wake() {
+        let directory = std::env::temp_dir().join(format!("wallview-ui-report-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let start = Instant::now();
+        let mut agent = Agent::new(path.clone(), start);
+        agent.report(Screen::Boot, start);
+        assert!(!agent.send(&wake_message(), start));
+        agent.connect(start);
+        let (mut server, _) = listener.accept().unwrap();
+        agent.report(Screen::Boot, start);
+        agent.stated = true;
+        agent.report(Screen::Dashboard, start);
+        agent.report(Screen::Dashboard, start);
+        agent.report(Screen::Screensaver, start);
+        assert!(agent.send(&wake_message(), start));
+        agent.report(Screen::DisplayOff, start);
+        assert_eq!(
+            received(&mut server),
+            vec![
+                r#"{"name":"dashboard","type":"screen"}"#,
+                r#"{"name":"screensaver","type":"screen"}"#,
+                r#"{"type":"wake"}"#,
+                r#"{"name":"display-off","type":"screen"}"#
+            ]
+        );
+        drop(server);
+        std::thread::sleep(Duration::from_millis(50));
+        agent.read(start);
+        assert!(agent.stream.is_none());
+        agent.connect(start + RECONNECT_FIRST);
+        let (mut server, _) = listener.accept().unwrap();
+        agent.report(Screen::DisplayOff, start + RECONNECT_FIRST);
+        assert!(received(&mut server).is_empty());
+        agent.stated = true;
+        agent.report(Screen::DisplayOff, start + RECONNECT_FIRST);
+        assert_eq!(received(&mut server), vec![r#"{"name":"display-off","type":"screen"}"#]);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn uncovering_holds_then_fades_once_a_frame() {
+        let start = Instant::now();
+        let mut hiding = None;
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, start), Uncover::Remove);
+        assert!(hiding.is_none());
+        assert_eq!(uncover(&mut hiding, true, false, false, 255, false, None, start), Uncover::Fade(255));
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, start + Duration::from_millis(30)), Uncover::Wait);
+        let first = Hide::start(start, false, 255).alpha(start + crate::fade::HOLD).unwrap();
+        assert!(first < 255 && first > 245, "{first}");
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, start + crate::fade::HOLD), Uncover::Fade(first));
+        let mut alphas = Vec::new();
+        let mut now = start + crate::fade::HOLD;
+        while now < start + crate::fade::HOLD + crate::fade::FADE {
+            now += crate::fade::FRAME;
+            match uncover(&mut hiding, false, false, false, 255, false, None, now) {
+                Uncover::Fade(alpha) => alphas.push(alpha),
+                Uncover::Wait => {}
+                Uncover::Remove => panic!("removed during the fade at {:?}", now - start),
+            }
+        }
+        assert_eq!(alphas.len(), crate::fade::FADE.as_nanos().div_ceil(crate::fade::FRAME.as_nanos()) as usize - 1, "{alphas:?}");
+        assert!(alphas.windows(2).all(|pair| pair[0] > pair[1]), "{alphas:?}");
+        assert_eq!(alphas.last(), Some(&0));
+        assert!(hiding.is_some());
+    }
+
+    #[test]
+    fn after_a_wake_from_elsewhere_the_clear_surface_swallows_touches_for_a_second() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let mut hiding = None;
+        uncover(&mut hiding, true, false, false, 255, false, None, start);
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(400)), Uncover::Fade(0));
+        assert_eq!(hiding.unwrap().next_change(at(400)), Some(Duration::from_millis(600)));
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(999)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(1000)), Uncover::Remove);
+        assert!(hiding.is_none());
+        let mut hiding = None;
+        uncover(&mut hiding, true, false, false, 255, false, None, start);
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, true, None, at(900)), Uncover::Fade(0));
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, true, None, at(3000)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(3001)), Uncover::Wait);
+        assert_eq!(hiding.unwrap().next_change(at(3001)), Some(AFTER_LIFT));
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(3250)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, false, None, at(3251)), Uncover::Remove);
+        let mut hiding = None;
+        assert_eq!(uncover(&mut hiding, false, false, false, 255, true, None, start), Uncover::Remove);
+    }
+
+    #[test]
+    fn after_its_own_waking_touch_the_surface_goes_soon_after_the_finger_lifts() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let fading = |result| matches!(result, Uncover::Fade(alpha) if alpha > 0 && alpha < 255);
+        let mut hiding = None;
+        assert_eq!(uncover(&mut hiding, true, true, false, 255, true, None, start), Uncover::Fade(255));
+        assert!(fading(uncover(&mut hiding, false, true, false, 255, false, None, at(300))));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(400)), Uncover::Fade(0));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(549)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(550)), Uncover::Remove);
+        let mut hiding = None;
+        uncover(&mut hiding, true, true, false, 255, false, None, start);
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(399)), Uncover::Fade(0));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(400)), Uncover::Remove);
+        let mut hiding = None;
+        uncover(&mut hiding, true, true, false, 255, false, Some(start), start);
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(399)), Uncover::Fade(0));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, None, at(400)), Uncover::Remove);
+    }
+
+    #[test]
+    fn a_down_and_up_between_two_calls_still_waits_for_the_after_lift_time() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let mut hiding = None;
+        uncover(&mut hiding, true, true, false, 255, false, None, start);
+        assert!(matches!(uncover(&mut hiding, false, true, false, 255, false, None, at(350)), Uncover::Fade(alpha) if alpha > 0));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, Some(at(380)), at(399)), Uncover::Fade(0));
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, Some(at(380)), at(400)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, Some(at(100)), at(629)), Uncover::Wait);
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, Some(at(380)), at(630)), Uncover::Remove);
+    }
+
+    #[test]
+    fn a_hide_starts_from_the_alpha_the_surface_was_committed_at() {
+        let start = Instant::now();
+        let mut hiding = None;
+        assert_eq!(uncover(&mut hiding, true, false, false, 120, false, None, start), Uncover::Fade(120));
+        assert_eq!(uncover(&mut hiding, false, false, false, 120, false, None, start + crate::fade::HOLD / 2), Uncover::Wait);
+        assert!(
+            matches!(uncover(&mut hiding, false, false, false, 120, false, None, start + crate::fade::HOLD), Uncover::Fade(alpha) if alpha < 120)
+        );
+    }
+
+    #[test]
+    fn black_commits_each_level_once() {
+        let start = Instant::now();
+        let mut hiding = None;
+        let mut commits = Vec::new();
+        let mut now = start;
+        loop {
+            match uncover(&mut hiding, now == start, true, true, 255, false, None, now) {
+                Uncover::Fade(alpha) => commits.push(alpha),
+                Uncover::Wait => {}
+                Uncover::Remove => break,
+            }
+            now += crate::fade::FRAME / 4;
+        }
+        assert_eq!(commits.first(), Some(&255));
+        assert_eq!(commits.last(), Some(&0));
+        assert!(commits.windows(2).all(|pair| pair[0] > pair[1]), "{commits:?}");
+        assert!(commits.iter().all(|alpha| crate::fade::black_alpha(*alpha) == *alpha), "{commits:?}");
+    }
+
+    #[test]
+    fn a_silent_agent_keeps_a_sleep_surface_and_uncovers_anything_else() {
+        assert_eq!(chosen_screen(Some(Screen::Screensaver), true), Screen::Screensaver);
+        assert_eq!(chosen_screen(Some(Screen::DisplayOff), true), Screen::DisplayOff);
+        assert_eq!(chosen_screen(Some(Screen::Setup), true), Screen::Dashboard);
+        assert_eq!(chosen_screen(None, true), Screen::Dashboard);
+        assert_eq!(chosen_screen(Some(Screen::Setup), false), Screen::Setup);
+        assert_eq!(chosen_screen(None, false), Screen::Boot);
+    }
+
+    #[test]
+    fn a_sleep_surface_never_committed_is_removed_without_a_hide() {
+        let start = Instant::now();
+        let mut hiding = None;
+        assert_eq!(uncover(&mut hiding, false, true, false, 255, false, Some(start), start), Uncover::Remove);
+        assert!(hiding.is_none());
+    }
+
+    #[test]
+    fn a_touch_during_the_hold_makes_the_wake_its_own() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let mut hiding = None;
+        uncover(&mut hiding, true, false, false, 255, false, None, start);
+        let mut current = hiding.unwrap();
+        assert!(!current.touched(true, at(10)));
+        assert!(current.touched(false, at(10)));
+        assert!(!current.touched(false, at(20)));
+        assert!(current.own_wake);
+        let mut later = hiding.unwrap();
+        assert!(!later.touched(false, start + crate::fade::HOLD));
+        assert!(!later.own_wake);
+    }
+
+    #[test]
+    fn a_touch_without_events_for_five_seconds_is_stuck() {
+        let start = Instant::now();
+        assert!(!stuck(false, Some(start), start + STUCK_TOUCH));
+        assert!(!stuck(true, Some(start), start + STUCK_TOUCH - Duration::from_millis(1)));
+        assert!(stuck(true, Some(start), start + STUCK_TOUCH));
+        assert!(stuck(true, None, start));
+    }
+
+    #[test]
+    fn drops_an_agent_that_stops_reading() {
+        let (server, client) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut agent = Agent::new(PathBuf::from("/nonexistent"), start);
+        agent.stream = Some(client);
+        let line = "x".repeat(1000);
+        while agent.outgoing.is_empty() {
+            assert!(agent.send(&line, start));
+        }
+        agent.flush(start + AGENT_STALL - Duration::from_secs(1));
+        assert!(agent.stream.is_some());
+        agent.flush(start + AGENT_STALL);
+        assert!(agent.stream.is_none());
+        drop(server);
+    }
+
+    #[test]
+    fn names_the_surface_in_the_log() {
+        assert_eq!(surface_name(&drawn(Kind::Clock { night: true }, &Facts::default(), None, &Overlay::NONE)), "night clock");
+        assert_eq!(surface_name(&drawn(Kind::Clock { night: false }, &Facts::default(), None, &Overlay::NONE)), "clock");
+        assert_eq!(surface_name(&Drawn::Black), "black");
+    }
+
+    #[test]
+    fn only_the_voice_screen_and_the_clock_carry_the_indicator() {
+        use crate::voice::{Badge, Chip, Look, Pose};
+        let overlay = Overlay {
+            look: Some(Look { pose: Pose::Wake, chip: Some(Chip::Listening), words: None }),
+            badge: Some(Badge { id: Some(2) }),
+            listening_run: Some(5),
+        };
+        let facts = Facts::default();
+        let voice = drawn(Kind::Voice, &facts, None, &overlay);
+        assert_eq!(contents_of(&voice), Contents { speech: Some(5), badge: Some(Badge { id: Some(2) }) });
+        let clock = drawn(Kind::Clock { night: false }, &facts, None, &overlay);
+        assert_eq!(contents_of(&clock), Contents { speech: None, badge: Some(Badge { id: Some(2) }) });
+        assert_eq!(contents_of(&drawn(Kind::Boot, &facts, None, &overlay)), Contents::default());
+        assert_eq!(contents_of(&Drawn::Black), Contents::default());
+    }
+
+    #[test]
+    fn a_new_badge_id_alone_draws_a_new_frame_and_is_answered() {
+        let line = |badge: u64| format!(r#"{{"type":"voice","phase":"idle","microphone":"wake","run":1,"badge":{badge}}}"#);
+        let facts = Facts::default();
+        for kind in [Kind::Voice, Kind::Clock { night: false }] {
+            let mut voice = Voice::default();
+            let mut indicator = Indicator::default();
+            let mut frames = Vec::new();
+            for (serial, badge) in [(1, 4), (2, 5)] {
+                voice.apply(Message::parse(&line(badge)).unwrap(), 100, true);
+                let overlay = voice.overlay(100);
+                indicator.want(Contents { speech: overlay.listening_run, badge: overlay.badge });
+                let frame = drawn(kind, &facts, None, &overlay);
+                indicator.committed(serial, contents_of(&frame), 100);
+                assert_eq!(
+                    indicator.presented(serial),
+                    vec![format!(r#"{{"badge":{badge},"microphone":"wake","run":null,"type":"voice_shown"}}"#)]
+                );
+                frames.push(frame);
+            }
+            assert!(frames[0] != frames[1]);
+        }
+    }
+
     #[test]
     fn reconnects_after_the_agent_goes_away() {
         let directory = std::env::temp_dir().join(format!("wallview-ui-test-{}", std::process::id()));
@@ -366,8 +1282,10 @@ mod tests {
         agent.connect(start);
         assert!(agent.stream.is_none());
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(agent.generation, 0);
         agent.connect(start + RECONNECT_FIRST);
         assert!(agent.stream.is_some());
+        assert_eq!(agent.generation, 1);
         let (mut server, _) = listener.accept().unwrap();
         server.write_all(b"{\"type\":\"state\"}\n").unwrap();
         drop(server);
@@ -375,8 +1293,10 @@ mod tests {
         let lines = agent.read(start + RECONNECT_FIRST);
         assert_eq!(lines, vec!["{\"type\":\"state\"}".to_string()]);
         assert!(agent.stream.is_none());
+        assert_eq!(agent.generation, 2);
         agent.connect(start + RECONNECT_FIRST * 2);
         assert!(agent.stream.is_some());
+        assert_eq!(agent.generation, 3);
         fs::remove_dir_all(&directory).unwrap();
     }
 }
