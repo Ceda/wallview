@@ -99,6 +99,7 @@ pub struct Pipeline {
     mode: Option<Mode>,
     guard: Option<SpeechGuard>,
     announcing: bool,
+    stopped: bool,
 }
 
 impl Pipeline {
@@ -121,6 +122,7 @@ impl Pipeline {
             mode: None,
             guard: None,
             announcing: false,
+            stopped: false,
         }
     }
 
@@ -155,6 +157,7 @@ impl Pipeline {
     pub fn stop(&mut self, now: Instant) -> Vec<Action> {
         self.continue_conversation = false;
         self.follow_up_run = false;
+        self.stopped = true;
         let mut actions = Vec::new();
         if self.phase != Phase::Idle {
             self.phase = Phase::Idle;
@@ -421,7 +424,7 @@ impl Pipeline {
     }
 
     pub fn event(&mut self, now: Instant, event: Event) -> Vec<Action> {
-        if self.announcing {
+        if self.announcing || self.stopped {
             return Vec::new();
         }
         if let Phase::Starting { stage, .. } | Phase::Confirming { stage, .. } = self.phase {
@@ -549,6 +552,7 @@ impl Pipeline {
 
     fn start(&mut self, now: Instant, stage: Stage) -> Vec<Action> {
         self.phase = Phase::Starting { stage, since: now };
+        self.stopped = false;
         self.guard = None;
         self.run_failed = false;
         self.wake_word_ended = false;
@@ -1087,7 +1091,21 @@ mod tests {
         assert_eq!(pipeline.stop(now), vec![Action::Stop, Action::AnswerFinished]);
         assert!(!pipeline.answering());
         assert!(pipeline.event(now, Event::RunEnd).is_empty());
+        assert!(pipeline.event(now, Event::TtsStreamStart).is_empty());
+        assert!(!pipeline.answering());
         assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+    }
+
+    #[test]
+    fn events_of_the_next_run_count_again_after_a_stop() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.listen(now, Mode::Button);
+        started(&mut pipeline, now);
+        pipeline.stop(now);
+        pipeline.listen(now + NEXT_RUN, Mode::Button);
+        pipeline.response(now + NEXT_RUN, false);
+        assert_eq!(pipeline.event(now + NEXT_RUN, Event::RunStart), vec![Action::WakeDisplay, Action::Cue]);
     }
 
     #[test]
@@ -1115,7 +1133,9 @@ mod tests {
         answered_with_a_question(&mut pipeline, now);
         assert!(pipeline.cancel_follow_up());
         assert!(!pipeline.cancel_follow_up());
-        assert!(pipeline.tick(now + NEXT_RUN, Mode::Button).is_empty());
+        for step in 1..40 {
+            assert!(pipeline.tick(now + NEXT_RUN * step, Mode::Button).is_empty());
+        }
         assert!(!pipeline.wants_microphone());
     }
 

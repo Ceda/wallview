@@ -88,8 +88,10 @@ STARTED = []
 
 
 class Ui:
-    def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None):
+    def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None, probe=None):
         self.as_ui = as_ui
+        self.probe = probe
+        self.marks = []
         self.stop_after_outcome = stop_after_outcome
         self.confirm = confirm
         self.limit = limit
@@ -117,6 +119,8 @@ class Ui:
                 self.ended.add(line["run"])
             if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
                 self.previous_ids.append(line)
+            if line["type"] == "voice_outcome" and self.probe is not None:
+                self.marks.append(self.probe())
             if line["type"] == "voice_outcome" and self.stop_after_outcome is not None:
                 self.send({"type": "voice_stop", "run": line["run"] + self.stop_after_outcome})
             wanted = self.confirm is not None and line["type"] == "voice" and line["microphone"] == "speech" and line["run"]
@@ -715,6 +719,14 @@ def long_wav():
     return f"http://127.0.0.1:{server.server_address[1]}/message.wav"
 
 
+def fades(path):
+    with open(path, "rb") as file:
+        data = file.read()
+    samples = struct.unpack(f"<{len(data) // 2}h", data[: len(data) // 2 * 2])
+    tail = max(abs(value) for value in samples[-len(samples) // 50 :])
+    return tail * 10 < max(abs(value) for value in samples)
+
+
 def played_files():
     return set(glob.glob(f"{STUBS}/played/*.raw"))
 
@@ -773,6 +785,35 @@ async def stop(panel):
     outcome_line = await settle(panel, ui, run)
     await asyncio.sleep(0.4)
     check("a tap while thinking ends the run as stopped", thinking is not None and outcome_line is not None and outcome_line["line"]["result"] == "stopped" and len(panel.aborts) == stops + 1)
+    played = played_files()
+    mark = len(ui.lines)
+    event(E.VOICE_ASSISTANT_INTENT_END, {"conversation_id": "c1", "continue_conversation": "1"})
+    event(E.VOICE_ASSISTANT_TTS_START, {"text": "ok"})
+    event(E.VOICE_ASSISTANT_TTS_STREAM_START, {})
+    event(E.VOICE_ASSISTANT_TTS_END, {"url": "http://ha/x.wav"})
+    panel.api.send_voice_assistant_audio(tone(ANSWER_TONE, 0.4))
+    event(E.VOICE_ASSISTANT_RUN_END, {})
+    await asyncio.sleep(1.0)
+    check("a late answer of the stopped run is not played, shown or followed", played_files() == played and all(entry["line"].get("phase") != "speaking" for entry in ui.lines[mark:]) and panel.starts.empty())
+
+    played = played_files()
+    run = await listening(panel, ui)
+    stops = len(panel.aborts)
+    event(E.VOICE_ASSISTANT_STT_VAD_START, {})
+    event(E.VOICE_ASSISTANT_STT_VAD_END, {})
+    event(E.VOICE_ASSISTANT_STT_END, {"text": "Turn on the light"})
+    event(E.VOICE_ASSISTANT_INTENT_END, {"conversation_id": "c1", "continue_conversation": "0"})
+    event(E.VOICE_ASSISTANT_TTS_START, {"text": "ok"})
+    event(E.VOICE_ASSISTANT_TTS_STREAM_START, {})
+    await asyncio.sleep(0.9)
+    finished = len(panel.finished)
+    ui.send({"type": "voice_stop", "run": run})
+    outcome_line = await settle(panel, ui, run)
+    await asyncio.sleep(0.8)
+    streams = sorted(played_files() - played, key=os.path.getsize)
+    check("a tap after the answer stream started still stops the run", outcome_line is not None and outcome_line["line"]["result"] == "stopped" and len(panel.aborts) == stops + 1 and panel.finished[finished:] == [True])
+    check("the thinking sound fades out instead of being cut", bool(streams) and fades(streams[-1]))
+    event(E.VOICE_ASSISTANT_TTS_END, {"url": "http://ha/x.wav"})
     event(E.VOICE_ASSISTANT_RUN_END, {})
     await asyncio.sleep(0.5)
 
@@ -795,17 +836,31 @@ async def stop(panel):
         await asyncio.sleep(0.02)
         if ui.of("voice", 0.0)[-1]["line"]["phase"] == "speaking" and sent > 16000:
             break
+    panel.api.send_voice_assistant_timer_event(T.VOICE_ASSISTANT_TIMER_FINISHED, "t2", "tea", 60, 0, False)
+    await asyncio.sleep(0.2)
+    stopped_ns = time.monotonic_ns()
     ui.send({"type": "voice_stop", "run": run})
+    while sent < len(answer):
+        panel.api.send_voice_assistant_audio(answer[sent : sent + 1024])
+        sent += 1024
     outcome_line = await settle(panel, ui, run)
     event(E.VOICE_ASSISTANT_TTS_STREAM_END, {})
+    ringing = await ui.wait("voice", lambda line: line["phase"] == "timer", since=time.monotonic() - 1.0, timeout=5)
+    await asyncio.sleep(0.3)
+    ui.send({"type": "voice_stop", "run": run})
+    silent = await ui.wait("voice", lambda line: line["phase"] == "idle", since=time.monotonic() - 0.1, timeout=2)
     await asyncio.sleep(1.5)
+    files = sorted(played_files() - played)
     sound = b""
-    for path in sorted(played_files() - played):
+    for path in files:
         with open(path, "rb") as file:
             sound += file.read()
+    first, last = span_of_tone([(files[0], files[0][:-4] + ".times")], ANSWER_TONE) if files else (None, None)
     check("a tap while the answer plays ends the run as stopped", outcome_line is not None and outcome_line["line"]["result"] == "stopped")
-    check("the answer is cut short", 0 < windows_of_tone(sound, ANSWER_TONE) < 100)
+    check("the answer is cut short", 0 < windows_of_tone(sound, ANSWER_TONE) < len(answer) // 2 // WINDOW // 2)
+    check("nothing sent after the tap is heard", last is not None and last * 1e6 <= stopped_ns + 100e6)
     check("Home Assistant is told the answer is finished", panel.finished[finished:] == [True])
+    check("the chime that waited behind the answer rings and a second stop for the run stops it", ringing is not None and silent is not None)
     check("a question of the answer starts no follow-up run", panel.starts.empty())
 
     media = long_wav()
@@ -846,16 +901,21 @@ async def stop(panel):
     await ui.stop()
     await asyncio.sleep(0.5)
 
-    ui = await Ui(True, confirm=0.0, stop_after_outcome=0).start()
+    def probe():
+        return panel.chunks, played_files()
+
+    ui = await Ui(True, confirm=0.0, limit=1, stop_after_outcome=0, probe=probe).start()
     while not panel.starts.empty():
         panel.starts.get_nowait()
-    cancelled, logged, stops = log_count(CANCELLED_LINE), log_count(STOPPED_LINE), len(panel.aborts)
+    cancelled, logged, stops, dropped = log_count(CANCELLED_LINE), log_count(STOPPED_LINE), len(panel.aborts), log_count(DROPPED_LINE)
     await panel.run(LOCAL, continued=True)
     await asyncio.sleep(1.5)
     outcomes = [entry["line"]["result"] for entry in ui.of("voice_outcome")]
     follow_up_runs = panel.starts.qsize()
     check("a stop during the hold ends the conversation", outcomes in (["ok"], ["ok", "stopped"]) and ui.of("voice")[-1]["line"]["microphone"] is None)
     check("by cancelling the follow-up or by stopping it before it listens", log_count(CANCELLED_LINE) + log_count(STOPPED_LINE) == cancelled + logged + 1 and len(panel.aborts) == stops + follow_up_runs)
+    check("the stop comes before the follow-up's own timeout", log_count(DROPPED_LINE) == dropped)
+    check("no audio reaches Home Assistant and no cue plays after the tap", bool(ui.marks) and probe() == ui.marks[0])
     await ui.stop()
 
 
