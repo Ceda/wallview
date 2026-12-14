@@ -14,8 +14,9 @@ pub const SIDE: usize = 480;
 pub const BUFFER_BYTES: usize = SIDE * SIDE * 4;
 const HALO_CORE_ALPHA: f32 = 0.18;
 const HALO_OUTER_ALPHA: f32 = 0.09;
-const DITHER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+const DITHER: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 const VISIBLE: f32 = 0.002;
+const UPRIGHT: f32 = 0.05;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Area {
@@ -126,7 +127,7 @@ struct Sprite {
     rows: usize,
     left: i32,
     top: i32,
-    weight: u32,
+    weight: u16,
     mirrored: bool,
 }
 
@@ -138,7 +139,7 @@ impl Sprite {
             rows,
             left: (x - columns as f32 / 2.0).round() as i32,
             top: (y - rows as f32 / 2.0).round() as i32,
-            weight: (alpha.clamp(0.0, 1.0) * 257.0 * 256.0) as u32,
+            weight: (alpha.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16,
             mirrored: false,
         }
     }
@@ -147,31 +148,36 @@ impl Sprite {
         Area::around(self.left, self.top, self.columns as i32, self.rows as i32)
     }
 
-    fn add(&self, y: usize, left: usize, light: &mut [u32]) {
+    fn add(&self, y: usize, left: usize, light: &mut [u16]) -> Option<(usize, usize)> {
         let row = y as i32 - self.top;
         if row < 0 || row >= self.rows as i32 {
-            return;
+            return None;
         }
         let start = (self.left.max(left as i32)) as usize;
         let end = (self.left + self.columns as i32).min((left + light.len()) as i32);
         if end <= start as i32 {
-            return;
+            return None;
         }
         let end = end as usize;
         let line = &self.mask[row as usize * self.columns..(row as usize + 1) * self.columns];
         let from = (start as i32 - self.left) as usize;
         let into = &mut light[start - left..end - left];
         let weight = self.weight;
-        let screen = |(target, level): (&mut u32, &u8)| {
-            let added = (u32::from(*level) * weight) >> 8;
-            *target += added - ((*target * added) >> 16);
+        let screen = |(target, level): (&mut u16, &u8)| {
+            let added = high(u16::from(*level) * 257, weight);
+            *target = target.saturating_add(added - high(*target, added));
         };
         if self.mirrored {
             into.iter_mut().zip(line.iter().rev().skip(from)).for_each(screen);
         } else {
             into.iter_mut().zip(&line[from..]).for_each(screen);
         }
+        Some((start - left, end - left))
     }
+}
+
+fn high(a: u16, b: u16) -> u16 {
+    ((u32::from(a) * u32::from(b)) >> 16) as u16
 }
 
 fn glows(figure: &Figure) -> Vec<Sprite> {
@@ -232,16 +238,46 @@ fn lerp(from: u8, to: u8, share: u32) -> u8 {
     ((u32::from(from) * (256 - share) + u32::from(to) * share) >> 8) as u8
 }
 
+fn fade_row(row: &mut [u8], under: Option<&[u8]>, base: &[u8], share: u16) {
+    let rest = 256 - share;
+    match under {
+        Some(under) => {
+            for ((pixel, under), base) in row.iter_mut().zip(under).zip(base) {
+                *pixel = ((u16::from(*under) * rest + u16::from(*base) * share) >> 8) as u8;
+            }
+        }
+        None => {
+            for (pixel, base) in row.iter_mut().zip(base) {
+                *pixel = ((u16::from(*base) * share) >> 8) as u8;
+            }
+        }
+    }
+}
+
+fn shine(pixels: &mut [[u8; 4]], light: &[u16], color: [u8; 3], dither: &[u16]) {
+    let color = color.map(|color| u16::from(color) << 8);
+    for ((pixel, light), dither) in pixels.iter_mut().zip(light).zip(dither) {
+        let [blue, green, red] = color.map(|color| (high(*light, color).saturating_add(*dither) >> 8) as u8);
+        let blue = pixel[0].saturating_add(blue);
+        let green = pixel[1].saturating_add(green);
+        let red = pixel[2].saturating_add(red);
+        let lit = if *light == 0 { 0 } else { blue.max(green).max(red) };
+        *pixel = [blue, green, red, pixel[3].max(lit)];
+    }
+}
+
 fn paint_light(figure: &Figure, under: Option<&[u8]>, area: Area, target: &mut [u8]) {
     let sprites = glows(figure);
-    let fade = (figure.backdrop.clamp(0.0, 1.0) * 256.0) as u32;
+    let fade = (figure.backdrop.clamp(0.0, 1.0) * 256.0) as u16;
     let base = backdrop();
-    let color = [u32::from(figure.glow[2]), u32::from(figure.glow[1]), u32::from(figure.glow[0])];
-    let mut light = vec![0_u32; area.width()];
+    let color = [figure.glow[2], figure.glow[1], figure.glow[0]];
+    let dither: [Vec<u16>; 4] = std::array::from_fn(|row| (area.left..area.right).map(|x| DITHER[row][x % 4] * 16 + 8).collect());
+    let mut light = vec![0_u16; area.width()];
     for y in area.top..area.bottom {
         light.fill(0);
-        for sprite in &sprites {
-            sprite.add(y, area.left, &mut light);
+        let (mut first, mut last) = (area.width(), 0);
+        for (start, end) in sprites.iter().filter_map(|sprite| sprite.add(y, area.left, &mut light)) {
+            (first, last) = (first.min(start), last.max(end));
         }
         let start = (y * SIDE + area.left) * 4;
         let end = start + area.width() * 4;
@@ -249,36 +285,11 @@ fn paint_light(figure: &Figure, under: Option<&[u8]>, area: Area, target: &mut [
         if fade == 256 {
             row.copy_from_slice(&base[start..end]);
         } else {
-            match under {
-                Some(under) => {
-                    for ((pixel, under), base) in row.iter_mut().zip(&under[start..end]).zip(&base[start..end]) {
-                        *pixel = lerp(*under, *base, fade);
-                    }
-                }
-                None => {
-                    for (pixel, base) in row.iter_mut().zip(&base[start..end]) {
-                        *pixel = lerp(0, *base, fade);
-                    }
-                }
-            }
+            fade_row(row, under.map(|under| &under[start..end]), &base[start..end], fade);
         }
-        for (x, (pixel, light)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&light).enumerate() {
-            if *light == 0 {
-                continue;
-            }
-            let light = *light;
-            let dither = DITHER[y % 4][(area.left + x) % 4] * 4_096 + 2_048;
-            for (channel, color) in pixel[..3].iter_mut().zip(color) {
-                *channel = channel.saturating_add(((color * light + dither) >> 16) as u8);
-            }
-            pixel[3] = pixel[3].max(pixel[0]).max(pixel[1]).max(pixel[2]);
+        if first < last {
+            shine(&mut row.as_chunks_mut::<4>().0[first..last], &light[first..last], color, &dither[y % 4][first..last]);
         }
-    }
-}
-
-fn over(pixel: &mut [u8; 4], color: [u8; 4], alpha: u32) {
-    for (channel, color) in pixel.iter_mut().zip(color) {
-        *channel = ((u32::from(color) * alpha + u32::from(*channel) * (256 - alpha) + 128) >> 8) as u8;
     }
 }
 
@@ -291,35 +302,102 @@ fn shade(figure: &Figure, along: f32) -> [u8; 4] {
     [blue, green, red, 255]
 }
 
-fn paint_eye(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
-    let area = eye_area(eye).within(area);
-    if area.is_empty() || figure.opacity <= VISIBLE {
-        return;
+struct Capsule {
+    straight: (f32, f32),
+    radius: f32,
+    opacity: f32,
+}
+
+impl Capsule {
+    fn cover(&self, across: f32, along: f32) -> u16 {
+        let outside = (across.abs() - self.straight.0, along.abs() - self.straight.1);
+        let corner = outside.0.max(0.0).powi(2) + outside.1.max(0.0).powi(2);
+        let distance = if corner > 0.0 { corner.sqrt() } else { outside.0.max(outside.1).min(0.0) } - self.radius;
+        ((0.5 - distance).clamp(0.0, 1.0) * self.opacity) as u16
     }
+
+    fn half_width(&self, along: f32, reach: f32) -> Option<f32> {
+        let cap = (along.abs() - self.straight.1).max(0.0);
+        (cap < reach).then(|| self.straight.0 + (reach * reach - cap * cap).sqrt())
+    }
+}
+
+fn over(pixel: &mut [u8; 4], color: [u8; 4], alpha: u16) {
+    for (channel, color) in pixel.iter_mut().zip(color) {
+        *channel = ((u16::from(color) * alpha + u16::from(*channel) * (256 - alpha) + 128) >> 8) as u8;
+    }
+}
+
+fn paint_upright(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, target: &mut [u8]) {
+    let columns = |reach: f32| {
+        let first = (eye.x - reach - 0.5).ceil().max(area.left as f32) as usize;
+        let end = (eye.x + reach - 0.5).floor() as i32 + 1;
+        (first, (end.max(0) as usize).min(area.right))
+    };
+    for y in area.top..area.bottom {
+        let along = y as f32 + 0.5 - eye.y;
+        let Some(outer) = capsule.half_width(along, capsule.radius + 0.5) else {
+            continue;
+        };
+        let (first, end) = columns(outer);
+        if first >= end {
+            continue;
+        }
+        let color = shade(figure, along / eye.height + 0.5);
+        let (inner_first, inner_end) = capsule.half_width(along, capsule.radius - 0.5).map_or((end, end), columns);
+        let inner_first = inner_first.clamp(first, end);
+        let inner_end = inner_end.clamp(inner_first, end);
+        let row = &mut target[y * SIDE * 4..(y + 1) * SIDE * 4];
+        let pixels = row.as_chunks_mut::<4>().0;
+        for (from, to) in [(first, inner_first), (inner_end, end)] {
+            for (x, pixel) in (from..to).zip(&mut pixels[from..to]) {
+                over(pixel, color, capsule.cover(x as f32 + 0.5 - eye.x, along));
+            }
+        }
+        let inner = &mut pixels[inner_first..inner_end];
+        let opacity = capsule.opacity as u16;
+        if opacity >= 256 {
+            inner.fill(color);
+        } else {
+            inner.iter_mut().for_each(|pixel| over(pixel, color, opacity));
+        }
+    }
+}
+
+fn paint_tilted(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, target: &mut [u8]) {
     let (sine, cosine) = eye.tilt.to_radians().sin_cos();
-    let radius = eye.width.min(eye.height) / 2.0;
-    let straight = (eye.width / 2.0 - radius, eye.height / 2.0 - radius);
-    let opacity = figure.opacity * 256.0;
     for y in area.top..area.bottom {
         let dy = y as f32 + 0.5 - eye.y;
         let row = &mut target[(y * SIDE + area.left) * 4..(y * SIDE + area.right) * 4];
         for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let dx = (area.left + x) as f32 + 0.5 - eye.x;
             let (across, along) = (dx * cosine + dy * sine, dy * cosine - dx * sine);
-            let outside = (across.abs() - straight.0, along.abs() - straight.1);
-            let corner = outside.0.max(0.0).powi(2) + outside.1.max(0.0).powi(2);
-            let distance = if corner > 0.0 { corner.sqrt() } else { outside.0.max(outside.1).min(0.0) } - radius;
-            let coverage = (0.5 - distance).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                over(pixel, shade(figure, along / eye.height + 0.5), (coverage * opacity) as u32);
+            let cover = capsule.cover(across, along);
+            if cover > 0 {
+                over(pixel, shade(figure, along / eye.height + 0.5), cover);
             }
         }
     }
 }
 
+fn paint_eye(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
+    let area = eye_area(eye).within(area);
+    if area.is_empty() || figure.opacity <= VISIBLE {
+        return;
+    }
+    let radius = eye.width.min(eye.height) / 2.0;
+    let straight = (eye.width / 2.0 - radius, eye.height / 2.0 - radius);
+    let capsule = Capsule { straight, radius, opacity: figure.opacity * 256.0 };
+    if eye.tilt.abs() < UPRIGHT {
+        paint_upright(figure, eye, &capsule, area, target);
+    } else {
+        paint_tilted(figure, eye, &capsule, area, target);
+    }
+}
+
 fn paint_label(label: &Label, alpha: f32, area: Area, target: &mut [u8]) {
     let shared = label.area.within(area);
-    let alpha = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let alpha = (alpha.clamp(0.0, 1.0) * 256.0) as u16;
     if shared.is_empty() || alpha == 0 {
         return;
     }
@@ -328,13 +406,11 @@ fn paint_label(label: &Label, alpha: f32, area: Area, target: &mut [u8]) {
         let source = &label.pixels[from..from + shared.width() * 4];
         let row = &mut target[(y * SIDE + shared.left) * 4..(y * SIDE + shared.right) * 4];
         for (pixel, source) in row.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<4>().0) {
-            if source[3] == 0 {
-                continue;
-            }
-            let cover = (u32::from(source[3]) * alpha + 127) >> 8;
+            let cover = (u16::from(source[3]) * alpha + 127) >> 8;
             for (channel, source) in pixel.iter_mut().zip(source) {
-                let top = (u32::from(*source) * alpha) >> 8;
-                *channel = (top + (u32::from(*channel) * (255 - cover) + 127) / 255).min(255) as u8;
+                let top = (u16::from(*source) * alpha) >> 8;
+                let below = u16::from(*channel) * (255 - cover) + 127;
+                *channel = (top + ((below + (below >> 8) + 1) >> 8)).min(255) as u8;
             }
         }
     }

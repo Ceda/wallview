@@ -33,6 +33,7 @@ const WAKING_SINK: f32 = 10.0;
 const DROWSY_SINK: f32 = 9.0;
 const BLINK_LAG: u64 = 18;
 const EYES_OUT: u64 = 170;
+const LABEL_IN: u64 = 150;
 const LABEL_OUT: u64 = 150;
 
 const BAND_REST: f32 = 0.45;
@@ -73,7 +74,12 @@ const BLINK_SHUT: f32 = 0.08;
 const BLINK_POSTPONE: u64 = 300;
 const BLINK_TALL_ENOUGH: f32 = 30.0;
 const DOUBLE_BLINK_GAP: u64 = 120;
-const GLANCE_FOR: u64 = 220;
+const GLANCE_FOR: u64 = 320;
+const FIRST_GLANCE: u64 = 500;
+const FACING_REACH: f32 = 10.0;
+const FACING_MOST: f32 = 1.8;
+const SHAKE: [(f32, u64); 6] = [(-5.0, 90), (14.0, 130), (-12.0, 170), (8.0, 160), (-4.0, 150), (0.0, 140)];
+const SHAKE_AFTER: u64 = 90;
 const LONGEST_STEP: u64 = 100;
 
 #[derive(Clone, Copy, Debug)]
@@ -214,9 +220,12 @@ enum Param {
     Hop,
     GlanceX,
     GlanceY,
+    Turn,
+    Cock,
+    Shake,
 }
 
-const PARAMS: usize = Param::GlanceY as usize + 1;
+const PARAMS: usize = Param::Shake as usize + 1;
 
 #[derive(Clone, Copy, Debug)]
 struct Mood {
@@ -231,45 +240,67 @@ struct Mood {
     glance_every: (u64, u64),
     blink_every: (u64, u64),
     roll: (f32, f32),
+    turn: f32,
+    cock: f32,
     hop: f32,
     asymmetry: f32,
 }
 
 fn mood(pose: Pose) -> Mood {
     let calm = Mood {
-        float: (2.0, 2.5),
+        float: (3.5, 4.5),
         float_period: 3.2,
-        breath: 0.022,
+        breath: 0.035,
         widen: 0.0,
         rock: 0.0,
         pulse: (0.06, 0.12),
         pulse_period: 2.8,
-        glance: (5.0, 2.5),
-        glance_every: (1600, 3400),
+        glance: (10.0, 4.0),
+        glance_every: (1200, 2600),
         blink_every: (2600, 5200),
-        roll: (1.5, 5.2),
+        roll: (2.0, 5.2),
+        turn: 0.06,
+        cock: 3.0,
         hop: 0.0,
         asymmetry: 0.0,
     };
     match pose {
         Pose::Wake => calm,
-        Pose::Listening => {
-            Mood { float: (1.5, 2.0), breath: 0.03, pulse: (0.0, 0.08), glance: (6.0, 3.0), roll: (3.5, 4.6), asymmetry: 0.03, ..calm }
-        }
+        Pose::Listening => Mood {
+            float: (3.0, 4.0),
+            breath: 0.045,
+            pulse: (0.0, 0.08),
+            glance: (15.0, 5.0),
+            glance_every: (900, 2200),
+            roll: (4.0, 4.6),
+            turn: 0.07,
+            cock: 4.0,
+            asymmetry: 0.06,
+            ..calm
+        },
         Pose::Thinking => Mood {
-            float: (1.5, 2.5),
+            float: (3.0, 4.0),
             float_period: 2.6,
             pulse: (0.05, 0.14),
             pulse_period: 1.8,
             glance: (0.0, 0.0),
             blink_every: (3800, 6500),
-            roll: (1.5, 3.4),
-            asymmetry: 0.06,
+            roll: (2.5, 3.4),
+            turn: 0.05,
+            asymmetry: 0.09,
             ..calm
         },
-        Pose::Speaking | Pose::Announcement => {
-            Mood { float: (2.5, 2.0), float_period: 2.6, breath: 0.015, pulse: (0.0, 0.08), glance: (4.0, 2.0), roll: (3.0, 1.7), ..calm }
-        }
+        Pose::Speaking | Pose::Announcement => Mood {
+            float: (5.0, 4.0),
+            float_period: 2.6,
+            breath: 0.03,
+            pulse: (0.0, 0.08),
+            glance: (10.0, 4.0),
+            glance_every: (900, 2000),
+            roll: (4.5, 1.7),
+            cock: 4.0,
+            ..calm
+        },
         Pose::Timer => Mood {
             float: (0.0, 3.5),
             float_period: 1.0,
@@ -277,57 +308,64 @@ fn mood(pose: Pose) -> Mood {
             pulse: (0.0, 0.12),
             pulse_period: 1.0,
             roll: (4.0, 1.0),
+            turn: 0.04,
+            cock: 2.0,
             hop: 7.0,
             ..calm
         },
         Pose::Error => Mood {
-            float: (2.0, 3.0),
-            float_period: 4.4,
-            breath: 0.06,
+            float: (3.0, 6.0),
+            float_period: 3.4,
+            breath: 0.14,
             pulse: (0.05, 0.12),
             pulse_period: 4.4,
-            glance: (5.0, 2.0),
-            glance_every: (2000, 3400),
+            glance: (12.0, 5.0),
+            glance_every: (1400, 2600),
             blink_every: (2400, 4800),
-            roll: (2.0, 6.0),
-            asymmetry: 0.05,
+            roll: (3.0, 4.5),
+            asymmetry: 0.06,
             ..calm
         },
         Pose::Unreachable => Mood {
-            float: (8.0, 2.0),
+            float: (10.0, 3.0),
             float_period: 4.6,
-            breath: 0.05,
+            breath: 0.1,
             pulse: (0.04, 0.14),
             pulse_period: 3.4,
-            glance: (4.0, 2.0),
+            glance: (6.0, 3.0),
             blink_every: (2800, 5600),
-            roll: (4.0, 5.8),
+            roll: (5.0, 5.8),
+            turn: 0.05,
             asymmetry: 0.08,
             ..calm
         },
         Pose::MicrophoneOff | Pose::VoiceOff => Mood {
-            float: (2.0, 4.0),
+            float: (4.0, 6.0),
             float_period: 3.8,
             breath: 0.0,
-            widen: 0.08,
-            rock: 2.5,
+            widen: 0.1,
+            rock: 4.0,
             pulse: (0.05, 0.12),
             pulse_period: 3.8,
-            glance: (3.0, 1.5),
+            glance: (5.0, 2.0),
             glance_every: (2400, 4200),
-            roll: (3.0, 7.6),
+            roll: (4.0, 7.6),
+            turn: 0.0,
+            cock: 4.0,
             ..calm
         },
         Pose::Busy => Mood {
-            float: (1.5, 2.5),
+            float: (2.5, 3.5),
             float_period: 2.4,
-            breath: 0.035,
+            breath: 0.05,
             pulse: (0.05, 0.12),
             pulse_period: 2.0,
-            glance: (9.0, 2.0),
+            glance: (14.0, 2.0),
             glance_every: (1200, 2200),
             blink_every: (2000, 3800),
             roll: (2.5, 2.8),
+            turn: 0.07,
+            cock: 4.0,
             asymmetry: 0.05,
             ..calm
         },
@@ -596,6 +634,11 @@ impl Motion {
             }
             self.jump(Param::Open, open);
             self.set(Param::Eyes, 1.0, now, BACKDROP_IN, Ease::Smooth);
+            match pose {
+                Pose::Error => self.shake(1.0, now + EYES_IN),
+                Pose::Unreachable => self.shake(0.7, now + EYES_IN),
+                _ => {}
+            }
             if pose == Pose::Busy {
                 self.jump(Param::Squint, 1.0);
                 self.set(Param::Squint, 0.72, now + 80, 100, Ease::Enter);
@@ -661,6 +704,7 @@ impl Motion {
         self.set_in(Param::LevelHeight, 0.0, now, 200);
         self.set_in(Param::Frozen, 0.0, now, 240);
         self.set_in(Param::FillerBob, 0.0, now, 200);
+        self.set_in(Param::Shake, 0.0, now, 150);
         self.filler = None;
     }
 
@@ -678,6 +722,8 @@ impl Motion {
             (Param::PulsePeriod, mood.pulse_period),
             (Param::GlanceX, mood.glance.0),
             (Param::GlanceY, mood.glance.1),
+            (Param::Turn, mood.turn),
+            (Param::Cock, mood.cock),
             (Param::Roll, mood.roll.0),
             (Param::RollPeriod, mood.roll.1),
             (Param::Hop, mood.hop),
@@ -719,6 +765,7 @@ impl Motion {
                 self.set(Param::HaloIn, 1.0, now, 200, Ease::Enter);
                 self.set_in(Param::LevelHeight, 1.0, now, 200);
                 self.blink_at = now + 2000 + self.random(2500);
+                self.glance_at = now + FIRST_GLANCE;
             }
             Pose::Thinking => {
                 let listened = matches!(previous, Some(Pose::Wake | Pose::Listening));
@@ -755,11 +802,13 @@ impl Motion {
                 self.set_in(Param::Tilt, 15.0, now + 90, 200);
                 self.set_in(Param::Rise, 9.0, now, 240);
                 self.set_in(Param::Grey, 1.0, now, 300);
+                self.shake(1.0, now);
             }
             Pose::Unreachable => {
                 self.set_in(Param::Squint, 0.5, now, 260);
                 self.set_in(Param::Dim, 0.6, now, 260);
                 self.set_in(Param::Grey, 1.0, now, 300);
+                self.shake(0.7, now);
             }
             Pose::MicrophoneOff | Pose::VoiceOff => {
                 self.set(Param::Open, CLOSED, now, 200, Ease::Exit);
@@ -769,6 +818,7 @@ impl Motion {
                 self.set_in(Param::Grey, 1.0, now, 300);
                 self.set(Param::Squint, 0.72, now, 100, Ease::Enter);
                 self.track(Param::Squint).steps.push(Step { start: now + 100, length: 140, from: 0.72, to: 0.76, ease: Ease::Move });
+                self.shake(0.6, now);
             }
         }
         if was_tilted && pose != Pose::Error {
@@ -776,6 +826,17 @@ impl Motion {
         }
         if !matches!(pose, Pose::MicrophoneOff | Pose::VoiceOff) && self.tracks[Param::Open as usize].target() < 1.0 {
             self.set(Param::Open, 1.0, now, 200, Ease::Enter);
+        }
+    }
+
+    fn shake(&mut self, amount: f32, now: u64) {
+        let mut start = now + SHAKE_AFTER;
+        let mut from = 0.0;
+        for (offset, length) in SHAKE {
+            let to = offset * amount;
+            self.track(Param::Shake).steps.push(Step { start, length, from, to, ease: Ease::Move });
+            start += length;
+            from = to;
         }
     }
 
@@ -825,6 +886,19 @@ impl Motion {
 
     pub fn covers(&self, now: u64) -> bool {
         self.leaving.is_none() && self.value(Param::Backdrop, now) >= 1.0
+    }
+
+    pub fn label_now(&mut self) {
+        self.jump(Param::Label, 1.0);
+    }
+
+    pub fn label_in(&mut self, now: u64, after_out: u64) {
+        if after_out == 0 {
+            self.jump(Param::Label, 0.0);
+        } else {
+            self.set(Param::Label, 0.0, now, after_out, Ease::Exit);
+        }
+        self.track(Param::Label).steps.push(Step { start: now + after_out, length: LABEL_IN, from: 0.0, to: 1.0, ease: Ease::Enter });
     }
 
     pub fn level(&mut self, source: Source, level: u8, at: u64) {
@@ -924,7 +998,7 @@ impl Motion {
     }
 
     fn glance(&self, now: u64) -> (f32, f32) {
-        let progress = Ease::Move.at(now.saturating_sub(self.glance_since) as f32 / GLANCE_FOR as f32);
+        let progress = Ease::Spring.at(now.saturating_sub(self.glance_since) as f32 / GLANCE_FOR as f32);
         (
             self.glance_from.0 + (self.glance_to.0 - self.glance_from.0) * progress,
             self.glance_from.1 + (self.glance_to.1 - self.glance_from.1) * progress,
@@ -1064,16 +1138,20 @@ impl Motion {
         });
         let hop = idle * self.value(Param::Hop, now) * (self.float_phase * tau).sin().abs();
         let roll = idle * self.value(Param::Roll, now) * (self.roll_phase * tau).sin();
+        let shake = self.value(Param::Shake, now);
+        let facing = ((glance.0 + (gaze[0] + gaze[1]) / 2.0) / FACING_REACH).clamp(-FACING_MOST, FACING_MOST);
+        let turn = facing * self.value(Param::Turn, now);
+        let cock = facing * self.value(Param::Cock, now);
         let eyes = [-1.0_f32, 1.0].map(|side| {
             let index = usize::from(side > 0.0);
             let stretch = lids[index];
             let squash = (1.0 + 0.12 * (1.0 - stretch)).clamp(0.94, 1.12);
             let lean = if thinking > 0.0 { 0.14 * gaze[index] } else { 0.0 };
-            let height = EYE_HEIGHT * scale * stretch * (squint - side * asymmetry) * taller;
+            let height = EYE_HEIGHT * scale * stretch * (squint - side * asymmetry) * taller * (1.0 + side * turn);
             Eye {
-                x: CENTRE.0 + side * EYE_SPACING * scale + gaze[index] + glance.0 + float.0,
-                y: CENTRE.1 + rise + glance.1 + float.1 + side * (roll + lean) - hop,
-                width: EYE_WIDTH * scale * narrower * squash,
+                x: CENTRE.0 + side * EYE_SPACING * scale + gaze[index] + glance.0 + float.0 + shake,
+                y: CENTRE.1 + rise + glance.1 + float.1 + side * (roll + lean - cock) - hop,
+                width: EYE_WIDTH * scale * narrower * squash * (1.0 + 0.4 * side * turn),
                 height: height.max(LINE_HEIGHT),
                 tilt: side * tilt + rock,
             }
@@ -1131,6 +1209,7 @@ mod tests {
         Pose::Busy,
     ];
     const START: u64 = 1_000_000;
+    const SECOND: usize = 63;
 
     fn run(motion: &mut Motion, from: u64, to: u64) -> Vec<Figure> {
         (from..=to).step_by(16).map(|at| motion.figure(at)).collect()
@@ -1144,18 +1223,89 @@ mod tests {
             .fold(0.0, f32::max)
     }
 
+    fn stillest(frames: &[Figure]) -> f32 {
+        frames
+            .windows(SECOND)
+            .map(|window| window.iter().map(|frame| moved(&window[0], frame)).fold(0.0, f32::max))
+            .fold(f32::MAX, f32::min)
+    }
+
     #[test]
     fn no_pose_ever_stands_still() {
         for pose in POSES {
             for seed in 1..6 {
                 let mut motion = Motion::new(pose, seed, START);
                 let frames = run(&mut motion, START, START + 30_000);
-                for window in frames[60..].windows(32) {
-                    let most = window.iter().map(|frame| moved(&window[0], frame)).fold(0.0, f32::max);
-                    assert!(most >= 0.6, "{pose:?} seed {seed}: {most} px in half a second");
-                }
+                let least = stillest(&frames[60..]);
+                assert!(least >= 2.5, "{pose:?} seed {seed}: {least} px in a second");
             }
         }
+    }
+
+    #[test]
+    fn the_eyes_stay_alive_after_any_change_of_pose() {
+        for from in POSES {
+            for to in POSES {
+                let mut motion = Motion::new(from, 4, START);
+                run(&mut motion, START, START + 1_500);
+                motion.show(to, START + 1_504);
+                let frames = run(&mut motion, START + 1_504, START + 8_000);
+                let least = stillest(&frames);
+                assert!(least >= 2.5, "{from:?} to {to:?}: {least} px in a second");
+            }
+        }
+    }
+
+    #[test]
+    fn a_listening_face_cocks_its_head_to_both_sides() {
+        let mut motion = Motion::new(Pose::Listening, 2, START);
+        let frames = run(&mut motion, START + 16, START + 20_000);
+        let taller: Vec<f32> = frames[60..].iter().map(|frame| frame.eyes[1].height - frame.eyes[0].height).collect();
+        assert!(taller.iter().any(|difference| *difference > 14.0), "{taller:?}");
+        assert!(taller.iter().any(|difference| *difference < -14.0), "{taller:?}");
+    }
+
+    #[test]
+    fn a_refusal_shakes_the_head_once() {
+        for pose in [Pose::Error, Pose::Unreachable, Pose::Busy] {
+            let mut motion = Motion::new(Pose::Listening, 1, START);
+            run(&mut motion, START, START + 1_000);
+            motion.show(pose, START + 1_000);
+            let middle: Vec<f32> =
+                run(&mut motion, START + 1_000, START + 2_100).iter().map(|frame| (frame.eyes[0].x + frame.eyes[1].x) / 2.0).collect();
+            let turns = middle.windows(3).filter(|at| (at[1] - at[0]) * (at[2] - at[1]) < 0.0).count();
+            assert!(turns >= 3, "{pose:?}: {turns} turns");
+        }
+    }
+
+    #[test]
+    fn the_eyes_widen_before_they_close_to_leave() {
+        let mut motion = Motion::new(Pose::Wake, 1, START);
+        motion.blink_at = u64::MAX;
+        run(&mut motion, START, START + 2_000);
+        let resting = motion.figure(START + 2_000).eyes[0].height;
+        motion.leave(START + 2_000);
+        let frames = run(&mut motion, START + 2_000, START + 2_208);
+        let tallest = frames.iter().map(|frame| frame.eyes[0].height).fold(0.0, f32::max);
+        assert!(tallest > resting + 2.0, "{tallest} {resting}");
+        assert!(frames.last().expect("frames").eyes[0].height < 20.0);
+    }
+
+    #[test]
+    fn the_eyes_rise_into_place_when_they_wake() {
+        let mut motion = Motion::new(Pose::Wake, 1, START);
+        let sunk = motion.figure(START + 16).eyes[0].y;
+        let woken = motion.figure(START + 700).eyes[0].y;
+        assert!(sunk > woken + 4.0, "{sunk} {woken}");
+    }
+
+    #[test]
+    fn one_eye_blinks_a_little_after_the_other() {
+        let mut motion = Motion::new(Pose::Wake, 1, START);
+        run(&mut motion, START, START + 1_000);
+        motion.blink_at = START + 1_000;
+        let frames = run(&mut motion, START + 1_000, START + 1_200);
+        assert!(frames.iter().any(|frame| (frame.eyes[0].height - frame.eyes[1].height).abs() > 10.0));
     }
 
     #[test]

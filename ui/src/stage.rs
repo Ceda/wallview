@@ -3,17 +3,21 @@
 use std::time::Duration;
 
 use crate::motion::{Motion, Source};
-use crate::voice::Overlay;
+use crate::voice::{Chip, Look, Overlay};
 use crate::voice_render::{self, Area, Label};
 
 pub const BUFFERS: usize = 2;
 const FRAME_FALLBACK: Duration = Duration::from_millis(100);
 const BUSY_RETRY: Duration = Duration::from_millis(4);
+const CHIP_OUT: u64 = 150;
+const WORDS_OUT: u64 = 300;
 
 pub struct Stage {
     motion: Motion,
     overlay: Overlay,
     label: Option<Label>,
+    worded: Look,
+    pending: Option<(u64, Option<Label>)>,
     under: Option<Vec<u8>>,
     drawn: [Area; BUFFERS],
     filled: [bool; BUFFERS],
@@ -31,11 +35,17 @@ pub struct Painted {
 
 impl Stage {
     pub fn enter(overlay: Overlay, label: Option<Label>, under: Option<Vec<u8>>, seed: u64, now: u64) -> Option<Stage> {
-        let pose = overlay.look.as_ref()?.pose;
+        let look = overlay.look.clone()?;
+        let mut motion = Motion::new(look.pose, seed, now);
+        if !look.chip.is_some_and(Chip::listens) {
+            motion.label_in(now, 0);
+        }
         Some(Stage {
-            motion: Motion::new(pose, seed, now),
+            motion,
             overlay,
             label,
+            worded: look,
+            pending: None,
             under,
             drawn: [Area::EMPTY; BUFFERS],
             filled: [false; BUFFERS],
@@ -51,16 +61,52 @@ impl Stage {
     }
 
     pub fn show(&mut self, overlay: Overlay, label: Option<Label>, now: u64) {
-        let Some(pose) = overlay.look.as_ref().map(|look| look.pose) else {
+        let Some(look) = overlay.look.clone() else {
             return;
         };
-        self.motion.show(pose, now);
+        let resumed = self.motion.leaving();
+        let same = self.overlay.look.as_ref().is_some_and(|old| old.chip == look.chip && old.words == look.words);
+        self.motion.show(look.pose, now);
         if overlay.listening_run.is_none() {
             self.motion.microphone_closed(now);
         }
         self.overlay = overlay;
-        self.label = label;
+        if resumed {
+            if look.chip.is_some_and(Chip::listens) {
+                self.motion.label_now();
+            }
+            self.swap(label, look);
+        } else if !same {
+            self.relabel(label, look, now);
+        } else if let Some((_, next)) = &mut self.pending {
+            *next = label;
+        } else {
+            self.label = label;
+        }
         self.filled = [false; BUFFERS];
+    }
+
+    fn swap(&mut self, label: Option<Label>, look: Look) {
+        self.label = label;
+        self.worded = look;
+        self.pending = None;
+    }
+
+    fn relabel(&mut self, label: Option<Label>, look: Look, now: u64) {
+        let listens = |look: &Look| look.chip.is_some_and(Chip::listens);
+        let thinks = matches!(look.chip, None | Some(Chip::Thinking | Chip::ThinkingLong));
+        let worded = self.worded.words.is_some();
+        if listens(&look) {
+            self.motion.label_now();
+            self.swap(label, look);
+        } else if listens(&self.worded) || self.label.is_none() || (worded && !thinks) {
+            self.motion.label_in(now, 0);
+            self.swap(label, look);
+        } else {
+            let out = if worded { WORDS_OUT } else { CHIP_OUT };
+            self.motion.label_in(now, out);
+            self.pending = Some((now + out, label));
+        }
     }
 
     pub fn resumes(&self) -> bool {
@@ -76,6 +122,7 @@ impl Stage {
             return;
         }
         self.motion.leave(now);
+        self.pending = None;
         if self.overlay.look.as_ref().and_then(|look| look.chip).is_some_and(|chip| chip.listens()) {
             self.label = None;
         }
@@ -131,6 +178,11 @@ impl Stage {
     }
 
     pub fn paint(&mut self, index: usize, target: &mut [u8], now: u64) -> Painted {
+        if self.pending.as_ref().is_some_and(|(at, _)| now >= *at) {
+            if let (Some((_, label)), Some(look)) = (self.pending.take(), self.overlay.look.clone()) {
+                self.swap(label, look);
+            }
+        }
         let figure = self.motion.figure(now);
         let label = self.label.as_ref().map(|label| (label, figure.label));
         let content = voice_render::content(&figure, self.label.as_ref());
@@ -195,6 +247,43 @@ mod tests {
         stage.committed(5, 1_050, Duration::from_millis(9));
         assert!(stage.due(1_150));
         assert_eq!(stage.summary(), "2 frames, the longest 9 ms");
+    }
+
+    fn showing(chip: Option<Chip>, words: Option<&str>) -> Overlay {
+        let pose = if chip.is_some_and(Chip::listens) { Pose::Listening } else { Pose::Thinking };
+        let look = Look { pose, chip, words: words.map(str::to_string) };
+        Overlay { look: Some(look), badge: None, listening_run: chip.is_some_and(Chip::listens).then_some(1) }
+    }
+
+    fn text() -> Option<Label> {
+        let mut pixmap = tiny_skia::Pixmap::new(8, 8)?;
+        pixmap.fill(tiny_skia::Color::WHITE);
+        Label::cut(&pixmap)
+    }
+
+    fn label_at(stage: &mut Stage, at: u64) -> f32 {
+        whole(stage, at);
+        stage.motion.figure(at).label
+    }
+
+    #[test]
+    fn the_listening_chip_is_there_at_once_and_others_fade() {
+        let mut stage = Stage::enter(showing(Some(Chip::Listening), None), text(), None, 1, 1_000).expect("a look");
+        assert_eq!(label_at(&mut stage, 1_000), 1.0);
+        stage.show(showing(None, Some("lights on")), text(), 2_000);
+        assert_eq!(label_at(&mut stage, 2_000), 0.0);
+        assert!(label_at(&mut stage, 2_080) > 0.3);
+        assert_eq!(label_at(&mut stage, 2_200), 1.0);
+        stage.show(showing(Some(Chip::Thinking), None), text(), 3_000);
+        assert!(stage.pending.is_some() && label_at(&mut stage, 3_150) > 0.2);
+        assert_eq!(label_at(&mut stage, 3_300), 0.0);
+        assert!(stage.pending.is_none());
+        assert_eq!(label_at(&mut stage, 3_500), 1.0);
+        stage.show(showing(Some(Chip::Listening), None), text(), 4_000);
+        assert_eq!(label_at(&mut stage, 4_000), 1.0);
+        let mut refused = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
+        assert_eq!(label_at(&mut refused, 1_000), 0.0);
+        assert_eq!(label_at(&mut refused, 1_200), 1.0);
     }
 
     #[test]
