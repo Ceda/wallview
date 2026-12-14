@@ -20,6 +20,8 @@ const VERSION: u16 = 0x0000;
 const LAUNCH_STANDALONE_BOOTLOADER: u16 = 0x008F;
 const STANDALONE_BOOTLOADER_NORMAL_MODE: u8 = 1;
 const CUSTOM_FRAME: u16 = 0x0047;
+const GET_VALUE: u16 = 0x00AA;
+const VALUE_VERSION_INFO: u8 = 0x11;
 const ECHO: u16 = 0x0081;
 const SUCCESS: u8 = 0x00;
 const XNCP_FROM: u8 = 13;
@@ -191,8 +193,34 @@ fn parse(buffer: &[u8]) -> Option<Frame> {
     }
 }
 
-fn stack_version(raw: u16) -> String {
-    format!("{}.{}.{}.{}", raw >> 12, (raw >> 8) & 0xF, (raw >> 4) & 0xF, raw & 0xF)
+fn stack_version(raw: u16, version_info: Option<[u8; 4]>) -> String {
+    let reported = [(raw >> 12) as u8, ((raw >> 8) & 0xF) as u8, ((raw >> 4) & 0xF) as u8];
+    let parts = match version_info {
+        Some(release) if release[..3] == reported => release.to_vec(),
+        Some(release) => reported.iter().zip(release).take_while(|(reported, release)| **reported == *release).map(|(part, _)| *part).collect(),
+        None => reported.to_vec(),
+    };
+    if parts.is_empty() {
+        return "unknown".into();
+    }
+    parts.iter().map(u8::to_string).collect::<Vec<_>>().join(".")
+}
+
+fn successful_value(response: &[u8], protocol: u8) -> Option<&[u8]> {
+    let status_size = if protocol >= SL_STATUS_FROM { 4 } else { 1 };
+    let (status, rest) = response.split_at_checked(status_size)?;
+    if status.iter().any(|&byte| byte != SUCCESS) {
+        return None;
+    }
+    let (&length, value) = rest.split_first()?;
+    (length as usize == value.len()).then_some(value)
+}
+
+fn version_info(response: &[u8], protocol: u8) -> Option<[u8; 4]> {
+    match successful_value(response, protocol)? {
+        &[_, _, major, minor, patch, special, ..] => Some([major, minor, patch, special]),
+        _ => None,
+    }
 }
 
 struct Session<'a> {
@@ -271,30 +299,29 @@ impl<'a> Session<'a> {
         (payload[2] as u16 == frame_id).then(|| payload[3..].to_vec())
     }
 
-    fn version(&mut self, desired: u8) -> io::Result<Option<Info>> {
+    fn version(&mut self, desired: u8) -> io::Result<Option<(u8, u16)>> {
         let Some(response) = self.command(VERSION, &[desired])? else {
             return Ok(None);
         };
         if response.len() < 4 {
             return Ok(None);
         }
-        Ok(Some(Info {
-            protocol: response[0],
-            stack_version: stack_version(u16::from_le_bytes([response[2], response[3]])),
-            flow_control: None,
-        }))
+        Ok(Some((response[0], u16::from_le_bytes([response[2], response[3]]))))
     }
 
-    fn negotiate(&mut self) -> io::Result<Option<Info>> {
-        let Some(info) = self.version(LEGACY_PROTOCOL)? else {
+    fn version_info(&mut self) -> io::Result<Option<[u8; 4]>> {
+        Ok(self.command(GET_VALUE, &[VALUE_VERSION_INFO])?.and_then(|response| version_info(&response, self.protocol)))
+    }
+
+    fn negotiate(&mut self) -> io::Result<Option<(u8, u16)>> {
+        let Some((protocol, stack)) = self.version(LEGACY_PROTOCOL)? else {
             return Ok(None);
         };
-        if info.protocol < EXTENDED_FROM {
-            self.protocol = info.protocol;
-            return Ok(Some(info));
+        self.protocol = protocol;
+        if protocol < EXTENDED_FROM {
+            return Ok(Some((protocol, stack)));
         }
-        self.protocol = info.protocol;
-        self.version(info.protocol)
+        self.version(protocol)
     }
 
     fn xncp(&mut self, command: u16) -> io::Result<Option<Vec<u8>>> {
@@ -326,36 +353,29 @@ impl<'a> Session<'a> {
 }
 
 fn xncp_reply(response: &[u8], protocol: u8, command: u16) -> Option<Vec<u8>> {
-    let status_size = if protocol >= SL_STATUS_FROM { 4 } else { 1 };
-    if response.len() < status_size + 1 || response[..status_size].iter().any(|&byte| byte != SUCCESS) {
-        return None;
+    match successful_value(response, protocol)? {
+        &[low, high, SUCCESS, ref reply @ ..] if u16::from_le_bytes([low, high]) == command | XNCP_RESPONSE => Some(reply.to_vec()),
+        _ => None,
     }
-    let (length, reply) = (response[status_size] as usize, &response[status_size + 1..]);
-    if length != reply.len() || reply.len() < 3 {
-        return None;
-    }
-    if u16::from_le_bytes([reply[0], reply[1]]) != command | XNCP_RESPONSE || reply[2] != SUCCESS {
-        return None;
-    }
-    Some(reply[3..].to_vec())
 }
 
 pub fn probe(link: &mut dyn Link) -> io::Result<Option<Info>> {
     let Some(mut session) = Session::reset(link)? else {
         return Ok(None);
     };
-    let Some(info) = session.version(LEGACY_PROTOCOL)? else {
+    let Some((protocol, stack)) = session.version(LEGACY_PROTOCOL)? else {
         return Ok(None);
     };
-    if info.protocol < XNCP_FROM {
-        return Ok(Some(info));
+    let mut version_info = None;
+    let mut flow_control = None;
+    if protocol >= EXTENDED_FROM {
+        session.protocol = protocol;
+        if session.version(protocol)?.is_some() {
+            version_info = session.version_info()?;
+            flow_control = session.flow_control()?;
+        }
     }
-    session.protocol = info.protocol;
-    let flow_control = match session.version(info.protocol)? {
-        Some(_) => session.flow_control()?,
-        None => None,
-    };
-    Ok(Some(Info { flow_control, ..info }))
+    Ok(Some(Info { protocol, stack_version: stack_version(stack, version_info), flow_control }))
 }
 
 fn echo_data(round: usize, size: usize) -> Vec<u8> {
@@ -463,8 +483,25 @@ mod tests {
     }
 
     #[test]
-    fn stack_versions_are_read_from_nibbles() {
-        assert_eq!(stack_version(0x6A10), "6.10.1.0");
-        assert_eq!(stack_version(0x9112), "9.1.1.2");
+    fn stack_versions_take_the_fourth_part_only_from_version_info() {
+        assert_eq!(stack_version(0x9110, Some([9, 1, 1, 2])), "9.1.1.2");
+        assert_eq!(stack_version(0x6A10, Some([6, 10, 1, 0])), "6.10.1.0");
+        assert_eq!(stack_version(0x9110, None), "9.1.1");
+        assert_eq!(stack_version(0x9112, None), "9.1.1");
+        assert_eq!(stack_version(0x9110, Some([9, 2, 0, 0])), "9");
+        assert_eq!(stack_version(0x9100, Some([9, 1, 1, 2])), "9.1");
+        assert_eq!(stack_version(0x9110, Some([8, 1, 1, 2])), "unknown");
+    }
+
+    #[test]
+    fn version_info_is_read_with_the_status_width_of_the_protocol() {
+        assert_eq!(version_info(&[0, 0, 0, 0, 7, 0x00, 0x00, 9, 1, 1, 2, 0xAA], 19), Some([9, 1, 1, 2]));
+        assert_eq!(version_info(&[0x00, 7, 0x34, 0x12, 6, 10, 1, 0, 0xAA], 8), Some([6, 10, 1, 0]));
+        assert_eq!(version_info(&[0x00, 7, 0x00, 0x00, 9, 1, 1, 2, 0xAA], 19), None);
+        assert_eq!(version_info(&[0, 0, 0, 0, 7, 0x00, 0x00, 9, 1, 1, 2, 0xAA], 13), None);
+        assert_eq!(version_info(&[0x0C, 0, 0, 0, 0], 19), None);
+        assert_eq!(version_info(&[0, 0, 0, 0, 8, 0x00, 0x00, 9, 1, 1, 2, 0xAA], 19), None);
+        assert_eq!(version_info(&[0, 0, 0, 0, 3, 0x00, 0x00, 9], 19), None);
+        assert_eq!(version_info(&[0, 0], 19), None);
     }
 }
