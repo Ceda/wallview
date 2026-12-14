@@ -8,12 +8,16 @@ on:
       - "agent/**"
       - "buildroot/board/wallview/rootfs-overlay/usr/sbin/wallview-time-event"
       - "buildroot/board/wallview/rootfs-overlay/usr/share/wallview/chromium/policies.json"
+      - "buildroot/configs/wallview_defconfig"
+      - "ui/src/languages.json"
       - ".github/workflows/agent.yml"
   pull_request:
     paths:
       - "agent/**"
       - "buildroot/board/wallview/rootfs-overlay/usr/sbin/wallview-time-event"
       - "buildroot/board/wallview/rootfs-overlay/usr/share/wallview/chromium/policies.json"
+      - "buildroot/configs/wallview_defconfig"
+      - "ui/src/languages.json"
       - ".github/workflows/agent.yml"
 
 permissions:

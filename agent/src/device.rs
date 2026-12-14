@@ -10,6 +10,7 @@ use crate::command;
 use crate::dark_room::DarkRoom;
 use crate::engine::Engine;
 use crate::kiosk::{self, Restart, Running};
+use crate::language::{Choice, Language};
 use crate::brightness::{Backlight, Brightness, Curve};
 use crate::presence::Presence;
 use crate::radio::Radio;
@@ -84,6 +85,7 @@ pub struct Device {
     pub presence: Presence,
     pub dark_room: DarkRoom,
     pub screensaver: Screensaver,
+    pub language: Language,
     pub voice: Voice,
     pub sound: Sound,
     pub media: Media,
@@ -159,6 +161,7 @@ impl Device {
             presence: Presence::load(),
             dark_room: DarkRoom::default(),
             screensaver: Screensaver::load(read(Path::new(BACKLIGHT).join("bl_power")).as_deref() != Some(BL_POWER_OFF)),
+            language: Language::load(),
             voice: Voice::load(),
             sound: Sound::load(),
             media: Media::new(),
@@ -222,6 +225,18 @@ impl Device {
 
     pub fn restart_kiosk(&self) {
         self.restart(kiosk::running(), false);
+    }
+
+    pub fn choose_language(&self, choice: Choice) {
+        if self.language.select(choice) {
+            self.restart_kiosk();
+        }
+    }
+
+    pub fn home_assistant_language(&self, tag: &str) {
+        if self.language.home_assistant(tag) {
+            self.restart_kiosk();
+        }
     }
 
     pub fn restart_kiosk_signed_out(&self) {

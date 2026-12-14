@@ -1,4 +1,4 @@
-"""The WallView integration: kiosk sign-in, dashboard, incidents and update results and filler words of WallView panels."""
+"""The WallView integration: kiosk sign-in, dashboard, incidents, update results, filler words and language of WallView panels."""
 
 import probatio
 
@@ -24,6 +24,7 @@ from .dashboard import async_restore_on_remove
 from .frontend import async_setup_frontend
 from .incidents import DATA_INCIDENTS, Incidents
 from .issues import DATA_ISSUES, PanelIssues
+from .language import DATA_LANGUAGES, Languages
 from .pairing import (
     DATA_PAIRINGS,
     Pairings,
@@ -84,18 +85,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     await updates.async_load()
     hass.data[DATA_UPDATES] = updates
     hass.bus.async_listen(EVENT_UPDATE_RESULT, updates.async_handle_result)
+    languages = Languages(hass)
+    languages.async_setup()
+    hass.data[DATA_LANGUAGES] = languages
     await async_setup_frontend(hass)
     _async_setup_fillers(hass)
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: WallViewConfigEntry) -> bool:
-    """Set up sign-in, incident replay, update results, repairs and filler words for a panel."""
+    """Set up sign-in, incident replay, update results, repairs, filler words and the language for a panel."""
     entry.async_on_unload(hass.data[DATA_PAIRINGS].async_setup_entry(entry))
     entry.async_on_unload(hass.data[DATA_ISSUES].async_setup_entry(entry))
     entry.async_on_unload(hass.data[DATA_INCIDENTS].async_setup_entry(entry))
     entry.async_on_unload(hass.data[DATA_UPDATES].async_setup_entry(entry))
     entry.async_on_unload(hass.data[DATA_FILLERS].async_setup_entry(entry))
+    entry.async_on_unload(hass.data[DATA_LANGUAGES].async_setup_entry(entry))
     return True
 
 

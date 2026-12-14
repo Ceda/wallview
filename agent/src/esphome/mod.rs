@@ -47,6 +47,7 @@ const PROXY_PASSIVE_SCAN: u32 = 1;
 const PROXY_RAW_ADVERTISEMENTS: u32 = 1 << 5;
 const SIGN_IN_REQUESTED_EVENT: &str = "esphome.wallview_sign_in_requested";
 const VOICE_FILLERS_WANTED_EVENT: &str = "esphome.wallview_voice_fillers_wanted";
+const LANGUAGE_REQUESTED_EVENT: &str = "esphome.wallview_language_requested";
 const UPDATE_RESULT_EVENT: &str = "esphome.wallview_update_result";
 const TIME_REQUEST_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const TIME_REQUEST_RETRY: Duration = Duration::from_secs(30);
@@ -422,6 +423,7 @@ fn serve_client(
     let custom_sounds_at_connect = device.voice.custom_sound_set_valid();
     let mut sound_changes = device.sound.changes();
     let mut screensaver_changes = device.screensaver.changes();
+    let mut language_changes = device.language.changes();
     let mut media_changes = device.media.changes();
     let mut update_changes = device.update.changes();
     let mut sign_in_changes = device.tokens.changes();
@@ -549,6 +551,13 @@ fn serve_client(
                 for (message_type, data) in entities::screensaver_states(device) {
                     sender.send(message_type, &data)?;
                 }
+            }
+        }
+        if device.language.changes() != language_changes {
+            language_changes = device.language.changes();
+            if subscriptions.states {
+                let (message_type, data) = entities::language_state(device);
+                sender.send(message_type, &data)?;
             }
         }
         if device.media.changes() != media_changes {
@@ -843,6 +852,10 @@ fn execute_service(context: &ClientContext, data: &[u8], subscriptions: &mut Sub
         entities::DIAGNOSTICS => run_diagnostics(context, &request, subscriptions),
         entities::VOICE_FILLERS_USE | entities::VOICE_FILLERS_PUT | entities::VOICE_FILLERS_COMMIT => voice_fillers(context, &request),
         entities::REPLAY_INCIDENTS => replay_incidents(context, &request, subscriptions, session),
+        entities::HOME_ASSISTANT_LANGUAGE => {
+            entities::home_assistant_language(context.device, &request, context.sender.keyed());
+            Ok(())
+        }
         _ => {
             entities::handle_service(context.device, &request, context.link);
             Ok(())
@@ -909,7 +922,10 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
             send_message(sender, LIST_ENTITIES_DONE, ListEntitiesDoneResponse::default())?;
         }
         SUBSCRIBE_HOMEASSISTANT_SERVICES_REQUEST => {
-            subscriptions.actions = true;
+            let first = !std::mem::replace(&mut subscriptions.actions, true);
+            if first && key_session.key.is_some() {
+                send_message(sender, HOMEASSISTANT_ACTION_REQUEST, HomeassistantActionRequest { service: LANGUAGE_REQUESTED_EVENT.into(), is_event: true, ..Default::default() })?;
+            }
             let now = Instant::now();
             incidents.subscribe(session, false, true, now);
             if std::mem::take(&mut subscriptions.replay_pending) {
