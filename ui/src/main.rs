@@ -3,6 +3,7 @@ mod facts;
 mod fade;
 #[cfg(any(target_os = "linux", test))]
 mod indicator;
+mod motion;
 mod paint;
 mod screen;
 mod screens;
@@ -10,12 +11,14 @@ mod screens;
 mod service;
 #[cfg(target_os = "linux")]
 mod spike;
+mod stage;
 mod strings;
 mod svgpath;
 mod text;
 #[cfg(any(target_os = "linux", test))]
 mod touch;
 mod voice;
+mod voice_render;
 mod voice_screen;
 #[cfg(target_os = "linux")]
 mod wayland;

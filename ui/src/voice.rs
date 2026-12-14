@@ -13,6 +13,7 @@ const HOLD_ANNOUNCEMENT: u64 = 500;
 const HOLD_TIMER: u64 = 2_000;
 const HOLD_ERROR: u64 = 2_500;
 const HOLD_UNREACHABLE: u64 = 3_000;
+const MAX_FILLER_BLOCKS: usize = 256;
 const MAX_WORDS: usize = 256;
 const ELLIPSIS: char = '\u{2026}';
 
@@ -156,6 +157,8 @@ pub enum Message {
     Outcome(Outcome),
     Refused(Refusal, u64),
     Heard { run: u64, text: String },
+    Level { run: u64, microphone: Option<u8>, speech: Option<u8>, at: u64 },
+    Filler { run: u64, at: u64, until: u64, levels: Vec<u8> },
 }
 
 impl Message {
@@ -166,9 +169,25 @@ impl Message {
             "voice_outcome" => Outcome::from_value(&value).map(Message::Outcome),
             "voice_refused" => Some(Message::Refused(Refusal::from_key(value.get("result")?.as_str()?)?, value.get("at")?.as_u64()?)),
             "voice_heard" => Some(Message::Heard { run: value.get("run")?.as_u64()?, text: kept_words(value.get("text")?.as_str()?) }),
+            "voice_level" => Some(Message::Level {
+                run: value.get("run")?.as_u64()?,
+                microphone: value.get("in").and_then(level),
+                speech: value.get("out").and_then(level),
+                at: value.get("at")?.as_u64()?,
+            }),
+            "voice_filler" => Some(Message::Filler {
+                run: value.get("run")?.as_u64()?,
+                at: value.get("at")?.as_u64()?,
+                until: value.get("until")?.as_u64()?,
+                levels: value.get("levels")?.as_array()?.iter().take(MAX_FILLER_BLOCKS).map(level).collect::<Option<_>>()?,
+            }),
             _ => None,
         }
     }
+}
+
+fn level(value: &Value) -> Option<u8> {
+    value.as_u64().and_then(|level| u8::try_from(level).ok())
 }
 
 fn kept_words(text: &str) -> String {
@@ -358,6 +377,7 @@ impl Voice {
             }
             Message::Refused(refusal, at) => self.refused(refusal, at, now, awake),
             Message::Heard { run, text } => self.heard(run, text, now),
+            Message::Level { .. } | Message::Filler { .. } => {}
         }
     }
 
@@ -500,6 +520,11 @@ impl Voice {
         self.line.as_ref().is_some_and(|line| pose_of(line).is_some()) || self.hold.is_some_and(|hold| now < hold.until)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn run(&self) -> Option<u64> {
+        self.line.map(|line| line.run)
+    }
+
     pub fn shows(&self, now: u64) -> bool {
         self.showing(now)
     }
@@ -618,8 +643,15 @@ mod tests {
             Message::parse(r#"{"type":"voice_heard","run":12,"text":"Turn on the light"}"#),
             Some(Message::Heard { run: 12, text: "Turn on the light".into() })
         );
-        assert_eq!(Message::parse(r#"{"type":"voice_level","run":12,"in":143,"out":null,"at":1}"#), None);
-        assert_eq!(Message::parse(r#"{"type":"voice_filler","run":12,"at":1,"until":2,"levels":[1]}"#), None);
+        assert_eq!(
+            Message::parse(r#"{"type":"voice_level","run":12,"in":143,"out":null,"at":1}"#),
+            Some(Message::Level { run: 12, microphone: Some(143), speech: None, at: 1 })
+        );
+        assert_eq!(
+            Message::parse(r#"{"type":"voice_filler","run":12,"at":1,"until":2,"levels":[1,255]}"#),
+            Some(Message::Filler { run: 12, at: 1, until: 2, levels: vec![1, 255] })
+        );
+        assert_eq!(Message::parse(r#"{"type":"voice_filler","run":12,"at":1,"until":2,"levels":[256]}"#), None);
         assert_eq!(Message::parse(r#"{"type":"state"}"#), None);
         assert_eq!(Message::parse(r#"{"type":"voice_outcome","run":3,"result":"mystery","ended_at":9}"#), None);
         assert_eq!(Message::parse("not json"), None);
