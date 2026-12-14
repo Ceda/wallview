@@ -124,6 +124,7 @@ printf 'version=2\nmode=button\ngain=0\nwake-sound=off\nspeaker-tuning=off\nfoll
 '$PYTHON' -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())' > /data/wallview/api.key
 chmod 600 /data/wallview/api.key
 export STUBS='$WORK'
+export MEASURE='${MEASURE:-}'
 status=0
 for phase in pushed restarted events unkeyed; do
 	[ \$phase != unkeyed ] || rm /data/wallview/api.key
