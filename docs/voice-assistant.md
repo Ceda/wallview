@@ -235,6 +235,8 @@ Runtime test directory `/run/wallview/voice-test/`: it lives in `tmpfs` and is g
 - `<id>.answer.raw`: the answer exactly as written to `aplay` (appended, if one run plays more than one answer stream), after the speaker tuning (the mixer volume is applied later in the codec; after a thinking sound it is the answer alone, without the silence trimmed from its start and without the 25 ms of thinking faded out under it): `S16_LE`, 16 kHz, mono; `answer` in the JSON names the file, its format, rate, channels and size.
 - Privacy: transcripts and answer audio exist only in this directory, only while it exists and only until the next reboot; the agent never logs them. The harness copies what it needs and removes the directory (`rm -r /run/wallview/voice-test`), which ends recording at once for the next run.
 
+The step-by-step procedure for measuring wake word hits, end of speech, latency, the Sound level and the echo canceller in a room with a calibrated talker, with its scripts, is [voice-calibration.md](voice-calibration.md).
+
 ### Wake word engine (#185)
 
 Wake words on the panel run microWakeWord models in the agent's own code, `agent/src/voice/wake/`, without TensorFlow Lite. The mode that uses it is [below](#wake-word-on-the-panel-185).
