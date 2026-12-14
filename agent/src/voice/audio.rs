@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +16,7 @@ use super::measure::{self, InjectedInput};
 use super::microphone::{high_pass, Chunk, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
 use super::prelude::{self, Depth, Ended, Feed, Outlet, Report, Shared, Status, Writer};
 use super::sounds::Thinking;
+use super::trouble::{self, Notify};
 use crate::media::{Claim, Format, Speaker, Tuning, CEILING_DBFS};
 
 pub use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
@@ -227,6 +228,7 @@ fn spawn_reader(
     mut source: impl Read + Send + 'static,
     mut conditioner: Conditioner,
     gain: impl Fn() -> i32 + Send + 'static,
+    backlog: impl Fn() -> usize + Send + 'static,
     deliver: impl Fn(Chunk) -> bool + Send + 'static,
     ended: impl FnOnce(&AtomicBool) + Send + 'static,
     stopping: Arc<AtomicBool>,
@@ -237,7 +239,7 @@ fn spawn_reader(
             match source.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(length) => {
-                    for chunk in conditioner.push(&buffer[..length], gain()) {
+                    for chunk in conditioner.push_with_backlog(&buffer[..length], gain(), backlog()) {
                         if !deliver(chunk) {
                             return;
                         }
@@ -273,6 +275,7 @@ impl Capture {
         echo_cancellation: Option<Preset>,
         injection: Option<measure::Injection>,
         meter: Meter,
+        trouble: Notify,
         deliver: impl Fn(Chunk) -> bool + Send + 'static,
         ended: impl FnOnce(&AtomicBool) + Send + 'static,
     ) -> io::Result<Self> {
@@ -281,7 +284,7 @@ impl Capture {
             let stopping = Arc::new(AtomicBool::new(false));
             let feeding = Arc::new(AtomicBool::new(injection == measure::Injection::WakeWord));
             let input = InjectedInput::new(file, feeding.clone(), stopping.clone());
-            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, deliver, ended, stopping.clone())?;
+            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, || 0, deliver, ended, stopping.clone())?;
             return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding) });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
@@ -290,7 +293,7 @@ impl Capture {
             .args(&arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if echo_cancellation.is_some() { Stdio::piped() } else { Stdio::inherit() })
+            .stderr(Stdio::piped())
             .spawn()?;
         let Some(stdout) = child.stdout.take() else {
             stop(&mut child);
@@ -298,19 +301,16 @@ impl Capture {
         };
         let mut conditioner = Conditioner::new();
         let mut reference = None;
-        let mut watcher = None;
-        if let Some(preset) = echo_cancellation {
-            let microphone_overrun = Arc::new(AtomicBool::new(false));
-            if let Some(stderr) = child.stderr.take() {
-                match echo::watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone()) {
-                    Ok(thread) => watcher = Some(thread),
-                    Err(error) => {
-                        stop(&mut child);
-                        return Err(error);
-                    }
-                }
+        let microphone_overrun = Arc::new(AtomicBool::new(false));
+        let watcher = match child.stderr.take().map(|stderr| watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone(), trouble.clone())).transpose() {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                stop(&mut child);
+                return Err(error);
             }
-            match open_reference() {
+        };
+        if let Some(preset) = echo_cancellation {
+            match open_reference(trouble) {
                 Ok((opened, loopback, reference_overrun)) => {
                     conditioner = Conditioner::with_echo(EchoPath::new(preset, loopback, vec![microphone_overrun, reference_overrun]));
                     reference = Some(opened);
@@ -319,7 +319,8 @@ impl Capture {
             }
         }
         let stopping = Arc::new(AtomicBool::new(false));
-        match spawn_reader(stdout, conditioner.metered(meter), gain, deliver, ended, stopping.clone()) {
+        let descriptor = stdout.as_raw_fd();
+        match spawn_reader(stdout, conditioner.metered(meter), gain, move || piped_bytes(descriptor), deliver, ended, stopping.clone()) {
             Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None }),
             Err(error) => {
                 stop(&mut child);
@@ -338,7 +339,7 @@ impl Capture {
     }
 }
 
-fn open_reference() -> io::Result<(Reference, SharedLoopback, Arc<AtomicBool>)> {
+fn open_reference(trouble: Notify) -> io::Result<(Reference, SharedLoopback, Arc<AtomicBool>)> {
     let (rate, channels) = (echo::REFERENCE_RATE.to_string(), echo::REFERENCE_CHANNELS.to_string());
     let mut child = Command::new("arecord")
         .args(["-q", "-D", echo::REFERENCE_DEVICE, "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &channels, "-F", echo::PERIOD_MICROSECONDS, "-B", echo::BUFFER_MICROSECONDS])
@@ -359,7 +360,7 @@ fn open_reference() -> io::Result<(Reference, SharedLoopback, Arc<AtomicBool>)> 
         .name("voice-reference".into())
         .spawn(move || echo::read_reference(stdout, conditioner, &shared))
         .map(|reader| threads.push(reader))
-        .and_then(|()| echo::watch_overruns(stderr, "voice-reference-log", overrun.clone()))
+        .and_then(|()| watch_overruns(stderr, "voice-reference-log", overrun.clone(), trouble))
         .map(|watcher| threads.push(watcher));
     if let Err(error) = spawned {
         stop(&mut child);
@@ -369,6 +370,14 @@ fn open_reference() -> io::Result<(Reference, SharedLoopback, Arc<AtomicBool>)> 
         return Err(error);
     }
     Ok((Reference { child, threads }, loopback, overrun))
+}
+
+fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, notify: Notify) -> io::Result<JoinHandle<()>> {
+    trouble::watch(stderr, name, notify, move |line| {
+        if line.contains("overrun") {
+            overrun.store(true, Ordering::SeqCst);
+        }
+    })
 }
 
 fn stop(child: &mut Child) {
@@ -453,7 +462,7 @@ fn spawn_player(format: Format, prelude: bool) -> io::Result<Player> {
         .args(aplay_arguments(format, prelude))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(if prelude { Stdio::piped() } else { Stdio::inherit() })
+        .stderr(Stdio::piped())
         .spawn()?;
     let Some(stdin) = child.stdin.take() else {
         stop(&mut child);
@@ -462,24 +471,40 @@ fn spawn_player(format: Format, prelude: bool) -> io::Result<Player> {
     Ok(Player { child, stdin })
 }
 
-fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
+fn piped_bytes_of(descriptor: std::os::fd::RawFd) -> Option<usize> {
     let mut bytes: libc::c_int = 0;
-    let read = unsafe { libc::ioctl(stdin.as_raw_fd(), libc::FIONREAD as _, &mut bytes) };
-    (read == 0).then(|| usize::try_from(bytes).unwrap_or(0) / 2)
+    let read = unsafe { libc::ioctl(descriptor, libc::FIONREAD as _, &mut bytes) };
+    (read == 0).then(|| usize::try_from(bytes).unwrap_or(0))
+}
+
+const PIPE_CAPACITY: usize = 65536;
+
+fn piped_bytes(descriptor: std::os::fd::RawFd) -> usize {
+    piped_bytes_of(descriptor).unwrap_or(PIPE_CAPACITY)
+}
+
+fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
+    piped_bytes_of(stdin.as_raw_fd()).map(|bytes| bytes / 2)
 }
 
 impl Playback {
-    pub fn start(speaker: Claim, format: Format, tap: Option<File>, levels: Option<Tap>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
-        let Player { child, stdin } = spawn_player(format, false)?;
+    pub fn start(speaker: Claim, format: Format, tap: Option<File>, levels: Option<Tap>, trouble: Notify, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+        let Player { mut child, stdin } = spawn_player(format, false)?;
+        if let Some(stderr) = child.stderr.take() {
+            if let Err(error) = trouble::watch(stderr, "voice-playback-log", trouble, |_| {}) {
+                stop(&mut child);
+                return Err(error);
+            }
+        }
         let owner = child.id();
         Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written, OutMeter::new(levels, format), owner))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, levels: Option<Tap>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, levels: Option<Tap>, trouble: Notify, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { mut child, stdin } = spawn_player(VOICE_FORMAT, true)?;
         let shared = Arc::new(Shared::new(set));
-        let watcher = match child.stderr.take().map(|stderr| prelude::count_underruns(stderr, shared.report.clone())).transpose() {
+        let watcher = match child.stderr.take().map(|stderr| prelude::count_underruns(stderr, shared.report.clone(), trouble)).transpose() {
             Ok(watcher) => watcher,
             Err(error) => {
                 stop(&mut child);

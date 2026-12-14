@@ -772,7 +772,7 @@ impl Brightness {
         self.shared.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn kick(&self) {
+    pub fn kick(&self) {
         if let Some(runner) = self.shared.runner.get() {
             runner.unpark();
         }
@@ -956,7 +956,8 @@ pub fn run(device: Device) {
                 crate::push::notify();
             }
         }
-        let moving = next.is_some() || state.moving();
+        device.backlight_sign_frame(now);
+        let moving = next.is_some() || state.moving() || device.backlight_sign_active();
         drop(state);
         if ramping && !moving {
             brightness.changed();
