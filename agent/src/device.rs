@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::bluetooth::Bluetooth;
 use crate::command;
@@ -11,6 +12,7 @@ use crate::dark_room::DarkRoom;
 use crate::engine::Engine;
 use crate::kiosk::{self, Restart, Running};
 use crate::language::{Choice, Language};
+use crate::backlight_sign::Sign;
 use crate::brightness::{Backlight, Brightness, Curve};
 use crate::presence::Presence;
 use crate::radio::Radio;
@@ -82,6 +84,7 @@ pub struct Device {
     pub radio: Radio,
     pub bluetooth: Bluetooth,
     pub brightness_control: Brightness,
+    backlight_sign: Sign,
     pub presence: Presence,
     pub dark_room: DarkRoom,
     pub screensaver: Screensaver,
@@ -130,6 +133,10 @@ fn light_step(scale: f64, integration_s: f64) -> Option<f64> {
     (integration_s > 0.0).then(|| scale * LONGEST_LIGHT_INTEGRATION_S / integration_s.min(LONGEST_LIGHT_INTEGRATION_S))
 }
 
+fn write_duty(duty: u32) {
+    let _ = fs::write(Path::new(BACKLIGHT).join("brightness"), duty.to_string());
+}
+
 fn write_backlight(on: bool) {
     let value = if on { BL_POWER_ON } else { BL_POWER_OFF };
     let _ = fs::write(Path::new(BACKLIGHT).join("bl_power"), value);
@@ -158,6 +165,7 @@ impl Device {
             radio: Radio::load(update.clone()),
             bluetooth: Bluetooth::load(),
             brightness_control: Brightness::load(),
+            backlight_sign: Sign::default(),
             presence: Presence::load(),
             dark_room: DarkRoom::default(),
             screensaver: Screensaver::load(read(Path::new(BACKLIGHT).join("bl_power")).as_deref() != Some(BL_POWER_OFF)),
@@ -309,7 +317,7 @@ impl Device {
     }
 
     pub fn brightness(&self) -> u32 {
-        read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32
+        self.backlight_sign.level_of(read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32)
     }
 
     pub fn backlight_on(&self) -> bool {
@@ -343,8 +351,32 @@ impl Device {
     }
 
     pub fn write_brightness(&self, value: u32) {
-        let value = value.clamp(1, self.max_brightness().max(1));
-        let _ = fs::write(Path::new(BACKLIGHT).join("brightness"), value.to_string());
+        let max_brightness = self.max_brightness().max(1);
+        self.backlight_sign.write_level(value, max_brightness, Instant::now(), write_duty);
+    }
+
+    pub fn start_backlight_sign(&self) -> bool {
+        let started = self.backlight_sign.start(self.brightness().max(1), self.max_brightness().max(1), Instant::now(), write_duty);
+        if started {
+            self.brightness_control.kick();
+        }
+        started
+    }
+
+    pub fn stop_backlight_sign(&self) -> bool {
+        let stopped = self.backlight_sign.stop(write_duty);
+        if stopped {
+            self.brightness_control.kick();
+        }
+        stopped
+    }
+
+    pub fn backlight_sign_active(&self) -> bool {
+        self.backlight_sign.active()
+    }
+
+    pub fn backlight_sign_frame(&self, now: Instant) {
+        self.backlight_sign.frame(self.max_brightness().max(1), now, write_duty);
     }
 
     pub fn set_backlight(&self, on: bool) {
