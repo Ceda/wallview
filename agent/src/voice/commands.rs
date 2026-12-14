@@ -32,7 +32,7 @@ impl Command {
 
 #[derive(Default)]
 pub struct Ui {
-    connection: Option<u64>,
+    pub(super) connection: Option<u64>,
     levels: bool,
     shown: Option<(Option<u64>, Microphone)>,
 }
@@ -50,6 +50,7 @@ impl Ui {
                     Command::Shown { run, microphone } => self.shown = Some((run, microphone)),
                     Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
                 }
+                crate::log_info!("voice: panel UI levels {}, shown {:?}", self.levels, self.shown);
             }
             Input::Closed(connection) if self.connection == Some(connection) => {
                 *self = Ui::default();
@@ -64,6 +65,20 @@ impl Ui {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_ui_state_follows_commands_and_the_close_of_its_connection() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Levels(true)));
+        assert!(ui.levels);
+        ui.apply(Input::Closed(4));
+        assert!(ui.levels);
+        ui.apply(Input::Command(5, Command::Levels(false)));
+        assert_eq!(ui.connection, Some(5));
+        assert!(!ui.levels);
+        ui.apply(Input::Closed(5));
+        assert_eq!(ui.connection, None);
+    }
 
     #[test]
     fn reads_the_three_messages_of_the_ui() {

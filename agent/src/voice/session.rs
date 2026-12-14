@@ -21,7 +21,6 @@ use crate::sound::SPEAKER_HOLD_OFF;
 
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
-use super::commands::Ui;
 use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
 use super::fillers::{FillerRun, Skip};
 use super::listener::{self, Counter, Heard, Listener};
@@ -62,6 +61,7 @@ enum Inbound {
     Microphone(u64, Chunk),
     MicrophoneEnded(u64),
     PlaybackFinished(u64, bool),
+    AnswerWritten,
 }
 
 #[derive(Default)]
@@ -132,7 +132,7 @@ impl Inbox {
             Inbound::Microphone(..) => {
                 self.queued.microphone.fetch_sub(1, Ordering::SeqCst);
             }
-            Inbound::MicrophoneEnded(_) | Inbound::PlaybackFinished(..) => {}
+            Inbound::MicrophoneEnded(_) | Inbound::PlaybackFinished(..) | Inbound::AnswerWritten => {}
         }
     }
 }
@@ -372,7 +372,6 @@ struct Worker {
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
-    ui: Ui,
     block_sent: bool,
     ended_by: Option<Finish>,
 }
@@ -430,7 +429,6 @@ impl Worker {
             pending_press: None,
             levels_run: None,
             mutings,
-            ui: Ui::default(),
             block_sent: false,
             ended_by: None,
         }
@@ -463,13 +461,8 @@ impl Worker {
                 }
                 None => Vec::new(),
             };
+            self.report_facts();
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
-            for input in self.device.voice.take_commands() {
-                self.ui.apply(input);
-            }
-            if mode == Mode::Off && self.run.is_some() {
-                self.ended_by.get_or_insert(if muted { Finish::Muted } else { Finish::Off });
-            }
             let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up());
             if !follow_up_stopped.is_empty() && self.run.is_some() {
                 self.ended_by.get_or_insert(Finish::Stopped);
@@ -506,7 +499,11 @@ impl Worker {
                 self.previews_seen = self.device.voice.preview_requests();
                 self.preview();
             }
+            if let Some(finish) = ended_by_off(muted, mode, self.run.is_some(), self.pipeline.wants_microphone()) {
+                self.ended_by.get_or_insert(finish);
+            }
             actions.extend(self.pipeline.tick(now, mode));
+            self.report_facts();
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
             self.play_due_filler(now);
@@ -517,6 +514,7 @@ impl Worker {
                 failed = true;
                 break;
             }
+            self.report_facts();
             self.manage_listener(mode);
             let actions = self.manage_microphone(now, mode);
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
@@ -555,7 +553,7 @@ impl Worker {
         if !failed {
             failed = refuse_queued_announcements(&self.sender, &self.inbox, &messages).is_err();
         }
-        self.device.voice.update_facts(|facts| *facts = facts.resting());
+        self.device.voice.reset_facts(&self.control);
         self.control.finish();
         self.device.voice.report_session(&self.control, STATUS_DISCONNECTED);
         if failed {
@@ -815,6 +813,7 @@ impl Worker {
                     if self.playback.is_some() || cue_due {
                         stream.fill(0);
                     } else if !self.pipeline.awaiting_start() {
+                        self.block_sent |= self.pipeline.streaming_stage() == Some("speech");
                         if let Some(capture) = &self.capture {
                             capture.start_test_input();
                         }
@@ -822,7 +821,6 @@ impl Worker {
                     if self.playback.is_some() || cue_due || now < self.levels_held_until {
                         self.levels.hold(&stream, self.device.voice.gain());
                     } else {
-                        self.block_sent |= !self.pipeline.awaiting_start() && self.pipeline.streaming_stage() == Some("speech");
                         self.levels.add(&stream, self.device.voice.gain());
                         if self.pipeline.listening(now) && self.speech.add(now, &stream) {
                             self.pipeline.speech_on_the_panel(now);
@@ -833,6 +831,7 @@ impl Worker {
                 }
                 Ok(actions)
             }
+            Inbound::AnswerWritten => Ok(Vec::new()),
             Inbound::PlaybackFinished(generation, played) => {
                 if generation != self.generation || self.playback.is_none() {
                     return Ok(Vec::new());
@@ -1178,11 +1177,11 @@ impl Worker {
     }
 
     fn start_playback(&mut self, format: Format, tap: Option<File>) -> Option<Playback> {
-        let (speaker, finished) = self.next_playback();
-        opened(Playback::start(speaker, format, tap, finished))
+        let (speaker, written, finished) = self.next_playback();
+        opened(Playback::start(speaker, format, tap, written, finished))
     }
 
-    fn next_playback(&mut self) -> (Claim, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
+    fn next_playback(&mut self) -> (Claim, impl Fn() + Send + 'static, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
         self.generation += 1;
         let generation = self.generation;
         let inbox = self.inbox.clone();
@@ -1190,7 +1189,8 @@ impl Worker {
         self.playing_until = Instant::now();
         self.playback_finishing = false;
         let speaker = self.device.media.speaker().claim();
-        (speaker, move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played)))
+        let writing = inbox.clone();
+        (speaker, move || writing.post(Inbound::AnswerWritten), move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played)))
     }
 
     fn preluding(&self) -> bool {
@@ -1212,8 +1212,8 @@ impl Worker {
             return;
         }
         let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
-        let (speaker, finished) = self.next_playback();
-        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, finished));
+        let (speaker, written, finished) = self.next_playback();
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, written, finished));
         self.last_answer_audio = Instant::now();
         if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
             run.watch_prelude(report);
@@ -1487,6 +1487,10 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     }
 }
 
+fn ended_by_off(muted: bool, mode: Mode, has_run: bool, wants_microphone: bool) -> Option<Finish> {
+    (mode == Mode::Off && has_run && wants_microphone).then_some(if muted { Finish::Muted } else { Finish::Off })
+}
+
 fn muted_this_turn(muted: bool, seen: &mut u64, mutings: u64) -> bool {
     muted || std::mem::replace(seen, mutings) != mutings
 }
@@ -1520,7 +1524,7 @@ pub fn play_aside(device: &Device, sound: Vec<u8>) {
         };
         let deadline = Instant::now() + audio::duration(sound.len()) + PLAYBACK_GRACE;
         let (done, finished) = mpsc::channel();
-        match Playback::start(claim, audio::VOICE_FORMAT, None, move |_: &AtomicBool, _: bool| {
+        match Playback::start(claim, audio::VOICE_FORMAT, None, || {}, move |_: &AtomicBool, _: bool| {
             let _ = done.send(());
         }) {
             Ok(mut playback) => {
@@ -1746,6 +1750,15 @@ mod tests {
         assert_eq!(tone_timing(false, false), ToneTiming::Now);
         assert_eq!(tone_timing(true, false), ToneTiming::AfterSound);
         assert_eq!(tone_timing(true, true), ToneTiming::Skip);
+    }
+
+    #[test]
+    fn only_a_run_that_still_needs_the_microphone_ends_by_mute_or_off() {
+        assert_eq!(ended_by_off(true, Mode::Off, true, true), Some(Finish::Muted));
+        assert_eq!(ended_by_off(false, Mode::Off, true, true), Some(Finish::Off));
+        assert_eq!(ended_by_off(true, Mode::Off, true, false), None);
+        assert_eq!(ended_by_off(false, Mode::Off, false, true), None);
+        assert_eq!(ended_by_off(false, Mode::Button, true, true), None);
     }
 
     #[test]

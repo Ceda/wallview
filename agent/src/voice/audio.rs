@@ -398,6 +398,29 @@ impl Drop for Capture {
     }
 }
 
+pub struct FirstWritten {
+    at: Arc<OnceLock<Instant>>,
+    then: Box<dyn Fn() + Send>,
+}
+
+impl FirstWritten {
+    pub fn new(then: impl Fn() + Send + 'static) -> Self {
+        FirstWritten { at: Arc::new(OnceLock::new()), then: Box::new(then) }
+    }
+
+    pub fn set(&self, now: Instant) {
+        if self.at.set(now).is_ok() {
+            (self.then)();
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(test)]
+    pub fn get(&self) -> Option<&Instant> {
+        self.at.get()
+    }
+}
+
 pub struct Playback {
     samples: Option<Sender<Feed>>,
     writer: Option<JoinHandle<()>>,
@@ -446,12 +469,12 @@ fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
 }
 
 impl Playback {
-    pub fn start(speaker: Claim, format: Format, tap: Option<File>, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+    pub fn start(speaker: Claim, format: Format, tap: Option<File>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { child, stdin } = spawn_player(format, false)?;
-        Playback::run(speaker, child, None, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written))
+        Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written))
     }
 
-    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { mut child, stdin } = spawn_player(VOICE_FORMAT, true)?;
         let shared = Arc::new(Shared::new(set));
         let watcher = match child.stderr.take().map(|stderr| prelude::count_underruns(stderr, shared.report.clone())).transpose() {
@@ -463,7 +486,7 @@ impl Playback {
         };
         let owner = child.id();
         let writing = shared.clone();
-        Playback::run(speaker, child, Some(shared), finished, move |received, output, first_written, stopping| {
+        Playback::run(speaker, child, Some(shared), written, finished, move |received, output, first_written, stopping| {
             let mut status = Status::new(owner);
             let mut depth = || Depth { device: status.read(), piped: piped_samples(&stdin) };
             let mut outlet = Outlet::new(&stdin, output, stream_tap, first_written, &writing);
@@ -480,8 +503,9 @@ impl Playback {
         speaker: Claim,
         child: Child,
         prelude: Option<Arc<Shared>>,
+        written: impl Fn() + Send + 'static,
         finished: impl FnOnce(&AtomicBool, bool) + Send + 'static,
-        write: impl FnOnce(Receiver<Feed>, &Speaker, &OnceLock<Instant>, &AtomicBool) -> bool + Send + 'static,
+        write: impl FnOnce(Receiver<Feed>, &Speaker, &FirstWritten, &AtomicBool) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let child = Arc::new(Mutex::new(Some(child)));
         let (samples, received) = mpsc::channel();
@@ -489,10 +513,10 @@ impl Playback {
         let waiting = child.clone();
         let stopping = Arc::new(AtomicBool::new(false));
         let stopped = stopping.clone();
-        let first_written = Arc::new(OnceLock::new());
-        let written = first_written.clone();
+        let first = FirstWritten::new(written);
+        let first_written = first.at.clone();
         let writer = thread::Builder::new().name("voice-playback".into()).spawn(move || {
-            let delivered = write(received, &output, &written, &stopped);
+            let delivered = write(received, &output, &first, &stopped);
             let exited = reap(&waiting);
             if !stopped.load(Ordering::SeqCst) {
                 finished(&stopped, delivered && exited);
@@ -603,7 +627,7 @@ pub(super) fn record(tap: &mut Option<File>, data: &[u8]) {
     }
 }
 
-fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker, format: Format, mut tap: Option<File>, first_written: &OnceLock<Instant>) -> bool {
+fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker, format: Format, mut tap: Option<File>, first_written: &FirstWritten) -> bool {
     let mut tuning = Tuning::new(format.rate, format.channels, speaker.tuned());
     for feed in received {
         let Feed::Answer(data) = feed else {
@@ -615,7 +639,7 @@ fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker,
             return false;
         }
         if !tuned.is_empty() {
-            let _ = first_written.set(Instant::now());
+            first_written.set(Instant::now());
         }
         record(&mut tap, &tuned);
     }

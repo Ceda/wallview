@@ -1,6 +1,6 @@
 mod aec;
 mod announce;
-mod audio;
+pub(crate) mod audio;
 pub mod commands;
 mod custom;
 mod echo;
@@ -21,7 +21,6 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +33,7 @@ use crate::ui::Link;
 
 use aec::Preset;
 
-use commands::Input;
+use commands::{Input, Ui};
 use facts::{Facts, Outcome, Refusal};
 
 use filler_store::Fillers;
@@ -43,7 +42,6 @@ use session::Control;
 pub use sounds::SoundSet;
 pub use session::Session;
 
-const COMMAND_QUEUE: usize = 32;
 const SETTINGS_FILE: &str = "/data/wallview/voice";
 const MUTE_FILE: &str = "/data/wallview/microphone-mute";
 const MUTE_WARNING_EVERY: Duration = Duration::from_secs(60);
@@ -321,10 +319,15 @@ struct Shared {
     presses: Mutex<Presses>,
     session: Mutex<Option<Arc<Control>>>,
     fillers: Fillers,
-    facts: Mutex<Facts>,
+    facts: Mutex<Slot>,
     link: OnceLock<Link>,
-    commands: mpsc::SyncSender<Input>,
-    inputs: Mutex<mpsc::Receiver<Input>>,
+    ui: Mutex<Ui>,
+}
+
+#[derive(Default)]
+struct Slot {
+    facts: Facts,
+    published: Option<(Facts, Mode, bool)>,
 }
 
 #[derive(Clone)]
@@ -384,7 +387,6 @@ impl Voice {
     }
 
     fn new(settings: Settings, muted: bool, file: MuteFile) -> Self {
-        let (commands, inputs) = mpsc::sync_channel(COMMAND_QUEUE);
         Voice {
             shared: Arc::new(Shared {
                 settings: Mutex::new(settings.clone()),
@@ -404,10 +406,9 @@ impl Voice {
                 presses: Mutex::new(Presses::default()),
                 session: Mutex::new(None),
                 fillers: Fillers::default(),
-                facts: Mutex::new(Facts::default()),
+                facts: Mutex::new(Slot::default()),
                 link: OnceLock::new(),
-                commands,
-                inputs: Mutex::new(inputs),
+                ui: Mutex::new(Ui::default()),
             }),
         }
     }
@@ -599,15 +600,20 @@ impl Voice {
     }
 
     pub fn attach(&self, link: Link) {
-        let facts = self.shared.facts.lock().unwrap();
+        let mut slot = self.shared.facts.lock().unwrap();
         if self.shared.link.set(link).is_ok() {
-            self.publish(&facts);
+            self.publish(&mut slot);
         }
     }
 
-    fn publish(&self, facts: &Facts) {
-        if let Some(link) = self.shared.link.get() {
-            link.publish_voice(facts.line(self.mode(), self.muted()));
+    fn publish(&self, slot: &mut Slot) {
+        let Some(link) = self.shared.link.get() else {
+            return;
+        };
+        let current = (slot.facts, self.mode(), self.muted());
+        if slot.published != Some(current) {
+            link.publish_voice(slot.facts.line(current.1, current.2));
+            slot.published = Some(current);
         }
     }
 
@@ -618,10 +624,17 @@ impl Voice {
     }
 
     pub(crate) fn update_facts<T>(&self, change: impl FnOnce(&mut Facts) -> T) -> T {
-        let mut facts = self.shared.facts.lock().unwrap();
-        let changed = change(&mut facts);
-        self.publish(&facts);
+        let mut slot = self.shared.facts.lock().unwrap();
+        let changed = change(&mut slot.facts);
+        self.publish(&mut slot);
         changed
+    }
+
+    fn reset_facts(&self, control: &Arc<Control>) {
+        let current = self.shared.session.lock().unwrap();
+        if current.as_ref().is_none_or(|current| Arc::ptr_eq(current, control)) {
+            self.update_facts(|facts| *facts = facts.resting());
+        }
     }
 
     pub(crate) fn report_outcome(&self, outcome: Outcome) {
@@ -633,14 +646,8 @@ impl Voice {
         self.event(refusal.event());
     }
 
-    pub fn send_command(&self, input: Input) {
-        if self.shared.commands.try_send(input).is_err() {
-            crate::log_notice!("voice: the panel UI is sending faster than the voice thread reads, a message was dropped");
-        }
-    }
-
-    fn take_commands(&self) -> Vec<Input> {
-        self.shared.inputs.lock().unwrap().try_iter().collect()
+    pub fn command(&self, input: Input) {
+        self.shared.ui.lock().unwrap().apply(input);
     }
 
     pub fn status(&self) -> &'static str {
@@ -664,7 +671,7 @@ impl Voice {
     fn changed(&self) {
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
         crate::push::notify();
-        self.publish(&self.shared.facts.lock().unwrap());
+        self.publish(&mut self.shared.facts.lock().unwrap());
     }
 
     pub fn set_wake_sound(&self, on: bool) {
@@ -879,6 +886,17 @@ fn master_level(volume: u32) -> u32 {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn ui_commands_and_closes_are_applied_without_a_session() {
+        use super::commands::Command;
+        let voice = Voice::unmuted();
+        for connection in 0..200 {
+            voice.command(Input::Command(connection, Command::Levels(true)));
+            voice.command(Input::Closed(connection));
+        }
+        assert_eq!(voice.shared.ui.lock().unwrap().connection, None);
+    }
 
     #[test]
     fn volume_follows_the_vendor_speaker_curve() {

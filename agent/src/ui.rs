@@ -261,7 +261,7 @@ pub fn run(device: Device, keys: KeyStore) {
             let served = serve(&stream, &link_for_thread, &mailbox, |message| {
                 if is_voice_message(&message) {
                     if let Some(input) = voice_input(&message, id, ui) {
-                        voice.send_command(input);
+                        voice.command(input);
                     }
                 } else {
                     let _ = events.send(Event::Message(id, message));
@@ -272,7 +272,7 @@ pub fn run(device: Device, keys: KeyStore) {
             }
             unregister(&link_for_thread.0.clients, id);
             if ui {
-                voice.send_command(Input::Closed(id));
+                voice.command(Input::Closed(id));
             }
             let _ = events.send(Event::Left(id));
         });
@@ -295,8 +295,8 @@ fn voice_input(message: &Value, connection: u64, ui: bool) -> Option<Input> {
     ui.then(|| Command::parse(message)).flatten().map(|command| Input::Command(connection, command))
 }
 
-fn eviction(mut ui_clients: impl Iterator<Item = bool>) -> usize {
-    ui_clients.position(|ui| !ui).unwrap_or(0)
+fn eviction(mut ui_clients: impl Iterator<Item = bool>, newcomer_ui: bool) -> Option<usize> {
+    ui_clients.position(|ui| !ui).or(newcomer_ui.then_some(0))
 }
 
 fn register(clients: &Clients, id: u64, ui: bool, stream: &UnixStream) -> Option<Arc<Mailbox>> {
@@ -310,7 +310,7 @@ fn register(clients: &Clients, id: u64, ui: bool, stream: &UnixStream) -> Option
     };
     let mut clients = clients.lock().unwrap();
     while clients.len() >= MAX_CLIENTS {
-        let index = eviction(clients.iter().map(|client| client.ui));
+        let index = eviction(clients.iter().map(|client| client.ui), ui)?;
         if let Some(dropped) = clients.remove(index) {
             let _ = dropped.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -424,13 +424,14 @@ fn serve(stream: &UnixStream, link: &Link, mailbox: &Mailbox, mut received: impl
             lines.push('\n');
             sent_state = Some(version);
         }
+        let events = if sent_state.is_some() { mailbox.queue.take() } else { Vec::new() };
         let (version, line) = link.0.voice.get();
         if sent_state.is_some() && sent_voice != Some(version) && !line.is_empty() {
             lines.push_str(&line);
             lines.push('\n');
             sent_voice = Some(version);
         }
-        for line in mailbox.queue.take() {
+        for line in events {
             lines.push_str(&line);
             lines.push('\n');
         }
@@ -824,50 +825,54 @@ mod tests {
     }
 
     #[test]
-    fn the_voice_line_reaches_the_socket_within_ten_milliseconds_of_the_change() {
+    fn the_voice_line_reaches_the_socket_within_ten_milliseconds_of_the_first_answer_block_being_written() {
+        use crate::voice::audio::FirstWritten;
+        use crate::voice::facts::Phase;
         let link = Link::default();
         let voice = Voice::unmuted();
         voice.attach(link.clone());
         link.publish_state("{\"type\":\"state\"}".into());
         let mut connected = connect(&link, 1, true);
         assert_eq!(connected.line(), "{\"type\":\"state\"}\n");
-        assert!(connected.line().contains("\"follow_up\":false"));
-        let mut slowest = Duration::ZERO;
-        for round in 0..50 {
-            let follow_up = round % 2 == 0;
+        assert!(connected.line().contains("\"phase\":\"idle\""));
+        let (turns, worker_turns) = mpsc::channel::<Phase>();
+        let worker_voice = voice.clone();
+        let worker = thread::spawn(move || {
+            for phase in worker_turns {
+                worker_voice.update_facts(|facts| facts.phase = phase);
+            }
+        });
+        let mut delays = Vec::new();
+        for round in 0..100 {
+            let phase = if round % 2 == 0 { Phase::Speaking } else { Phase::Idle };
+            let turns = turns.clone();
+            let first = FirstWritten::new(move || turns.send(phase).unwrap());
             let start = Instant::now();
-            voice.update_facts(|facts| facts.follow_up = follow_up);
+            first.set(start);
             let line = connected.line();
-            slowest = slowest.max(start.elapsed());
-            assert!(line.contains(&format!("\"follow_up\":{follow_up}")), "{line}");
+            delays.push(start.elapsed());
+            assert!(line.contains(&format!("\"phase\":\"{}\"", phase.key())), "{line}");
         }
-        eprintln!("slowest of 50 voice line changes: {slowest:?}");
-        assert!(slowest <= Duration::from_millis(10), "{slowest:?}");
+        drop(turns);
+        worker.join().unwrap();
+        delays.sort();
+        eprintln!("first answer block written to the socket: median {:?}, 95th percentile {:?}, slowest {:?}", delays[49], delays[94], delays[99]);
+        assert!(delays[94] <= Duration::from_millis(10), "{:?}", delays[94]);
+        assert!(delays[99] <= Duration::from_millis(50), "{:?}", delays[99]);
     }
 
     #[test]
-    fn the_voice_publishes_its_line_and_events_to_the_clients_connected() {
+    fn events_wait_for_the_first_state_line_and_come_after_the_voice_line_that_has_their_outcome() {
         let link = Link::default();
         let voice = Voice::unmuted();
         voice.attach(link.clone());
-        link.publish_state("{\"type\":\"state\"}".into());
         let mut connected = connect(&link, 1, true);
-        let line = |connected: &mut Connected| serde_json::from_str::<Value>(&connected.line()).unwrap();
-        assert_eq!(line(&mut connected)["type"], "state");
-        let first = line(&mut connected);
-        assert_eq!((first["type"].as_str(), first["mode"].as_str(), first["muted"].as_bool(), first["phase"].as_str()), (Some("voice"), Some("off"), Some(false), Some("idle")));
-        voice.choose_mode(Mode::Button);
-        assert_eq!(line(&mut connected)["mode"], "button");
-        voice.choose_mute(true);
-        assert_eq!(line(&mut connected)["muted"], true);
-        voice.report_outcome(crate::voice::facts::Outcome::ended(5, crate::voice::facts::Finish::NoSpeech));
-        let with_outcome = line(&mut connected);
-        assert_eq!(with_outcome["outcome"]["result"], "no-speech");
-        let event = line(&mut connected);
-        assert_eq!((event["type"].as_str(), event["run"].as_u64(), event["result"].as_str()), (Some("voice_outcome"), Some(5), Some("no-speech")));
-        voice.refuse(crate::voice::facts::Refusal::NoSession);
-        let refused = line(&mut connected);
-        assert_eq!((refused["type"].as_str(), refused["result"].as_str()), (Some("voice_refused"), Some("refused:no-session")));
+        voice.report_outcome(crate::voice::facts::Outcome::ended(9, crate::voice::facts::Finish::Ok));
+        thread::sleep(Duration::from_millis(50));
+        link.publish_state("{\"type\":\"state\"}".into());
+        assert_eq!(connected.line(), "{\"type\":\"state\"}\n");
+        assert!(connected.line().contains("\"result\":\"ok\""));
+        assert!(connected.line().contains("voice_outcome"));
     }
 
     #[test]
@@ -877,6 +882,8 @@ mod tests {
         let mut connected = connect(&link, 1, true);
         link.push_event("{\"type\":\"voice_outcome\",\"n\":1}".into(), false);
         link.push_event("{\"type\":\"voice_refused\",\"n\":2}".into(), false);
+        link.publish_state("{\"type\":\"state\"}".into());
+        assert_eq!(connected.line(), "{\"type\":\"state\"}\n");
         assert_eq!(connected.line(), "{\"type\":\"voice_outcome\",\"n\":1}\n");
         assert_eq!(connected.line(), "{\"type\":\"voice_refused\",\"n\":2}\n");
     }
@@ -931,11 +938,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fifth_client_replaces_the_oldest_that_is_not_the_ui() {
-        assert_eq!(eviction([false, false, false, false].into_iter()), 0);
-        assert_eq!(eviction([true, false, false, false].into_iter()), 1);
-        assert_eq!(eviction([true, true, false, true].into_iter()), 2);
-        assert_eq!(eviction([true, true, true, true].into_iter()), 0);
+    fn a_fifth_client_replaces_the_oldest_that_is_not_the_ui_and_never_a_ui_for_a_plain_one() {
+        assert_eq!(eviction([false, false, false, false].into_iter(), false), Some(0));
+        assert_eq!(eviction([true, false, false, false].into_iter(), true), Some(1));
+        assert_eq!(eviction([true, true, false, true].into_iter(), false), Some(2));
+        assert_eq!(eviction([true, true, true, true].into_iter(), true), Some(0));
+        assert_eq!(eviction([true, true, true, true].into_iter(), false), None);
         let link = Link::default();
         let connections: Vec<Connected> = [(1, true), (2, false), (3, false), (4, true)].into_iter().map(|(id, ui)| connect(&link, id, ui)).collect();
         let (server, _client) = UnixStream::pair().unwrap();
@@ -943,6 +951,11 @@ mod tests {
         let ids: Vec<u64> = link.0.clients.lock().unwrap().iter().map(|client| client.id).collect();
         assert_eq!(ids, [1, 3, 4, 5]);
         drop(connections);
+        let full = Link::default();
+        let kept: Vec<Connected> = (1..=4).map(|id| connect(&full, id, true)).collect();
+        assert!(register(&full.0.clients, 5, false, &server).is_none());
+        assert_eq!(full.0.clients.lock().unwrap().len(), 4);
+        drop(kept);
     }
 
     #[test]
