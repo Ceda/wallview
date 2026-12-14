@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(keys, ["cutoff_changes", "input", "minutes", "models", "runs"]);
         let mut keys: Vec<&String> = report["models"]["okay_nabu"].as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["cutoff", "detections", "detections_per_hour", "highest_per_minute", "runs", "runs_with_speech"]);
+        assert_eq!(keys, ["cutoff", "detections", "detections_per_hour", "highest_per_minute", "runs", "runs_with_speech", "sliding_window"]);
         assert_eq!(report["input"], "microphone");
         assert_eq!(report["runs"], json!({"started": 0, "with_speech": 0}));
     }
