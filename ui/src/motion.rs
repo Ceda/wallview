@@ -1660,7 +1660,6 @@ mod tests {
                     motion.show(Pose::Speaking, START + 2_000 + cut);
                     frames.extend(every_millisecond(&mut motion, START + 2_001 + cut, START + 2_600 + cut));
                 }
-                motion.blink_at = u64::MAX;
                 assert_continuous(&frames, &format!("cut after {cut}, leaves {leaves}"));
             }
         }
