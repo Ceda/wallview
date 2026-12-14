@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use tiny_skia::{Color, Pixmap};
 
-use crate::motion::{Eye, Figure, CENTRE};
+use crate::motion::{Eye, Figure, CENTRE, ERROR_SQUINT, EYE_HEIGHT, LINE_HEIGHT};
 
 mod masks {
     include!(concat!(env!("OUT_DIR"), "/masks.rs"));
@@ -190,7 +190,9 @@ fn glows(figure: &Figure) -> Vec<Sprite> {
         return sprites;
     }
     for (side, eye) in figure.eyes.iter().enumerate() {
-        let upright = figure.glow_alpha * (1.0 - figure.tilted);
+        let open = ((eye.height - LINE_HEIGHT) / (EYE_HEIGHT * ERROR_SQUINT - LINE_HEIGHT)).clamp(0.0, 1.0);
+        let tilted = figure.glow_alpha * figure.tilted * open;
+        let upright = figure.glow_alpha - tilted;
         if upright > VISIBLE {
             let upper = masks::GLOWS.iter().position(|(height, ..)| *height >= eye.height).unwrap_or(masks::GLOWS.len() - 1);
             let lower = upper.saturating_sub(1);
@@ -203,8 +205,8 @@ fn glows(figure: &Figure) -> Vec<Sprite> {
                 }
             }
         }
-        if figure.glow_alpha * figure.tilted > VISIBLE {
-            let mut sprite = Sprite::centred(masks::TILTED, eye.x, eye.y, figure.glow_alpha * figure.tilted);
+        if tilted > VISIBLE {
+            let mut sprite = Sprite::centred(masks::TILTED, eye.x, eye.y, tilted);
             sprite.mirrored = side == 0;
             sprites.push(sprite);
         }
