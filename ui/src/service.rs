@@ -15,7 +15,7 @@ use crate::screens::{Kind, View};
 use crate::stage::Stage;
 use crate::strings::Language;
 use crate::text::Fonts;
-use crate::touch::{Action, Contact, Touches};
+use crate::touch::{Action, Contact, Tap, Touches};
 use crate::voice::{Message, Overlay, Voice};
 use crate::voice_render::BUFFER_BYTES;
 use crate::wayland::{copy_pixmap, Event, Presenter};
@@ -76,6 +76,10 @@ fn picture_of(wanted: Option<&Drawn>, mut render: impl FnMut(Kind, &Overlay) -> 
 
 pub fn screen_message(screen: Screen) -> String {
     serde_json::json!({"type": "screen", "name": screen.name()}).to_string()
+}
+
+pub fn stop_message(run: u64) -> String {
+    serde_json::json!({"type": "voice_stop", "run": run}).to_string()
 }
 
 pub fn wake_message() -> String {
@@ -484,6 +488,8 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut heartbeat = Heartbeat { path: options.heartbeat.clone(), written: None };
     let mut tracker = Tracker::default();
     let mut touches = Touches::default();
+    let mut tap = Tap::default();
+    let mut voice_since = 0;
     let mut facts: Option<Facts> = None;
     let mut shown: Option<Shown> = None;
     let mut pending: Option<Pending> = None;
@@ -547,6 +553,9 @@ pub fn run(options: Options) -> Result<(), String> {
                 let label = || crate::voice_screen::layer(&fonts, voiced, strings);
                 match active {
                     Some(active) => {
+                        if active.resumes() {
+                            voice_since = clock_ms;
+                        }
                         if active.resumes() || active.overlay() != voiced {
                             active.show(voiced.clone(), label(), clock_ms);
                         }
@@ -555,6 +564,7 @@ pub fn run(options: Options) -> Result<(), String> {
                         let under = presenter.snapshot();
                         show(&mut presenter, screen)?;
                         stage = Stage::enter(voiced.clone(), label(), under, clock_ms, clock_ms);
+                        voice_since = clock_ms;
                         log(format!("screen {}: voice", screen.name()));
                         pending = None;
                         showing = None;
@@ -856,6 +866,14 @@ pub fn run(options: Options) -> Result<(), String> {
                         log("a touch during the hold counts as the wake's own touch");
                     }
                     last_touch = Some(now);
+                    let shown_since = stage.as_ref().filter(|active| !active.leaving()).map(|_| voice_since);
+                    let at = monotonic_ms();
+                    if tap.handle(contact, !touches.held(), shown_since, at) {
+                        if let Some(run) = voice.tap(at) {
+                            let told = agent.send(&stop_message(run), now);
+                            log(format!("touch on the voice screen, stopping run {run}{}", if told { "" } else { ", no agent to tell" }));
+                        }
+                    }
                     woken |= touches.handle(contact, asleep) == Some(Action::Wake);
                     if held && !touches.held() {
                         last_lift = Some(now);
