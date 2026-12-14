@@ -773,14 +773,16 @@ async def wake_mode(panel):
     await drain()
 
     ui.wake = 0.5
+    answered = len(ui.wake_shown)
+    old_badge = ui.badges[-1]
     lit = time.monotonic()
     set_power(0)
     panel.chunk_log = []
     flags = await wake_run()
     await asyncio.sleep(1.5)
-    check("the display coming on starts a wake word run", flags == 2 and len(ui.wake_shown) == 2)
-    again = ui.wake_shown[1]
-    check("the new period has a larger id than the old one", len(ui.badges) == 2 and ui.badges[1] > ui.badges[0])
+    check("the display coming on starts a wake word run", flags == 2 and len(ui.wake_shown) > answered)
+    again = ui.wake_shown[answered]
+    check("the new period has a larger id than the old one", ui.badges == sorted(set(ui.badges)) and ui.badges[-1] > old_badge)
     check("the earlier confirmation does not count, blocks are zeros until a new one", len(silent(panel, lit)) > 5 and all(entry[0] > again for entry in loud(panel, lit)) and len(loud(panel, again)) > 10)
     check("Voice status says it listens again", status() == LISTENING)
 
@@ -815,6 +817,35 @@ async def wake_mode(panel):
     check("a confirmation with another period's id never counts", other.wake_shown and len(stops) == 1 and not loud(panel, arrived))
     check("and the status says the mode needs the screen", status() == NEEDS_SCREEN)
     await other.stop()
+    await drain()
+
+    delay = panel.entities["screensaver_delay"].key
+    screen = panel.entities["screen"].key
+    panel.api.number_command(delay, 30)
+    clock = await Ui(True, wake=0.2).start()
+    clock.send({"type": "screen", "name": "dashboard"})
+    await wake_run()
+    deadline = time.monotonic() + 45
+    while panel.states.get(screen) != "screensaver" and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    clock.send({"type": "screen", "name": "screensaver"})
+    await asyncio.sleep(1.5)
+    over_clock = time.monotonic()
+    await asyncio.sleep(0.5)
+    with open(f"{BACKLIGHT}/bl_power") as file:
+        power = file.read().strip()
+    check("the badge is confirmed over the lit Clock screensaver", panel.states.get(screen) == "screensaver" and power == "0" and status() == LISTENING and len(loud(panel, over_clock)) > 5)
+    clock.wake = None
+    woken = time.monotonic()
+    clock.send({"type": "wake"})
+    clock.send({"type": "screen", "name": "dashboard"})
+    await asyncio.sleep(3.5)
+    stops = stops_since(woken)
+    check("the confirmation over the Clock does not carry over to the dashboard", not loud(panel, woken + 0.08) and len(silent(panel, woken)) > 5)
+    check("the stream stops 2 s after the display left the Clock", len(stops) == 1 and 1.8 <= stops[0] <= 2.3)
+    check("and Voice status says the mode needs the screen again", status() == NEEDS_SCREEN)
+    panel.api.number_command(delay, 120)
+    await clock.stop()
     await observer.stop()
     panel.api.select_command(mode, "Button only")
     await asyncio.sleep(0.3)

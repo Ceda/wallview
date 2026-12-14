@@ -366,6 +366,8 @@ pub fn screen_shown(sleep: Sleep, screen: Option<&'static str>) -> Option<&'stat
     }
 }
 
+pub type View = (Sleep, Option<&'static str>);
+
 pub fn touch_down(kind: u16, code: u16, value: i32) -> bool {
     match (kind, code) {
         (EV_KEY, BTN_TOUCH) => value == 1,
@@ -498,6 +500,11 @@ impl Screensaver {
     pub fn screen(&self) -> Option<&'static str> {
         let core = self.lock();
         screen_shown(core.saver.sleep(), core.screens.current())
+    }
+
+    pub fn view(&self) -> View {
+        let core = self.lock();
+        (core.saver.sleep(), core.screens.current())
     }
 
     pub fn changes(&self) -> u64 {

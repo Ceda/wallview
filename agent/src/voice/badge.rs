@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::screensaver::View;
+
 pub const WINDOW: Duration = Duration::from_secs(2);
 
 static NEXT_PERIOD: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +36,7 @@ pub struct Observation {
     pub confirmed: Option<(Instant, u64)>,
     pub connected: Option<Instant>,
     pub left: u64,
+    pub view: View,
 }
 
 #[derive(Debug)]
@@ -47,6 +50,7 @@ struct Period {
 struct Epoch {
     connected: Option<Instant>,
     left: u64,
+    view: View,
     period: Option<Period>,
     lost: Option<Cause>,
 }
@@ -70,7 +74,12 @@ impl Badge {
             self.epoch = None;
             return Verdict::Dark;
         }
-        let epoch = self.epoch.get_or_insert(Epoch { connected: observation.connected, left: observation.left, period: None, lost: None });
+        let epoch = self.epoch.get_or_insert(Epoch { connected: observation.connected, left: observation.left, view: observation.view, period: None, lost: None });
+        if epoch.view != observation.view {
+            epoch.view = observation.view;
+            epoch.period = None;
+            epoch.lost = None;
+        }
         if epoch.connected != observation.connected {
             epoch.connected = observation.connected;
             epoch.period = None;
@@ -109,13 +118,17 @@ impl Badge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screensaver::Sleep;
+
+    const DASHBOARD: View = (Sleep::None, Some("dashboard"));
+    const CLOCK: View = (Sleep::Clock, Some("screensaver"));
 
     fn at(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
     }
 
     fn watching(published: bool, confirmed: Option<(Instant, u64)>, connected: Option<Instant>, left: u64) -> Observation {
-        Observation { active: true, lit: true, published, confirmed, connected, left }
+        Observation { active: true, lit: true, published, confirmed, connected, left, view: DASHBOARD }
     }
 
     fn period(badge: &Badge) -> u64 {
@@ -129,10 +142,10 @@ mod tests {
         let connected = Some(at(start, 0));
         assert_eq!(badge.step(start, watching(true, None, connected, 0)), Verdict::Awaiting);
         let id = period(&badge);
-        assert_eq!(badge.step(at(start, 1999), watching(true, None, connected, 0)), Verdict::Awaiting);
         assert_eq!(badge.step(at(start, 100), watching(true, Some((at(start, 90), id + 1)), connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 1500), watching(true, Some((at(start, 90), id)), connected, 0)), Verdict::Confirmed(at(start, 90)));
-        assert_eq!(badge.step(at(start, 5000), watching(true, None, connected, 0)), Verdict::Confirmed(at(start, 90)));
+        assert_eq!(badge.step(at(start, 1500), watching(true, None, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 1999), watching(true, Some((at(start, 1990), id)), connected, 0)), Verdict::Confirmed(at(start, 1990)));
+        assert_eq!(badge.step(at(start, 5000), watching(true, None, connected, 0)), Verdict::Confirmed(at(start, 1990)));
     }
 
     #[test]
@@ -228,6 +241,50 @@ mod tests {
             assert_eq!(badge.period(), None);
         }
         assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn a_change_of_what_the_display_shows_needs_a_new_confirmation() {
+        let changes = [(CLOCK, (Sleep::None, Some("screensaver"))), (CLOCK, (Sleep::Clock, Some("setup"))), (DASHBOARD, (Sleep::None, None)), (DASHBOARD, CLOCK)];
+        for (shown, next) in changes {
+            let start = Instant::now();
+            let mut badge = Badge::default();
+            let connected = Some(at(start, 0));
+            let on = |view, confirmed| Observation { view, ..watching(true, confirmed, connected, 0) };
+            badge.step(start, on(shown, None));
+            let before = period(&badge);
+            let answer = Some((at(start, 50), before));
+            assert_eq!(badge.step(at(start, 100), on(shown, answer)), Verdict::Confirmed(at(start, 50)));
+            assert_eq!(badge.step(at(start, 200), on(next, answer)), Verdict::Awaiting, "{shown:?} -> {next:?}");
+            assert!(period(&badge) > before);
+            assert_eq!(badge.step(at(start, 2199), on(next, answer)), Verdict::Awaiting);
+            assert_eq!(badge.step(at(start, 2200), on(next, answer)), Verdict::Unseen(Cause::Late));
+        }
+    }
+
+    #[test]
+    fn a_change_of_what_the_display_shows_gives_a_late_period_a_new_window() {
+        let start = Instant::now();
+        let mut badge = Badge::default();
+        let connected = Some(at(start, 0));
+        badge.step(start, watching(true, None, connected, 0));
+        assert_eq!(badge.step(at(start, 2000), watching(true, None, connected, 0)), Verdict::Unseen(Cause::Late));
+        let clock = |confirmed| Observation { view: CLOCK, ..watching(true, confirmed, connected, 0) };
+        assert_eq!(badge.step(at(start, 9000), clock(None)), Verdict::Awaiting);
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 9100), clock(Some((at(start, 9050), id)))), Verdict::Confirmed(at(start, 9050)));
+    }
+
+    #[test]
+    fn a_change_of_what_the_display_shows_does_not_reopen_the_stream_after_the_ui_closed() {
+        let start = Instant::now();
+        let mut badge = Badge::default();
+        let connected = Some(at(start, 0));
+        badge.step(start, watching(true, None, connected, 0));
+        assert_eq!(badge.step(at(start, 100), watching(true, None, None, 1)), Verdict::Unseen(Cause::Closed));
+        let gone = Observation { view: (Sleep::None, None), ..watching(true, None, None, 1) };
+        assert_eq!(badge.step(at(start, 200), gone), Verdict::Unseen(Cause::Closed));
+        assert_eq!(badge.period(), None);
     }
 
     #[test]

@@ -836,6 +836,7 @@ impl Worker {
             confirmed,
             connected,
             left,
+            view: self.device.screensaver.view(),
         };
         let verdict = self.badge.step(now, observation);
         if std::mem::replace(&mut self.wake_verdict, verdict) != verdict {
@@ -1815,6 +1816,7 @@ fn cue_plays(follow_up: bool, wake_sound: bool, sign: bool) -> bool {
 mod tests {
     use super::*;
     use crate::api::VoiceAssistantEventData;
+    use crate::screensaver::{Sleep, View};
     use crate::voice::badge::Observation as BadgeObservation;
 
     struct Wake {
@@ -1825,11 +1827,12 @@ mod tests {
         left: u64,
         lit: bool,
         published: bool,
+        view: View,
     }
 
     impl Wake {
         fn new(start: Instant, connected: bool) -> Wake {
-            Wake { badge: Badge::default(), start, confirmed: None, connected: connected.then_some(start), left: 0, lit: true, published: true }
+            Wake { badge: Badge::default(), start, confirmed: None, connected: connected.then_some(start), left: 0, lit: true, published: true, view: (Sleep::None, None) }
         }
 
         fn at(&self, millis: u64) -> Instant {
@@ -1837,7 +1840,7 @@ mod tests {
         }
 
         fn verdict(&mut self, millis: u64) -> Verdict {
-            let observation = BadgeObservation { active: true, lit: self.lit, published: self.published, confirmed: self.confirmed, connected: self.connected, left: self.left };
+            let observation = BadgeObservation { active: true, lit: self.lit, published: self.published, confirmed: self.confirmed, connected: self.connected, left: self.left, view: self.view };
             self.badge.step(self.at(millis), observation)
         }
 
