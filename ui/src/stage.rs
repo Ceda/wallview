@@ -86,7 +86,7 @@ impl Stage {
             if look.chip.is_some_and(Chip::listens) {
                 self.motion.label_now();
                 self.swap(label, look);
-            } else if same || !self.motion.label_shows(now) {
+            } else if (self.worded.chip, &self.worded.words) == (look.chip, &look.words) || !self.motion.label_shows(now) {
                 self.swap(label, look);
             } else {
                 self.relabel(label, look, now);
