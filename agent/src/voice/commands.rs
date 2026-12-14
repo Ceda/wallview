@@ -47,6 +47,7 @@ pub struct Ui {
     pub(super) connection: Option<u64>,
     pub(super) levels: bool,
     pub(super) screen: bool,
+    pub(super) screens: u64,
     pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone, Option<u64>)>,
     speech: Option<(u64, Instant)>,
@@ -85,7 +86,10 @@ impl Ui {
                             _ => {}
                         }
                     }
-                    Command::Screen(voice) => self.screen = voice,
+                    Command::Screen(voice) => {
+                        self.screen = voice;
+                        self.screens += 1;
+                    }
                     Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
                 }
                 if (self.levels, self.screen, self.shown) != before {
@@ -105,6 +109,17 @@ impl Ui {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_screen_report_of_the_ui_counts_also_one_that_leads_back() {
+        let mut ui = Ui::default();
+        for voice in [true, false, true] {
+            ui.apply(Input::Command(3, Command::Screen(voice)));
+        }
+        assert_eq!(ui.screens, 3);
+        ui.apply(Input::Command(3, Command::Levels(true)));
+        assert_eq!(ui.screens, 3);
+    }
 
     #[test]
     fn the_ui_state_follows_commands_and_the_close_of_its_connection() {

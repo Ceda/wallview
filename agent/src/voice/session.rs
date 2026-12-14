@@ -828,7 +828,7 @@ impl Worker {
     }
 
     fn wake_verdict_now(&mut self, now: Instant) -> Verdict {
-        let (confirmed, connected, left) = self.device.voice.wake_badge();
+        let (confirmed, connected, left, screens) = self.device.voice.wake_badge();
         let observation = BadgeObservation {
             active: self.chosen == Mode::WakeWord,
             lit: self.device.display_lit(),
@@ -836,7 +836,7 @@ impl Worker {
             confirmed,
             connected,
             left,
-            view: self.device.screensaver.view(),
+            view: (self.device.screensaver.sleep(), screens),
         };
         let verdict = self.badge.step(now, observation);
         if std::mem::replace(&mut self.wake_verdict, verdict) != verdict {
@@ -1816,7 +1816,8 @@ fn cue_plays(follow_up: bool, wake_sound: bool, sign: bool) -> bool {
 mod tests {
     use super::*;
     use crate::api::VoiceAssistantEventData;
-    use crate::screensaver::{Sleep, View};
+    use crate::screensaver::Sleep;
+    use crate::voice::badge::View;
     use crate::voice::badge::Observation as BadgeObservation;
 
     struct Wake {
@@ -1832,7 +1833,7 @@ mod tests {
 
     impl Wake {
         fn new(start: Instant, connected: bool) -> Wake {
-            Wake { badge: Badge::default(), start, confirmed: None, connected: connected.then_some(start), left: 0, lit: true, published: true, view: (Sleep::None, None) }
+            Wake { badge: Badge::default(), start, confirmed: None, connected: connected.then_some(start), left: 0, lit: true, published: true, view: (Sleep::None, 0) }
         }
 
         fn at(&self, millis: u64) -> Instant {
