@@ -343,10 +343,8 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     for language in Language::all() {
         let directory = output.join(language.code());
         std::fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-        let time = Some(LocalTime { hour: 14, minute: 27, weekday: 0, day: 1, month: 11 });
-        let voice = voice_screen::fixtures(language.code(), time)
-            .into_iter()
-            .map(|(name, kind, overlay, time)| (name, kind, sample(), time, overlay));
+        let voice =
+            voice_screen::fixtures(language.code()).into_iter().map(|(name, kind, overlay, time)| (name, kind, sample(), time, overlay));
         let others = fixtures().into_iter().map(|(name, kind, facts, time)| (name, kind, facts, time, Overlay::NONE));
         for (name, kind, facts, time, overlay) in others.chain(voice) {
             let view = View { kind, facts: &facts, strings: language.strings(), time, overlay: &overlay };

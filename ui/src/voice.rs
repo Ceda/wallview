@@ -296,6 +296,7 @@ pub struct Voice {
     thinking_since: Option<u64>,
     seen_outcome: Option<(u64, u64)>,
     resolved_run: Option<u64>,
+    released: bool,
 }
 
 fn pose_of(line: &Line) -> Option<Pose> {
@@ -307,6 +308,14 @@ fn pose_of(line: &Line) -> Option<Pose> {
         Phase::Listening => Some(Pose::Listening),
         Phase::Waking => Some(Pose::Wake),
         Phase::Idle => (line.microphone == Some(Microphone::Speech)).then_some(Pose::Wake),
+    }
+}
+
+fn announced_span(pose: Pose) -> Option<u64> {
+    match pose {
+        Pose::Announcement => Some(HOLD_ANNOUNCEMENT),
+        Pose::Timer => Some(HOLD_TIMER),
+        _ => None,
     }
 }
 
@@ -340,7 +349,13 @@ impl Voice {
     pub fn apply(&mut self, message: Message, now: u64, awake: bool) {
         match message {
             Message::Line(line) => self.line(line, now),
-            Message::Outcome(outcome) => self.outcome(outcome, now),
+            Message::Outcome(outcome) => {
+                let ending = if self.line.is_some_and(|line| pose_of(&line).is_none()) { self.held(now) } else { None };
+                self.outcome(outcome, ending, now);
+                if self.line.is_some_and(|line| matches!(line.phase, Phase::Announcing | Phase::Timer)) {
+                    self.hold = None;
+                }
+            }
             Message::Refused(refusal, at) => self.refused(refusal, at, now, awake),
             Message::Heard { run, text } => self.heard(run, text, now),
         }
@@ -352,14 +367,19 @@ impl Voice {
         let pose = pose_of(&line);
         let new_run = before.is_none_or(|before| before.run != line.run);
         let announced = matches!(line.phase, Phase::Announcing | Phase::Timer);
-        if self.hold.is_some_and(|hold| hold.run != line.run || announced) {
+        if self.hold.is_some_and(|hold| hold.run != line.run) {
             self.hold = None;
         }
         if new_run || line.microphone == Some(Microphone::Speech) {
             self.words = None;
         }
-        if new_run {
+        let appears = pose.is_some() && before_pose.is_none();
+        let starts = appears || pose.is_some() && (new_run || before.is_some_and(|before| before.phase != line.phase));
+        if new_run || appears || announced && starts {
             self.cover = None;
+        }
+        if announced && starts {
+            self.words = None;
         }
         if pose == Some(Pose::Thinking) {
             if before_pose != Some(Pose::Thinking) || new_run {
@@ -369,9 +389,16 @@ impl Voice {
             self.thinking_since = None;
         }
         if let Some(outcome) = line.outcome {
-            self.outcome(outcome, now);
+            let ending = if pose.is_none() { before_pose.or_else(|| self.held(now)) } else { None };
+            self.outcome(outcome, ending, now);
         }
-        if pose.is_none() && self.hold.is_none() {
+        if announced {
+            self.hold = None;
+        }
+        if starts {
+            self.released = false;
+        }
+        if pose.is_none() && self.hold.is_none() && !self.released {
             self.hold = self.implicit_hold(before_pose, &line, now);
         }
         if let Some(pose) = pose {
@@ -381,16 +408,20 @@ impl Voice {
     }
 
     fn implicit_hold(&self, before: Option<Pose>, line: &Line, now: u64) -> Option<Hold> {
-        let (pose, span) = match before? {
-            Pose::Announcement => (Pose::Announcement, HOLD_ANNOUNCEMENT),
-            Pose::Timer => (Pose::Timer, HOLD_TIMER),
-            pose if pose.of_run() && self.resolved_run != Some(line.run) => (pose, HOLD_ANSWER),
-            _ => return None,
+        let pose = before?;
+        let span = match announced_span(pose) {
+            Some(span) => span,
+            None if pose.of_run() && self.resolved_run != Some(line.run) => HOLD_ANSWER,
+            None => return None,
         };
         Some(Hold { run: line.run, pose, chip: None, until: now + span })
     }
 
-    fn outcome(&mut self, outcome: Outcome, now: u64) {
+    fn held(&self, now: u64) -> Option<Pose> {
+        self.hold.filter(|hold| now < hold.until).map(|hold| hold.pose)
+    }
+
+    fn outcome(&mut self, outcome: Outcome, ending: Option<Pose>, now: u64) {
         let key = (outcome.run, outcome.ended_at);
         if self.seen_outcome == Some(key) {
             return;
@@ -400,12 +431,23 @@ impl Voice {
         let (pose, chip, span) = match (outcome.finish, outcome_look(outcome.finish)) {
             (Finish::Stopped, _) => {
                 self.hold = None;
+                self.released = true;
                 return;
             }
-            (Finish::Ok, _) => match self.last_pose {
-                Some((run, pose)) if run == outcome.run && pose.of_run() => (pose, None, HOLD_ANSWER),
-                _ => return,
-            },
+            (Finish::Ok, _) => {
+                let Some((_, last)) = self.last_pose.filter(|(run, _)| *run == outcome.run) else {
+                    return;
+                };
+                match ending.and_then(|pose| Some((pose, announced_span(pose)?))) {
+                    Some((pose, span)) => {
+                        self.released = true;
+                        self.hold = None;
+                        (pose, None, span)
+                    }
+                    None if last.of_run() => (last, None, HOLD_ANSWER),
+                    None => return,
+                }
+            }
             (_, Some((pose, chip, span))) => (pose, Some(chip), span),
             (_, None) => return,
         };
@@ -766,6 +808,75 @@ mod tests {
 
     fn voice_with_run_over() -> Voice {
         voice(&[line(Phase::Thinking, None, 3)])
+    }
+
+    #[test]
+    fn a_stopped_timer_or_announcement_leaves_at_once() {
+        for phase in [Phase::Timer, Phase::Announcing] {
+            let stopped = Line { outcome: Some(outcome(3, Finish::Stopped, NOW)), ..line(Phase::Idle, None, 3) };
+            assert_eq!(pose(&voice(&[line(phase, None, 3), stopped]), NOW), None, "{phase:?}");
+            let mut early = voice(&[line(phase, None, 3)]);
+            early.apply(Message::Outcome(outcome(3, Finish::Stopped, NOW)), NOW, true);
+            early.apply(Message::Line(line(Phase::Idle, None, 3)), NOW + 10, true);
+            assert_eq!(pose(&early, NOW + 10), None, "{phase:?}");
+        }
+        let mut next = voice(&[line(Phase::Thinking, None, 3), line(Phase::Idle, None, 3)]);
+        next.apply(Message::Outcome(outcome(3, Finish::Stopped, NOW)), NOW, true);
+        next.apply(Message::Line(line(Phase::Timer, None, 3)), NOW + 100, true);
+        next.apply(Message::Line(line(Phase::Idle, None, 3)), NOW + 200, true);
+        assert_eq!(pose(&next, NOW + 2_199), Some(Pose::Timer));
+        assert_eq!(pose(&next, NOW + 2_200), None);
+    }
+
+    #[test]
+    fn an_ok_outcome_counts_a_timer_or_announcement_hold_from_its_end() {
+        for (phase, shown, span) in [(Phase::Timer, Pose::Timer, 2_000), (Phase::Announcing, Pose::Announcement, 500)] {
+            let ended = |at| Line { outcome: Some(outcome(3, Finish::Ok, at)), ..line(Phase::Idle, None, 3) };
+            let held = voice(&[line(phase, None, 3), ended(NOW - 100)]);
+            assert_eq!(pose(&held, NOW + span - 101), Some(shown));
+            assert_eq!(pose(&held, NOW + span - 100), None);
+            assert_eq!(pose(&voice(&[line(phase, None, 3), ended(NOW - span)]), NOW), None);
+            let mut late = voice(&[line(phase, None, 3), line(Phase::Idle, None, 3)]);
+            late.apply(Message::Outcome(outcome(3, Finish::Ok, NOW - span)), NOW, true);
+            assert_eq!(pose(&late, NOW), None);
+        }
+    }
+
+    #[test]
+    fn an_outcome_that_arrives_as_a_timer_starts_leaves_the_timer_its_hold() {
+        for finish in [Finish::Ok, Finish::Failed] {
+            let ringing = Line { outcome: Some(outcome(3, finish, NOW)), ..line(Phase::Timer, None, 3) };
+            let mut early = voice(&[line(Phase::Speaking, None, 3), line(Phase::Timer, None, 3)]);
+            early.apply(Message::Outcome(outcome(3, finish, NOW)), NOW, true);
+            for mut voice in [voice(&[line(Phase::Speaking, None, 3), ringing]), early] {
+                voice.apply(Message::Line(line(Phase::Idle, None, 3)), NOW + 100, true);
+                assert_eq!(pose(&voice, NOW + 2_099), Some(Pose::Timer), "{finish:?}");
+                assert_eq!(pose(&voice, NOW + 2_100), None, "{finish:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_announcement_that_interrupts_a_run_still_holds_after_it() {
+        let interrupted = Line { outcome: Some(outcome(3, Finish::Interrupted, NOW)), ..line(Phase::Announcing, None, 3) };
+        let voice = voice(&[line(Phase::Thinking, None, 3), interrupted, line(Phase::Idle, None, 3)]);
+        assert_eq!(pose(&voice, NOW + 499), Some(Pose::Announcement));
+        assert_eq!(pose(&voice, NOW + 500), None);
+    }
+
+    #[test]
+    fn a_timer_or_announcement_that_starts_drops_the_refusal_chip_of_before() {
+        for (phase, label) in [(Phase::Timer, Chip::Timer), (Phase::Announcing, Chip::Announcement)] {
+            for before in [&[line(Phase::Speaking, None, 3)][..], &[line(Phase::Speaking, None, 3), line(Phase::Idle, None, 3)]] {
+                let mut voice = voice(before);
+                voice.apply(Message::Refused(Refusal::Busy, NOW), NOW, true);
+                voice.apply(Message::Line(line(phase, None, 3)), NOW + 100, true);
+                assert_eq!(chip(&voice, NOW + 100), Some(label));
+                voice.apply(Message::Refused(Refusal::Muted, NOW + 200), NOW + 200, true);
+                voice.apply(Message::Line(line(phase, None, 3)), NOW + 300, true);
+                assert_eq!(chip(&voice, NOW + 300), Some(Chip::MicrophoneOff));
+            }
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ const EYE_COLORS_GREY: [[u8; 3]; 3] = [[196, 205, 218], [220, 226, 234], [176, 1
 
 const CHIP_TOP: f32 = 236.0;
 const CHIP_HEIGHT: f32 = 40.0;
-const CHIP_HEIGHT_TWO_LINES: f32 = 48.0;
+const CHIP_HEIGHT_TWO_LINES: f32 = 50.0;
 const CHIP_RADIUS: f32 = 20.0;
 const CHIP_PADDING_LEFT: f32 = 13.333;
 const CHIP_PADDING_RIGHT: f32 = 17.333;
@@ -435,17 +435,24 @@ fn fits(fonts: &Fonts, template: &str, text: &str) -> bool {
 }
 
 pub fn fitted_words(fonts: &Fonts, template: &str, text: &str) -> String {
+    cut_to_fit(text, |candidate| fits(fonts, template, candidate))
+}
+
+fn cut_to_fit(text: &str, fits: impl Fn(&str) -> bool) -> String {
     let text = text.trim();
-    if fits(fonts, template, text) {
+    if fits(text) {
         return text.to_string();
     }
     let rest = text.strip_prefix(ELLIPSIS).unwrap_or(text).trim_start();
     let candidate = |start: usize| format!("{ELLIPSIS}{}", rest[start..].trim_start());
-    let word_starts: Vec<usize> =
-        rest.char_indices().filter(|(_, character)| character.is_whitespace()).map(|(index, _)| index + 1).collect();
+    let word_starts: Vec<usize> = rest
+        .char_indices()
+        .filter(|(_, character)| character.is_whitespace())
+        .map(|(index, character)| index + character.len_utf8())
+        .collect();
     let character_starts: Vec<usize> = rest.char_indices().map(|(index, _)| index).collect();
     for starts in [word_starts, character_starts] {
-        let first = starts.partition_point(|start| !fits(fonts, template, &candidate(*start)));
+        let first = starts.partition_point(|start| !fits(&candidate(*start)));
         if let Some(start) = starts.get(first) {
             return candidate(*start);
         }
@@ -486,8 +493,10 @@ fn pose_look(pose: Pose, chip: Option<Chip>, words: Option<&str>) -> Overlay {
     Overlay { look: Some(Look { pose, chip, words: words.map(str::to_string) }), badge: None, listening_run: None }
 }
 
-pub fn fixtures(code: &str, time: Option<LocalTime>) -> Vec<(&'static str, Kind, Overlay, Option<LocalTime>)> {
+pub fn fixtures(code: &str) -> Vec<(&'static str, Kind, Overlay, Option<LocalTime>)> {
     let (short, long) = if code == "cs" { WORDS_CZECH } else { WORDS_ENGLISH };
+    let (weekday, month) = if code == "cs" { (3, 10) } else { (2, 8) };
+    let longest_date = |hour, minute| Some(LocalTime { hour, minute, weekday, day: 30, month });
     let badge = Some(Badge { id: None });
     let speaking = || pose_look(Pose::Speaking, None, None);
     let listening_run = |overlay: Overlay| Overlay { listening_run: Some(1), ..overlay };
@@ -517,8 +526,8 @@ pub fn fixtures(code: &str, time: Option<LocalTime>) -> Vec<(&'static str, Kind,
     let voice = rows.into_iter().map(|(name, overlay)| (name, Kind::Voice, overlay, None));
     let clock = Overlay { look: None, badge, listening_run: None };
     let over_clock = [
-        ("screensaver-badge", Kind::Clock { night: false }, clock.clone(), time),
-        ("screensaver-badge-night", Kind::Clock { night: true }, clock, time),
+        ("screensaver-badge", Kind::Clock { night: false }, clock.clone(), longest_date(10, 16)),
+        ("screensaver-badge-night", Kind::Clock { night: true }, clock, longest_date(0, 8)),
     ];
     voice.chain(over_clock).collect()
 }
@@ -588,6 +597,16 @@ mod tests {
         assert_eq!(lit(&wake, 240, 60), lit(background(), 240, 60));
         let listening = rendered(Pose::Listening);
         assert_ne!(lit(&listening, 304, 210), lit(background(), 304, 210));
+    }
+
+    #[test]
+    fn words_are_cut_at_whitespace_of_any_width() {
+        for space in [' ', '\u{a0}', '\u{2009}', '\u{202f}', '\u{3000}'] {
+            let text = ["žluťoučký", "kůň", "úpěl", "ďábelské", "ódy"].join(&space.to_string());
+            let cut = cut_to_fit(&text, |candidate| candidate.chars().count() <= 14);
+            assert_eq!(cut, format!("{ELLIPSIS}ďábelské{space}ódy"), "{space:?}");
+        }
+        assert_eq!(cut_to_fit("žluťoučkýkůň", |candidate| candidate.chars().count() <= 5), format!("{ELLIPSIS}ýkůň"));
     }
 
     #[test]
