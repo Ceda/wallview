@@ -1427,8 +1427,13 @@ mod tests {
         for (period, (reference_bytes, microphone_bytes)) in scene.reference.iter().zip(&scene.microphone).enumerate() {
             echo::deliver(&mut reference, reference_bytes, &loopback);
             let first = conditioner.begin(microphone_bytes, 12, 0);
-            let expected: Vec<Vec<u8>> = plain.push(microphone_bytes, 12).into_iter().map(|chunk| chunk.stream).collect();
-            assert_eq!(first.iter().map(|chunk| chunk.stream.clone()).collect::<Vec<_>>(), expected, "period {period}");
+            let expected = plain.push(microphone_bytes, 12);
+            assert_eq!(first.len(), expected.len(), "period {period}");
+            for (chunk, plain) in first.iter().zip(&expected) {
+                assert_eq!(chunk.stream, plain.stream, "period {period}");
+                let shift = plain.captured.saturating_duration_since(chunk.captured);
+                assert!(shift < Duration::from_millis(10), "period {period}: {shift:?}");
+            }
             let rest = conditioner.complete();
             assert!(rest.iter().all(|chunk| chunk.stream.is_empty()), "period {period}");
             if PLAYING.start + 100 < period && period < PLAYING.end - 20 {
