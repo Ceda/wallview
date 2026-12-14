@@ -99,7 +99,7 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 <body>
 <div class="page">
 <h1>Voice assistant screen</h1>
-<p class="lead">Prototype of the native voice assistant screen at the panel's 480×480 px (one CSS px = one panel px). Pick a state or play a run; tap the screen to stop a run (taps in the first 150 ms are ignored); the dashboard's Assistant tile starts a run as a Listen press would. Levels are simulated speech, sampled every 32 ms as the agent would send them, then smoothed by the halo follower and the eye follower; the random syllables and blinks are seeded, so every load plays the same. The agent facts show what the speaker plays at each moment. Query parameters for headless use: <code>run</code>, <code>state</code>, <code>night=1</code>, <code>reduced=1</code>, <code>lang=cs</code>, <code>fps=30|static</code>, <code>sleep=clock|black|off</code>, <code>badge=1</code>, <code>level=speech|slider|silence</code>, <code>seed</code>. Design: <code>docs/design/voice-assistant-screen.md</code>.</p>
+<p class="lead">Prototype of the native voice assistant screen at the panel's 480×480 px (one CSS px = one panel px). Pick a state or play a run; tap the screen to stop a run (taps in the first 150 ms are ignored); the dashboard's Assistant tile starts a run as a Listen press would. Levels are simulated speech, sampled every 32 ms as the agent would send them, then smoothed by the halo follower and the eye follower; the random syllables and blinks are seeded, so every load plays the same. The agent facts show what the speaker plays at each moment. Query parameters for headless use: <code>run</code>, <code>state</code>, <code>night=1</code>, <code>lang=cs</code>, <code>fps=30|static</code>, <code>sleep=clock|black|off</code>, <code>badge=1</code>, <code>level=speech|slider|silence</code>, <code>seed</code>. Design: <code>docs/design/voice-assistant-screen.md</code>.</p>
 <div class="layout">
 	<div class="bezel" id="bezel">
 		<div class="screen hidden-overlay" id="screen">
@@ -176,7 +176,6 @@ pre { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.
 		<div class="group">
 			<h2>Conditions</h2>
 			<label><input type="checkbox" id="night"> dark room (night palette)</label>
-			<label><input type="checkbox" id="reduced"> reduce motion</label>
 			<div style="margin:2px 0 8px">before the run:
 				<label><input type="radio" name="sleep" value="none" checked> awake</label>
 				<label><input type="radio" name="sleep" value="clock"> clock</label>
@@ -282,7 +281,7 @@ const EASE = {
 	spring: bezier(0.34, 1.56, 0.64, 1)
 };
 
-const opts = { night: false, reduced: false, sleep: "none", haWake: false, lang: "en", fps: "60", src: "speech" };
+const opts = { night: false, sleep: "none", haWake: false, lang: "en", fps: "60", src: "speech" };
 const screenEl = document.getElementById("screen");
 const dash = document.getElementById("dash");
 const canvas = document.getElementById("canvas");
@@ -329,21 +328,16 @@ function value(name, now) {
 	return v;
 }
 function motionMode() {
-	if (opts.fps === "static") return "static";
-	if (opts.reduced) return "reduced";
-	return "full";
+	return opts.fps === "static" ? "static" : "full";
 }
 function span(dur) {
-	const mode = motionMode();
-	if (mode === "static") return 0;
-	return mode === "reduced" && dur > 0 ? 150 : dur;
+	return motionMode() === "static" ? 0 : dur;
 }
 function set(name, to, dur = 0, ease = "move", delay = 0) {
 	const now = performance.now();
-	const mode = motionMode();
-	let d = dur, e = EASE[ease];
-	if (mode === "static") { d = 0; delay = 0; }
-	else if (mode === "reduced" && d > 0) { d = 150; e = EASE.move; }
+	let d = dur;
+	const e = EASE[ease];
+	if (motionMode() === "static") { d = 0; delay = 0; }
 	const p = params[name];
 	const t0 = now + delay;
 	const from = value(name, t0);
@@ -466,7 +460,6 @@ function updateWords(now) {
 }
 function hear(key) {
 	heard = key;
-	if (motionMode() !== "full" && state === "thinking" && stateChip) return;
 	wordsUntil = performance.now() + WORDS_MS;
 }
 
@@ -527,13 +520,12 @@ function freezeGaze(now) {
 }
 function resetPose(keepGlow, keep = []) {
 	const now = performance.now();
-	const tilted = value("tilt", now) > 0.1;
 	freezeGaze(now);
 	set("scale", 1, 240);
 	set("gx", 0, 240);
 	if (!keep.includes("gy")) set("gy", 0, 240);
 	set("tilt", 0, 90);
-	set("squint", 1, 240, "move", tilted && motionMode() === "reduced" ? 100 : 0);
+	set("squint", 1, 240);
 	set("asym", 0, 240);
 	set("band", BAND.rest, 300);
 	set("grey", 0, 300);
@@ -623,8 +615,7 @@ function enter(next) {
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("glance", 1, 0);
-		const soon = motionMode() === "full" ? 4000 : 1500;
-		thinkTimers.push(setTimeout(() => { stateChip = chipSpec("thinking", "dots", TEXT2, true); }, soon));
+		thinkTimers.push(setTimeout(() => { stateChip = chipSpec("thinking", "dots", TEXT2, true); }, 4000));
 		thinkTimers.push(setTimeout(() => { stateChip = chipSpec("thinking_long", "dots", TEXT2, true); }, 15000));
 		break;
 	}
@@ -658,7 +649,7 @@ function enter(next) {
 		resetPose(true);
 		setGlow(COLOR.grey, 0.5, 300);
 		set("squint", 0.36, 240, "enter");
-		set("tilt", 15, 200, "move", motionMode() === "full" ? 90 : span(240));
+		set("tilt", 15, 200, "move", 90);
 		set("gy", 9, 240);
 		set("grey", 1, 300);
 		break;
@@ -694,8 +685,7 @@ function enter(next) {
 			const d = opening === "cut" ? 80 : 0;
 			set("squint", 0.72, 100, "enter", d);
 			set("squint", 0.76, 140, "move", d + 100);
-		} else if (opening === "cut") jump("squint", 0.76);
-		else set("squint", 0.76, 150);
+		} else jump("squint", 0.76);
 	}
 	markButtons();
 }
@@ -1085,7 +1075,7 @@ document.querySelectorAll("[data-state]").forEach(b => b.addEventListener("click
 	answerPlaying = s === "speaking" || s === "announcing";
 	if (s === "thinking") {
 		hear("heard_1");
-		note("The recognised words show for 3 s; the chip says “One moment” after 4 s (after 1.5 s with reduced motion) and “Still working on it” after 15 s.");
+		note("The recognised words show for 3 s; the chip says “One moment” after 4 s and “Still working on it” after 15 s.");
 	}
 	if (s === "thinkingaloud") {
 		enter("thinking");
@@ -1104,7 +1094,6 @@ function bindCheck(id, key, fn) {
 	document.getElementById(id).addEventListener("change", e => { opts[key] = e.target.checked; if (fn) fn(); });
 }
 bindCheck("night", "night");
-bindCheck("reduced", "reduced");
 document.querySelectorAll("input[name=sleep]").forEach(r => r.addEventListener("change", e => {
 	opts.sleep = e.target.value;
 	if (state === "hidden") applySleep(opts.sleep);
@@ -1335,7 +1324,6 @@ function draw(now) {
 	ctx.globalAlpha = 1;
 
 	const live = mode !== "static";
-	const full = mode === "full";
 	const night = opts.night;
 	const inL = live ? level.inF : 0;
 	const outL = live ? level.outF : 0;
@@ -1367,25 +1355,23 @@ function draw(now) {
 		ctx.fillRect(CX - HALO.outer, CY - HALO.outer, 2 * HALO.outer, 2 * HALO.outer);
 	}
 
-	const glance = full ? value("glance", now) : 0;
+	const glance = live ? value("glance", now) : 0;
 	const sway = swayX(now);
 	const bobAmt = value("bob", now);
 	const levelH = value("levelH", now);
 	const scale = value("scale", now);
 	const fillerBob = value("fillerBob", now);
 	const dip = (glance > 0.001 ? glance * saccadeDip(now) : 0) + value("hold", now) * frozenY;
-	const gy = value("gy", now) + dip - (full ? 10.5 * outE * bobAmt + FILLER.bob * outE * fillerBob : 0);
+	const gy = value("gy", now) + dip - (live ? 10.5 * outE * bobAmt + FILLER.bob * outE * fillerBob : 0);
 	let heightGain = 1, widthGain = 1;
-	if (full) {
+	if (live) {
 		const breath = BREATH.amount * levelH * (1 - inE) * Math.sin((now - since.listening) / BREATH.period * 2 * Math.PI);
 		heightGain = 1 + 0.12 * inE * levelH + 0.15 * outE * bobAmt + FILLER.height * outE * fillerBob + breath;
 		widthGain = 1 - 0.05 * inE * levelH - 0.06 * outE * bobAmt - FILLER.width * outE * fillerBob;
-	} else if (night && live) {
-		heightGain = 1 + 0.03 * (inE * levelH + outE * bobAmt);
 	}
-	const blink = blinkFactor(now, full && value("blinkOn", now) > 0.5);
+	const blink = blinkFactor(now, live && value("blinkOn", now) > 0.5);
 	const stretch = value("open", now) * value("raise", now) * blink;
-	const squash = full ? Math.max(0.94, Math.min(1.12, 1 + 0.12 * (1 - stretch))) : 1;
+	const squash = live ? Math.max(0.94, Math.min(1.12, 1 + 0.12 * (1 - stretch))) : 1;
 	const squint = value("squint", now), asym = value("asym", now);
 	const w = EYE_W * scale * widthGain * squash;
 	const tilt = value("tilt", now) * Math.PI / 180;
@@ -1437,7 +1423,7 @@ function updateReadout() {
 		voice,
 		voice_refused: refused,
 		voice_heard: heard && now < wordsUntil ? { run: facts.run, text: t(heard) } : null,
-		display: { sleep: sleepNow, dark_room: opts.night, reduce_motion: opts.reduced },
+		display: { sleep: sleepNow, dark_room: opts.night },
 		voice_level: { in: level.inRaw, out: level.outRaw },
 		speaker
 	};
@@ -1471,7 +1457,6 @@ function applyQuery() {
 		if (el) { el.checked = true; el.dispatchEvent(new Event("change")); }
 	};
 	if (query.get("night") === "1") check("night", true);
-	if (query.get("reduced") === "1") check("reduced", true);
 	if (query.get("lang") === "cs") check("czech", true);
 	if (query.get("badge") === "1") check("haWake", true);
 	if (query.get("fps")) radio("fps", query.get("fps"));
@@ -1485,7 +1470,7 @@ function applyQuery() {
 }
 let queryAt = null;
 window.voiceProto = {
-	facts: () => ({ voice: { ...facts }, display: { sleep: sleepNow, dark_room: opts.night, reduce_motion: opts.reduced }, speaker, state }),
+	facts: () => ({ voice: { ...facts }, display: { sleep: sleepNow, dark_room: opts.night }, speaker, state }),
 	run: name => document.querySelector("[data-run='" + name + "']").click(),
 	hold: name => document.querySelector("[data-state='" + name + "']").click(),
 	elapsed: () => queryAt === null ? -1 : performance.now() - queryAt

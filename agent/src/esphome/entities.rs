@@ -112,7 +112,6 @@ pub const VOICE_FILLERS_PUT: u32 = 81;
 pub const VOICE_FILLERS_COMMIT: u32 = 82;
 pub const LANGUAGE: u32 = 83;
 pub const HOME_ASSISTANT_LANGUAGE: u32 = 84;
-pub const REDUCE_MOTION: u32 = 85;
 
 const MEDIA_PAUSE: u32 = 1;
 const MEDIA_VOLUME_SET: u32 = 4;
@@ -1021,17 +1020,6 @@ fn voice_entities_with(sound_sets: Vec<String>) -> Vec<Encoded> {
         encode(
             message_type::LIST_ENTITIES_SWITCH,
             ListEntitiesSwitchResponse {
-                object_id: "reduce_motion".into(),
-                key: REDUCE_MOTION,
-                name: "Reduce motion".into(),
-                icon: "mdi:motion-pause-outline".into(),
-                entity_category: EntityCategory::Config as i32,
-                ..Default::default()
-            },
-        ),
-        encode(
-            message_type::LIST_ENTITIES_SWITCH,
-            ListEntitiesSwitchResponse {
                 object_id: "speaker_tuning".into(),
                 key: SPEAKER_TUNING,
                 name: "Speaker tuning".into(),
@@ -1177,7 +1165,6 @@ pub fn voice_states(device: &Device) -> Vec<Encoded> {
         ),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: THINKING_SOUND, state: device.voice.thinking_sound(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: FILLER_WORDS, state: device.voice.filler_words(), ..Default::default() }),
-        encode(message_type::SWITCH_STATE, SwitchStateResponse { key: REDUCE_MOTION, state: device.voice.reduce_motion(), ..Default::default() }),
         encode(message_type::SWITCH_STATE, SwitchStateResponse { key: SPEAKER_TUNING, state: device.voice.speaker_tuning(), ..Default::default() }),
         encode(
             message_type::NUMBER_STATE,
@@ -1574,7 +1561,6 @@ pub fn handle_switch(device: &Device, data: &[u8], keyed: bool) {
         SOUND_SENSOR => device.sound.set_enabled(command.state),
         FOLLOW_UP => device.voice.set_follow_up(command.state),
         THINKING_SOUND => device.voice.set_thinking_sound(command.state),
-        REDUCE_MOTION => device.voice.set_reduce_motion(command.state),
         FILLER_WORDS => device.voice.set_filler_words(command.state),
         SPEAKER_TUNING => {
             device.voice.set_speaker_tuning(command.state);
@@ -1757,19 +1743,6 @@ mod tests {
         assert_eq!((thinking.object_id.as_str(), thinking.name.as_str()), ("thinking_sound", "Thinking sound"));
         assert_eq!(thinking.entity_category, EntityCategory::Config as i32);
         assert_eq!(switch_setting(THINKING_SOUND, true), None);
-    }
-
-    #[test]
-    fn reduce_motion_is_a_config_switch() {
-        let switch = voice_entities()
-            .into_iter()
-            .filter(|(kind, _)| *kind == message_type::LIST_ENTITIES_SWITCH)
-            .filter_map(|(_, bytes)| ListEntitiesSwitchResponse::decode(bytes.as_slice()).ok())
-            .find(|entity| entity.key == REDUCE_MOTION)
-            .unwrap();
-        assert_eq!((switch.object_id.as_str(), switch.name.as_str()), ("reduce_motion", "Reduce motion"));
-        assert_eq!(switch.entity_category, EntityCategory::Config as i32);
-        assert_eq!(switch_setting(REDUCE_MOTION, true), None);
     }
 
     #[test]

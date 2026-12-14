@@ -19,6 +19,7 @@ const STRINGS = {
     opening: "Opening",
     closing: "Closing",
     lights_on_short: "on",
+    tile_on: "on",
     of: "of",
     done: "Done",
     load_failed: "The dashboard could not be loaded. Retrying…",
@@ -73,6 +74,7 @@ const STRINGS = {
     opening: "Otevírá se",
     closing: "Zavírá se",
     lights_on_short: "svítí",
+    tile_on: "svítí",
     of: "z",
     done: "Spuštěno",
     load_failed: "Dashboard se nepodařilo načíst. Zkouším znovu…",
@@ -107,18 +109,79 @@ const STRINGS = {
     vivid: "Sytá",
     effect: "Efekt",
   },
+  fr: {
+    home: "Maison",
+    rooms: "Pièces",
+    other_lights: "Autres lumières",
+    blinds: "Stores",
+    on: "Allumé",
+    off: "Éteint",
+    unavailable: "Indisponible",
+    not_responding: "Ne répond pas",
+    turn_off: "Éteindre",
+    undo: "Annuler",
+    turned_off: "Éteint",
+    all_lights_off: "Tout est éteint",
+    connecting: "Connexion à Home Assistant…",
+    not_on_panel: "Non affiché sur le panneau",
+    hold: "Maintenir",
+    more: "Plus",
+    opening: "Ouverture",
+    closing: "Fermeture",
+    lights_on_short: "allumées",
+    tile_on: "",
+    of: "sur",
+    done: "Lancé",
+    load_failed: "Le tableau de bord n'a pas pu être chargé. Nouvel essai…",
+    connecting_short: "Connexion…",
+    open_count: "Ouvert",
+    to_home_assistant: "à Home Assistant",
+    brightness: "Luminosité",
+    warm: "Chaud",
+    neutral: "Neutre",
+    cool: "Froid",
+    open_action: "Ouvrir",
+    close_action: "Fermer",
+    tilt: "Lames",
+    target: "Consigne",
+    now: "Actuel",
+    modes: "Modes",
+    lock: "Verrouiller",
+    unlock: "Déverrouiller",
+    closed_all: "Fermé",
+    locking: "Verrouillage…",
+    unlocking: "Déverrouillage…",
+    mode_off: "Arrêt",
+    mode_heat: "Chauffage",
+    mode_cool: "Clim",
+    mode_heat_cool: "Chaud/Fr.",
+    mode_auto: "Auto",
+    mode_dry: "Déshum.",
+    mode_fan_only: "Ventil.",
+    colour: "Couleur",
+    white: "Blanc",
+    pastel: "Pastel",
+    vivid: "Vif",
+    effect: "Effet",
+  },
 } as const;
 
 export type StringKey = keyof (typeof STRINGS)["en"];
 export type Language = keyof typeof STRINGS;
 
-export const languageOf = (language: string | undefined): Language => (language?.toLowerCase().startsWith("cs") ? "cs" : "en");
+export const languageOf = (language: string | undefined): Language => {
+  const lang = language?.toLowerCase() ?? "";
+  if (lang.startsWith("cs")) return "cs";
+  if (lang.startsWith("fr")) return "fr";
+  return "en";
+};
 
 export const t = (language: string | undefined, key: StringKey): string => STRINGS[languageOf(language)][key];
 
 const LIGHTS_ON: Record<Language, Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }> = {
   en: { one: "light on", other: "lights on" },
   cs: { one: "světlo svítí", few: "světla svítí", many: "světla svítí", other: "světel svítí" },
+  fr: { one: "lumière", other: "lumières" },
 };
 
 const pluralRules = new Map<string, Intl.PluralRules>();
@@ -126,6 +189,7 @@ const pluralRules = new Map<string, Intl.PluralRules>();
 const LIGHTS: Record<Language, Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }> = {
   en: { one: "light", other: "lights" },
   cs: { one: "světlo", few: "světla", many: "světla", other: "světel" },
+  fr: { one: "lumière", other: "lumières" },
 };
 
 const plural = (language: string | undefined, count: number, table: typeof LIGHTS): string => {
