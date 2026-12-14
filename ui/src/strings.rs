@@ -76,6 +76,7 @@ impl Plural {
 
 macro_rules! strings {
     (texts: [$($text:ident),* $(,)?], lists: [$($list:ident: $length:literal),* $(,)?], plurals: [$($plural:ident),* $(,)?] $(,)?) => {
+        #[allow(dead_code)]
         pub struct Strings {
             pub other_language: &'static str,
             pub plural_rule: PluralRule,
@@ -164,6 +165,22 @@ strings! {
         dashboard_problem_no_answer,
         dashboard_problem_browser,
         dashboard_problem_certificate,
+        voice_listening,
+        voice_listening_again,
+        voice_thinking,
+        voice_thinking_long,
+        voice_announcement,
+        voice_timer,
+        voice_no_speech,
+        voice_not_understood,
+        voice_failed,
+        voice_unreachable,
+        voice_microphone_off,
+        voice_microphone_failed,
+        voice_off,
+        voice_busy,
+        voice_badge,
+        voice_words,
     ],
     lists: [weekdays: 7, months: 12, step_labels: 3, step_names: 3],
     plurals: [in_range_more, in_range_count],
