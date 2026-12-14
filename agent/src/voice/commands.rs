@@ -166,10 +166,10 @@ mod tests {
     #[test]
     fn a_stop_remembers_which_run_the_ui_had_confirmed_when_it_arrived() {
         let mut ui = Ui::default();
-        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech, badge: None }));
         ui.apply(Input::Command(3, Command::Stop(6)));
         assert!(ui.confirmed(6).is_some());
-        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech, badge: None }));
         assert!(ui.confirmed(7).is_none());
         assert_eq!(ui.take_stops(), vec![(6, Some(6))]);
         assert!(ui.confirmed(7).is_some());
