@@ -34,7 +34,6 @@ use super::sounds::{self, Sound};
 use super::wake::detector::Detection;
 use super::{Mode, Sensitivity, Voice, STATUS_BUTTON, STATUS_CONVERSATION, STATUS_DISCONNECTED, STATUS_MICROPHONE, STATUS_NO_PANEL_WAKE_WORD, STATUS_NO_WAKE_WORD, STATUS_OFF, STATUS_WAKE_WORD};
 
-const STOPPED_ANNOUNCEMENT_SUCCEEDED: bool = true;
 const TICK: Duration = Duration::from_millis(50);
 const MICROPHONE_RETRY: Duration = Duration::from_secs(5);
 const MICROPHONE_QUEUE: usize = 64;
@@ -1263,7 +1262,7 @@ impl Worker {
             if std::mem::take(&mut self.playback_announcement) {
                 self.playback = None;
             }
-            actions = self.end_announcement(now, STOPPED_ANNOUNCEMENT_SUCCEEDED);
+            actions = self.end_announcement(now, stopped_announcement_succeeds());
             stopped = true;
         }
         if plan.abort {
@@ -1718,6 +1717,10 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     }
 }
 
+fn stopped_announcement_succeeds() -> bool {
+    true
+}
+
 fn accepts_stop(run: u64, latest: u64, follow_up_unconfirmed: bool, last_ended: Option<u64>) -> bool {
     run == latest || (follow_up_unconfirmed && last_ended == Some(run))
 }
@@ -2071,7 +2074,7 @@ mod tests {
 
     #[test]
     fn a_stopped_announcement_is_reported_finished_with_success() {
-        assert!(STOPPED_ANNOUNCEMENT_SUCCEEDED);
+        assert!(stopped_announcement_succeeds());
     }
 
     #[test]
