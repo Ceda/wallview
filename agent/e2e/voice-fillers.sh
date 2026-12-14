@@ -118,7 +118,11 @@ mount --bind '$WORK/passwd' /etc/passwd
 cp /etc/group '$WORK/group'
 echo 'wallview-ui:x:64990:' >> '$WORK/group'
 mount --bind '$WORK/group' /etc/group
-mkdir -p /data/wallview /run/wallview/voice-test
+mkdir -p /data/wallview /run/wallview/voice-test /sys/class/backlight/backlight
+printf '833\n' > /sys/class/backlight/backlight/brightness
+printf '1666\n' > /sys/class/backlight/backlight/max_brightness
+printf '0\n' > /sys/class/backlight/backlight/bl_power
+printf 'linear\n' > /sys/class/backlight/backlight/scale
 touch /run/wallview/storage-ready
 printf 'version=2\nmode=button\ngain=0\nwake-sound=off\nspeaker-tuning=off\nfollow-up=on\n' > /data/wallview/voice
 '$PYTHON' -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())' > /data/wallview/api.key
@@ -126,7 +130,7 @@ chmod 600 /data/wallview/api.key
 export STUBS='$WORK'
 export MEASURE='${MEASURE:-}'
 status=0
-for phase in pushed restarted events unkeyed; do
+for phase in pushed restarted events gate unkeyed; do
 	[ \$phase != unkeyed ] || rm /data/wallview/api.key
 	PATH='$WORK/bin':\$PATH FAKE_PCM='$WORK/pcm' LD_PRELOAD='$WORK/pcm.so' '$AGENT' >> '$WORK/agent.log' 2>&1 &
 	agent=\$!
