@@ -46,7 +46,6 @@ The bundle (`custom_components/wallview/frontend/wallview.js`) is built from `fr
 | Screensaver | select, config | `/data/wallview/screensaver`: Off, Black, Clock (default) after the panel has been idle, only with the on-panel UI, see [Screensaver](#screensaver) |
 | Screensaver delay | number, s, config | `/data/wallview/screensaver`: 30–3600 s, default 120; a value outside is refused, not clamped |
 | Wake on presence | switch, config | `/data/wallview/screensaver`: on (default) or off; while on, Presence keeps the screensaver away and wakes the panel (after a display off only once nobody was near for 5 s); Presence is the proximity sensor (a hand or a person close to the panel), not room occupancy |
-| Reduce motion | switch, config | `/data/wallview/voice`: off (default) or on; the agent sends it to the UI as `display.reduce_motion`, see [Panel UI](panel-ui.md) |
 | Screen | text sensor, diagnostic | the screen the on-panel UI shows (boot, setup, offline, info, signed out, dashboard problem, dashboard, prompt, update, restart, identify, wi-fi changed, screensaver, display off, control centre, voice); screensaver and display off while the agent's screensaver is asleep or the display is off; otherwise unknown without a UI or for a screen the agent does not know |
 | Illuminance | sensor, lx | light sensor (`stk3310`, raw × scale) |
 | Proximity | sensor, diagnostic | raw proximity value |
