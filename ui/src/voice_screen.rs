@@ -1,63 +1,18 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
-use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, PremultipliedColorU8,
-    RadialGradient, Rect, SpreadMode, Transform,
-};
+use tiny_skia::{Color, Pixmap};
 
-use crate::paint::{rgb, rgba, rounded_rect_path, Background, Canvas, Frame, Glow, Icon};
+use crate::motion::Motion;
+use crate::paint::{rgb, rgba, Background, Canvas, Frame, Glow, Icon};
 use crate::screens::{Kind, LocalTime};
 use crate::screens::{View, ACCENT, ALERT, BACKGROUND, ELEVATED, SURFACE, TEXT, TEXT_2, WARNING, WIDTH};
 use crate::strings::Strings;
 use crate::text::{plain, spans, Align, Fonts, Style, Weight};
 use crate::voice::{Badge, Chip, Look, Overlay, Pose};
+use crate::voice_render::{self, Area, Label, BUFFER_BYTES};
 
 const NIGHT_CONTROL: u32 = 0x0B1220;
 const NIGHT_BADGE_ICON: [u8; 3] = [20, 127, 143];
-
-const CENTRE: (f32, f32) = (240.0, 210.0);
-const EYE_WIDTH: f32 = 60.0;
-const EYE_HEIGHT: f32 = 108.0;
-const EYE_SPACING: f32 = 60.0;
-const LINE_HEIGHT_PX: f32 = 9.0;
-const GLOW_PADDING: f32 = 96.0;
-const GLOW_VISIBLE: f32 = 0.001;
-#[cfg(any(target_os = "linux", test))]
-const POSES: [Pose; 11] = [
-    Pose::Wake,
-    Pose::Listening,
-    Pose::Thinking,
-    Pose::Speaking,
-    Pose::Announcement,
-    Pose::Timer,
-    Pose::Error,
-    Pose::Unreachable,
-    Pose::MicrophoneOff,
-    Pose::VoiceOff,
-    Pose::Busy,
-];
-const GLOW_WIDE_SIGMA: f32 = 18.0;
-const GLOW_NARROW_SIGMA: f32 = 7.0;
-const GLOW_NARROW_SHARE: f32 = 0.8;
-const BAND_REST: f32 = 0.45;
-const BAND_LISTENING: f32 = 0.6;
-const BAND_SPEAKING: f32 = 0.3;
-
-const HALO_CORE_RADIUS: f32 = 90.0;
-const HALO_CORE_ALPHA: f32 = 0.18;
-const HALO_CORE_MIDDLE_ALPHA: f32 = 0.08;
-const HALO_OUTER_START: f32 = 40.0;
-const HALO_OUTER_RADIUS: f32 = 142.0;
-const HALO_OUTER_ALPHA: f32 = 0.09;
-
-const CYAN: [u8; 3] = [34, 211, 238];
-const BLUE: [u8; 3] = [10, 132, 255];
-const VIOLET: [u8; 3] = [139, 92, 246];
-const GREY: [u8; 3] = [148, 163, 184];
-
-const EYE_COLORS: [[u8; 3]; 3] = [[120, 227, 244], [232, 246, 255], [183, 155, 248]];
-const EYE_COLORS_GREY: [[u8; 3]; 3] = [[196, 205, 218], [220, 226, 234], [176, 186, 204]];
 
 const CHIP_TOP: f32 = 236.0;
 const CHIP_HEIGHT: f32 = 40.0;
@@ -100,62 +55,6 @@ const DOTS: Icon = Icon(&["dot 5 12 2.6", "dot 12 12 2.6", "dot 19 12 2.6"]);
 const CLOCK: Icon = Icon(&["circle 12 12 9", "M12 7v5l3 2"]);
 const POWER: Icon = Icon(&["M12 2v10", "M18.4 6.6a9 9 0 1 1-12.8 0"]);
 
-struct Eyes {
-    scale: f32,
-    band: f32,
-    gy: f32,
-    squint: f32,
-    asymmetry: f32,
-    tilt: f32,
-    dim: f32,
-    grey: bool,
-    closed: bool,
-    glow: [u8; 3],
-    glow_alpha: f32,
-    halo: Option<(f32, f32)>,
-}
-
-impl Eyes {
-    const REST: Eyes = Eyes {
-        scale: 1.0,
-        band: BAND_REST,
-        gy: 0.0,
-        squint: 1.0,
-        asymmetry: 0.0,
-        tilt: 0.0,
-        dim: 1.0,
-        grey: false,
-        closed: false,
-        glow: CYAN,
-        glow_alpha: 0.7,
-        halo: None,
-    };
-
-    fn of(pose: Pose) -> Eyes {
-        let rest = Eyes::REST;
-        match pose {
-            Pose::Wake => rest,
-            Pose::Listening => Eyes { scale: 1.06, band: BAND_LISTENING, halo: Some((0.25, 0.6)), ..rest },
-            Pose::Thinking => Eyes { gy: -21.0, squint: 0.74, asymmetry: 0.06, glow: BLUE, ..rest },
-            Pose::Speaking | Pose::Announcement => {
-                Eyes { band: BAND_SPEAKING, glow: VIOLET, glow_alpha: 0.75, halo: Some((0.15, 1.0)), ..rest }
-            }
-            Pose::Timer => Eyes { glow: VIOLET, halo: Some((0.2, 1.0)), ..rest },
-            Pose::Error => Eyes { squint: 0.36, tilt: 15.0, gy: 9.0, grey: true, glow: GREY, glow_alpha: 0.5, ..rest },
-            Pose::Unreachable => Eyes { squint: 0.5, dim: 0.6, grey: true, glow: GREY, glow_alpha: 0.4, ..rest },
-            Pose::MicrophoneOff | Pose::VoiceOff => Eyes { closed: true, grey: true, glow: GREY, glow_alpha: 0.0, ..rest },
-            Pose::Busy => Eyes { squint: 0.76, grey: true, glow: GREY, glow_alpha: 0.5, ..rest },
-        }
-    }
-
-    fn height(&self, side: f32) -> f32 {
-        if self.closed {
-            return LINE_HEIGHT_PX;
-        }
-        (EYE_HEIGHT * self.scale * (self.squint - side * self.asymmetry)).max(LINE_HEIGHT_PX)
-    }
-}
-
 pub fn background() -> &'static Pixmap {
     static PICTURE: OnceLock<Pixmap> = OnceLock::new();
     PICTURE.get_or_init(|| {
@@ -165,214 +64,45 @@ pub fn background() -> &'static Pixmap {
 }
 
 pub fn draw(canvas: &mut Canvas, view: &View) {
-    canvas.cover(background());
     let overlay = view.overlay;
+    let figure = overlay.look.as_ref().map(|look| Motion::still(look.pose));
+    let label = layer(canvas.fonts, overlay, view.strings);
+    let mut bytes = vec![0; BUFFER_BYTES];
+    match &figure {
+        Some(figure) => {
+            voice_render::paint(figure, label.as_ref().map(|label| (label, 1.0)), None, Area::WHOLE, &mut bytes);
+            if let Some(badge) = overlay.badge.and_then(|_| badge_layer(canvas.fonts)) {
+                voice_render::stamp(&badge, 1.0, Area::WHOLE, &mut bytes);
+            }
+            canvas.cover(&voice_render::pixmap(&bytes));
+        }
+        None => {
+            canvas.cover(background());
+            if overlay.badge.is_some() {
+                badge(canvas, false);
+            }
+        }
+    }
+}
+
+pub fn layer(fonts: &Fonts, overlay: &Overlay, strings: &'static Strings) -> Option<Label> {
+    let mut canvas = Canvas::new(fonts, Color::TRANSPARENT);
     if let Some(look) = &overlay.look {
-        eyes(canvas, &Eyes::of(look.pose));
-        label(canvas, look, view.strings);
+        label(&mut canvas, look, strings);
     }
-    if overlay.badge.is_some() {
-        badge(canvas, false);
-    }
+    Label::cut(&canvas.pixmap)
+}
+
+pub fn badge_layer(fonts: &Fonts) -> Option<Label> {
+    let mut canvas = Canvas::new(fonts, Color::TRANSPARENT);
+    badge(&mut canvas, false);
+    Label::cut(&canvas.pixmap)
 }
 
 pub fn badge_over_clock(canvas: &mut Canvas, overlay: &Overlay, night: bool) {
     if overlay.badge.is_some() {
         badge(canvas, night);
     }
-}
-
-fn mix(color: [u8; 3], alpha: f32) -> Color {
-    let channel = |value: u8| f32::from(value) / 255.0;
-    Color::from_rgba(channel(color[0]), channel(color[1]), channel(color[2]), alpha.clamp(0.0, 1.0)).unwrap_or(Color::TRANSPARENT)
-}
-
-fn eyes(canvas: &mut Canvas, eyes: &Eyes) {
-    if let Some((intensity, outer_gain)) = eyes.halo {
-        halo(&mut canvas.pixmap, eyes.glow, intensity, outer_gain);
-    }
-    let colors = if eyes.grey { EYE_COLORS_GREY } else { EYE_COLORS };
-    let width = EYE_WIDTH * eyes.scale;
-    for side in [-1.0_f32, 1.0] {
-        let height = eyes.height(side);
-        let centre = (CENTRE.0 + side * EYE_SPACING * eyes.scale, CENTRE.1 + eyes.gy);
-        let angle = side * eyes.tilt;
-        let glow_alpha = eyes.glow_alpha * eyes.dim;
-        if glow_alpha > GLOW_VISIBLE {
-            if let Some(sprite) = glow_sprite(height, eyes.glow, glow_alpha) {
-                add_sprite(&mut canvas.pixmap, &sprite, centre, angle);
-            }
-        }
-        body(&mut canvas.pixmap, centre, angle, (width, height), colors, eyes.band, eyes.dim);
-    }
-}
-
-fn placed(centre: (f32, f32), angle: f32) -> Transform {
-    Transform::from_translate(centre.0, centre.1).pre_rotate(angle)
-}
-
-fn body(pixmap: &mut Pixmap, centre: (f32, f32), angle: f32, size: (f32, f32), colors: [[u8; 3]; 3], band: f32, opacity: f32) {
-    let (width, height) = size;
-    let Some(path) = rounded_rect_path(-width / 2.0, -height / 2.0, width, height, width.min(height) / 2.0) else {
-        return;
-    };
-    let stops = vec![
-        GradientStop::new(0.0, mix(colors[0], opacity)),
-        GradientStop::new(band, mix(colors[1], opacity)),
-        GradientStop::new(1.0, mix(colors[2], opacity)),
-    ];
-    let shader = LinearGradient::new(
-        Point::from_xy(0.0, -height / 2.0),
-        Point::from_xy(0.0, height / 2.0),
-        stops,
-        SpreadMode::Pad,
-        Transform::identity(),
-    );
-    let Some(shader) = shader else {
-        return;
-    };
-    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-    pixmap.fill_path(&path, &paint, FillRule::Winding, placed(centre, angle), None);
-}
-
-fn halo(pixmap: &mut Pixmap, color: [u8; 3], intensity: f32, outer_gain: f32) {
-    let tint = |alpha: f32| mix(color, alpha);
-    let rings = [
-        (HALO_CORE_RADIUS, vec![(0.0, HALO_CORE_ALPHA * intensity), (0.5, HALO_CORE_MIDDLE_ALPHA * intensity), (1.0, 0.0)]),
-        (
-            HALO_OUTER_RADIUS,
-            vec![
-                (0.0, HALO_OUTER_ALPHA * intensity * outer_gain),
-                (HALO_OUTER_START / HALO_OUTER_RADIUS, HALO_OUTER_ALPHA * intensity * outer_gain),
-                (1.0, 0.0),
-            ],
-        ),
-    ];
-    for (radius, stops) in rings {
-        let stops = stops.into_iter().map(|(at, alpha)| GradientStop::new(at, tint(alpha))).collect();
-        let centre = Point::from_xy(CENTRE.0, CENTRE.1);
-        let Some(shader) = RadialGradient::new(centre, centre, radius, stops, SpreadMode::Pad, Transform::identity()) else {
-            continue;
-        };
-        let paint = Paint { shader, blend_mode: BlendMode::Plus, ..Paint::default() };
-        if let Some(area) = Rect::from_xywh(CENTRE.0 - radius, CENTRE.1 - radius, radius * 2.0, radius * 2.0) {
-            pixmap.fill_rect(area, &paint, Transform::identity(), None);
-        }
-    }
-}
-
-fn add_sprite(pixmap: &mut Pixmap, sprite: &Pixmap, centre: (f32, f32), angle: f32) {
-    let paint = PixmapPaint { opacity: 1.0, blend_mode: BlendMode::Plus, quality: FilterQuality::Bilinear };
-    let transform = placed(centre, angle).pre_translate(-(sprite.width() as f32) / 2.0, -(sprite.height() as f32) / 2.0);
-    pixmap.draw_pixmap(0, 0, sprite.as_ref(), &paint, transform, None);
-}
-
-struct Blurs {
-    columns: usize,
-    rows: usize,
-    wide: Vec<f32>,
-    narrow: Vec<f32>,
-}
-
-fn blurs(height: f32) -> Option<Arc<Blurs>> {
-    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<Blurs>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
-    if let Some(found) = cache.lock().ok()?.get(&height.to_bits()) {
-        return Some(Arc::clone(found));
-    }
-    let made = Arc::new(blur_capsule(EYE_WIDTH, height)?);
-    Some(Arc::clone(cache.lock().ok()?.entry(height.to_bits()).or_insert(made)))
-}
-
-fn blur_capsule(width: f32, height: f32) -> Option<Blurs> {
-    let columns = (width + GLOW_PADDING).ceil() as u32;
-    let rows = (height + GLOW_PADDING).ceil() as u32;
-    let mut shape = Pixmap::new(columns, rows)?;
-    let left = (columns as f32 - width) / 2.0;
-    let top = (rows as f32 - height) / 2.0;
-    let path = rounded_rect_path(left, top, width, height, width.min(height) / 2.0)?;
-    let mut paint = Paint::default();
-    paint.set_color(Color::WHITE);
-    paint.anti_alias = true;
-    shape.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    let coverage: Vec<f32> = shape.pixels().iter().map(|pixel| f32::from(pixel.alpha()) / 255.0).collect();
-    let (columns, rows) = (columns as usize, rows as usize);
-    let wide = blurred(&coverage, columns, rows, GLOW_WIDE_SIGMA);
-    let narrow = blurred(&coverage, columns, rows, GLOW_NARROW_SIGMA);
-    Some(Blurs { columns, rows, wide, narrow })
-}
-
-fn glow_sprite(height: f32, color: [u8; 3], alpha: f32) -> Option<Pixmap> {
-    let blurs = blurs(height)?;
-    let mut sprite = Pixmap::new(blurs.columns as u32, blurs.rows as u32)?;
-    for ((pixel, wide), narrow) in sprite.pixels_mut().iter_mut().zip(&blurs.wide).zip(&blurs.narrow) {
-        let near = narrow * alpha * GLOW_NARROW_SHARE;
-        let covered = near + wide * alpha * (1.0 - near);
-        let scaled = |channel: u8| (f32::from(channel) * covered).round() as u8;
-        let level = (covered * 255.0).round() as u8;
-        let channel = |value: u8| scaled(value).min(level);
-        *pixel = PremultipliedColorU8::from_rgba(channel(color[0]), channel(color[1]), channel(color[2]), level)?;
-    }
-    Some(sprite)
-}
-
-#[cfg(target_os = "linux")]
-pub fn prepare() {
-    background();
-    for pose in POSES {
-        let eyes = Eyes::of(pose);
-        if eyes.glow_alpha * eyes.dim > GLOW_VISIBLE {
-            for side in [-1.0_f32, 1.0] {
-                blurs(eyes.height(side));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static BLURS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn kernel(sigma: f32) -> Vec<f32> {
-    let radius = (sigma * 3.0).ceil() as i32;
-    let weights: Vec<f32> = (-radius..=radius).map(|offset| (-(offset * offset) as f32 / (2.0 * sigma * sigma)).exp()).collect();
-    let total: f32 = weights.iter().sum();
-    weights.into_iter().map(|weight| weight / total).collect()
-}
-
-fn blurred(values: &[f32], columns: usize, rows: usize, sigma: f32) -> Vec<f32> {
-    #[cfg(test)]
-    BLURS.with(|count| count.set(count.get() + 1));
-    let weights = kernel(sigma);
-    let radius = (weights.len() / 2) as isize;
-    let mut across = vec![0.0; values.len()];
-    for row in 0..rows {
-        for column in 0..columns {
-            let mut sum = 0.0;
-            for (index, weight) in weights.iter().enumerate() {
-                let at = column as isize + index as isize - radius;
-                if (0..columns as isize).contains(&at) {
-                    sum += values[row * columns + at as usize] * weight;
-                }
-            }
-            across[row * columns + column] = sum;
-        }
-    }
-    let mut result = vec![0.0; values.len()];
-    for row in 0..rows {
-        for column in 0..columns {
-            let mut sum = 0.0;
-            for (index, weight) in weights.iter().enumerate() {
-                let at = row as isize + index as isize - radius;
-                if (0..rows as isize).contains(&at) {
-                    sum += across[at as usize * columns + column] * weight;
-                }
-            }
-            result[row * columns + column] = sum;
-        }
-    }
-    result
 }
 
 fn label(canvas: &mut Canvas, look: &Look, strings: &'static Strings) {
@@ -532,6 +262,12 @@ pub fn fixtures(code: &str) -> Vec<(&'static str, Kind, Overlay, Option<LocalTim
     voice.chain(over_clock).collect()
 }
 
+#[cfg(target_os = "linux")]
+pub fn prepare() {
+    background();
+    voice_render::prepare();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,34 +276,6 @@ mod tests {
     fn lit(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 3] {
         let pixel = pixmap.pixel(x, y).expect("inside the pixmap");
         [pixel.red(), pixel.green(), pixel.blue()]
-    }
-
-    fn rendered(pose: Pose) -> Pixmap {
-        let fonts = Fonts::empty();
-        let mut canvas = Canvas::new(&fonts, rgb(SURFACE));
-        canvas.cover(background());
-        eyes(&mut canvas, &Eyes::of(pose));
-        canvas.pixmap
-    }
-
-    #[test]
-    fn a_second_draw_of_a_pose_blurs_nothing() {
-        for pose in POSES {
-            let _ = rendered(pose);
-            let before = BLURS.with(std::cell::Cell::get);
-            let _ = rendered(pose);
-            assert_eq!(BLURS.with(std::cell::Cell::get), before, "{pose:?}");
-        }
-    }
-
-    #[test]
-    fn a_cached_glow_is_as_bright_as_a_fresh_one() {
-        let first = glow_sprite(108.0, CYAN, 0.7).expect("a sprite");
-        let again = glow_sprite(108.0, CYAN, 0.7).expect("a sprite");
-        assert_eq!(first.data(), again.data());
-        let dimmer = glow_sprite(108.0, CYAN, 0.35).expect("a sprite");
-        let level = |sprite: &Pixmap| sprite.pixel(sprite.width() / 2, sprite.height() / 2).expect("inside").alpha();
-        assert!(level(&dimmer) < level(&first));
     }
 
     #[test]
@@ -580,26 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blur_keeps_the_total_and_spreads_it() {
-        let mut values = vec![0.0; 101 * 101];
-        values[50 * 101 + 50] = 1.0;
-        let result = blurred(&values, 101, 101, 7.0);
-        let total: f32 = result.iter().sum();
-        assert!((total - 1.0).abs() < 0.01, "{total}");
-        assert!(result[50 * 101 + 50] < 0.01 && result[50 * 101 + 50] > result[50 * 101 + 60]);
-    }
-
-    #[test]
-    fn the_eyes_stand_at_the_prototype_positions() {
-        let wake = rendered(Pose::Wake);
-        assert_ne!(lit(&wake, 180, 210), lit(background(), 180, 210));
-        assert_ne!(lit(&wake, 300, 210), lit(background(), 300, 210));
-        assert_eq!(lit(&wake, 240, 60), lit(background(), 240, 60));
-        let listening = rendered(Pose::Listening);
-        assert_ne!(lit(&listening, 304, 210), lit(background(), 304, 210));
-    }
-
-    #[test]
     fn words_are_cut_at_whitespace_of_any_width() {
         for space in [' ', '\u{a0}', '\u{2009}', '\u{202f}', '\u{3000}'] {
             let text = ["žluťoučký", "kůň", "úpěl", "ďábelské", "ódy"].join(&space.to_string());
@@ -607,21 +295,5 @@ mod tests {
             assert_eq!(cut, format!("{ELLIPSIS}ďábelské{space}ódy"), "{space:?}");
         }
         assert_eq!(cut_to_fit("žluťoučkýkůň", |candidate| candidate.chars().count() <= 5), format!("{ELLIPSIS}ýkůň"));
-    }
-
-    #[test]
-    fn a_closed_eye_is_a_nine_pixel_line() {
-        let off = rendered(Pose::MicrophoneOff);
-        let body = |y: u32| lit(&off, 180, y) != lit(background(), 180, y);
-        assert!(body(210) && body(207));
-        assert!(!body(190) && !body(230));
-    }
-
-    #[test]
-    fn the_error_eyes_droop_to_the_outside() {
-        let error = rendered(Pose::Error);
-        let ink = |x: u32, y: u32| lit(&error, x, y)[0] > 150;
-        assert!(ink(160, 232) && !ink(160, 188));
-        assert!(ink(320, 232) && !ink(320, 188));
     }
 }

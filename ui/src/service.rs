@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 use crate::facts::{Facts, Tracker};
 use crate::fade::{Hide, Show};
 use crate::indicator::{Contents, Indicator};
+use crate::motion::Source;
 use crate::screen::{self, Screen, Sleep};
 use crate::screens::{Kind, View};
+use crate::stage::Stage;
 use crate::strings::Language;
 use crate::text::Fonts;
 use crate::touch::{Action, Contact, Touches};
 use crate::voice::{Message, Overlay, Voice};
+use crate::voice_render::BUFFER_BYTES;
 use crate::wayland::{copy_pixmap, Event, Presenter};
 use crate::Surface;
 
@@ -54,6 +57,21 @@ struct Agent {
     delay: Duration,
     failed_once: bool,
     generation: u64,
+}
+
+pub fn levels_message(on: bool) -> String {
+    serde_json::json!({"type": "voice_levels", "on": on}).to_string()
+}
+
+fn picture_of(wanted: Option<&Drawn>, mut render: impl FnMut(Kind, &Overlay) -> tiny_skia::Pixmap) -> Option<Vec<u8>> {
+    match wanted? {
+        Drawn::Frame(kind, _, _, overlay) => {
+            let mut bytes = vec![0; BUFFER_BYTES];
+            copy_pixmap(&render(*kind, overlay), 255, &mut bytes);
+            Some(bytes)
+        }
+        Drawn::Black => Some([0, 0, 0, 255].repeat(BUFFER_BYTES / 4)),
+    }
 }
 
 pub fn screen_message(screen: Screen) -> String {
@@ -485,6 +503,10 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut voice = Voice::default();
     let mut indicator = Indicator::default();
     let mut seen_generation = 0;
+    let mut stage: Option<Stage> = None;
+    let mut left_for: Option<Option<Drawn>> = None;
+    let mut levels_sent = false;
+    let badge = crate::voice_screen::badge_layer(&fonts);
     loop {
         let now = Instant::now();
         let clock_ms = monotonic_ms();
@@ -493,6 +515,7 @@ pub fn run(options: Options) -> Result<(), String> {
             seen_generation = agent.generation;
             voice.reset();
             indicator.reset();
+            levels_sent = false;
         }
         if agent.stream.is_some() && facts.is_some() {
             heard = now;
@@ -518,7 +541,63 @@ pub fn run(options: Options) -> Result<(), String> {
             Surface::Black => Some(Drawn::Black),
             Surface::Nothing => None,
         };
+        let strings = current.language(options.language).strings();
+        match (&wanted, stage.as_mut()) {
+            (Some(drawn @ Drawn::Frame(Kind::Voice, _, _, voiced)), active) if voiced.look.is_some() => {
+                let label = || crate::voice_screen::layer(&fonts, voiced, strings);
+                match active {
+                    Some(active) => {
+                        if active.resumes() || active.overlay() != voiced {
+                            active.show(voiced.clone(), label(), clock_ms);
+                        }
+                    }
+                    None => {
+                        let under = presenter.snapshot();
+                        show(&mut presenter, screen)?;
+                        stage = Stage::enter(voiced.clone(), label(), under, clock_ms, clock_ms);
+                        log(format!("screen {}: voice", screen.name()));
+                        pending = None;
+                        showing = None;
+                        hiding = None;
+                        hidden = None;
+                        frame = None;
+                        sleep_committed = false;
+                        surface_alpha = 255;
+                    }
+                }
+                left_for = None;
+                shown = Some(Shown { screen, drawn: drawn.clone() });
+            }
+            (_, Some(active)) if left_for.as_ref() != Some(&wanted) => {
+                let under = picture_of(wanted.as_ref(), |kind, overlay| {
+                    crate::draw(&fonts, &View { kind, facts: &current, strings, time, overlay }).0
+                });
+                active.leave(under, clock_ms);
+                left_for = Some(wanted.clone());
+            }
+            _ => {}
+        }
+        if let Some(active) = stage.as_mut() {
+            active.set_badge(overlay.badge.and(badge.as_ref()));
+        }
+        if stage.as_ref().is_some_and(|active| active.gone(clock_ms)) {
+            if let Some(done) = stage.take() {
+                log(format!("screen {}, the voice screen left after {}", screen.name(), done.summary()));
+            }
+            left_for = None;
+            shown = None;
+            if wanted.is_none() {
+                presenter.unmap()?;
+                committed_at = None;
+                touches = Touches::default();
+            }
+        }
+        let levels_wanted = stage.as_ref().is_some_and(|active| !active.leaving());
+        if levels_wanted != levels_sent && agent.send(&levels_message(levels_wanted), now) {
+            levels_sent = levels_wanted;
+        }
         match wanted {
+            _ if stage.is_some() => {}
             Some(wanted) => {
                 let mapped_now = show(&mut presenter, screen)?;
                 if mapped_now {
@@ -543,14 +622,8 @@ pub fn run(options: Options) -> Result<(), String> {
                     }
                     pending = Some(match &wanted {
                         Drawn::Frame(kind, _, _, drawn_overlay) => {
-                            let strings = current.language(options.language).strings();
                             let view = View { kind: *kind, facts: &current, strings, time, overlay: drawn_overlay };
-                            let started = Instant::now();
-                            let pixmap = crate::draw(&fonts, &view).0;
-                            if matches!(kind, Kind::Voice) {
-                                log(format!("voice frame drawn in {} ms", started.elapsed().as_millis()));
-                            }
-                            Pending::Frame(pixmap)
+                            Pending::Frame(crate::draw(&fonts, &view).0)
                         }
                         Drawn::Black => Pending::Black,
                     });
@@ -679,6 +752,33 @@ pub fn run(options: Options) -> Result<(), String> {
                 }
             }
         }
+        if let Some(active) = stage.as_mut() {
+            let at = monotonic_ms();
+            if active.due(at) {
+                let contents = Contents { speech: active.overlay().listening_run, badge: active.confirms(overlay.badge) };
+                let opaque = active.opaque(at);
+                let started = Instant::now();
+                let mut labelled = false;
+                let presented = presenter.present_part(
+                    |index, target| {
+                        let painted = active.paint(index, target, at);
+                        labelled = painted.labelled;
+                        let area = painted.damage;
+                        (area.left as i32, area.top as i32, area.width() as i32, area.height() as i32)
+                    },
+                    opaque,
+                )?;
+                if presented {
+                    active.committed(presenter.serial(), at, started.elapsed());
+                    if presenter.has_feedback() {
+                        committed_at.get_or_insert(now);
+                    }
+                    if labelled {
+                        indicator.committed(presenter.serial(), contents, at);
+                    }
+                }
+            }
+        }
         agent.flush(now);
         heartbeat.write(now, heartbeat_text(std::process::id(), screen, true, committed_at.map(|at| now.saturating_duration_since(at))));
         let tick = if screen.asleep() { crate::until_next_minute() + MINUTE_LATE } else { TICK };
@@ -711,6 +811,9 @@ pub fn run(options: Options) -> Result<(), String> {
         if let Some(change) = indicator.next_change(after_render) {
             timeout = timeout.min(change);
         }
+        if let Some(active) = &stage {
+            timeout = timeout.min(active.wait(after_render));
+        }
         let (events, agent_ready) = presenter.wait_with(timeout, agent.fd(), !agent.outgoing.is_empty())?;
         if !clock_checked && presenter.mapped() {
             clock_checked = true;
@@ -733,7 +836,14 @@ pub fn run(options: Options) -> Result<(), String> {
                 Event::Discarded => committed_at = None,
                 Event::Feedback { serial, presented: true } => confirmations.extend(indicator.presented(serial)),
                 Event::Feedback { serial, presented: false } => indicator.discarded(serial, monotonic_ms()),
-                Event::Callback(serial) if !presenter.has_feedback() => newest_callback = newest_callback.max(Some(serial)),
+                Event::Callback(serial) => {
+                    if let Some(active) = stage.as_mut() {
+                        active.callback(serial);
+                    }
+                    if !presenter.has_feedback() {
+                        newest_callback = newest_callback.max(Some(serial));
+                    }
+                }
                 Event::Closed => log("the compositor asked to close the surface, ignored"),
                 Event::Touch(contact) => {
                     let now = Instant::now();
@@ -773,7 +883,23 @@ pub fn run(options: Options) -> Result<(), String> {
                     heard = Instant::now();
                 } else if let Some(message) = Message::parse(&line) {
                     let awake = facts.as_ref().is_some_and(|facts| facts.sleep == Sleep::None);
-                    voice.apply(message, monotonic_ms(), awake);
+                    match message {
+                        Message::Level { run, microphone, speech, at } => {
+                            if let Some(active) = stage.as_mut().filter(|_| voice.run() == Some(run)) {
+                                for (source, level) in [(Source::Microphone, microphone), (Source::Speech, speech)] {
+                                    if let Some(level) = level {
+                                        active.level(source, level, at);
+                                    }
+                                }
+                            }
+                        }
+                        Message::Filler { run, at, until, levels } => {
+                            if let Some(active) = stage.as_mut().filter(|_| voice.run() == Some(run)) {
+                                active.filler(at, until, levels, monotonic_ms());
+                            }
+                        }
+                        message => voice.apply(message, monotonic_ms(), awake),
+                    }
                 }
             }
         }

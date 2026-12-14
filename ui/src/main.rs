@@ -3,19 +3,23 @@ mod facts;
 mod fade;
 #[cfg(any(target_os = "linux", test))]
 mod indicator;
+mod motion;
 mod paint;
 mod screen;
 mod screens;
+mod sequence;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
 mod spike;
+mod stage;
 mod strings;
 mod svgpath;
 mod text;
 #[cfg(any(target_os = "linux", test))]
 mod touch;
 mod voice;
+mod voice_render;
 mod voice_screen;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -35,6 +39,8 @@ use text::Fonts;
 use voice::Overlay;
 
 const USAGE: &str = "usage: wallview-ui render <fonts> <output directory>
+       wallview-ui frames <fonts> <output directory> [interval ms]
+       wallview-ui bench <fonts>
        wallview-ui follow <fonts> <socket> <png> [en|cs]
        wallview-ui run <fonts> <socket> <heartbeat> [en|cs]
        wallview-ui spike-ui <fonts> <uid|-> <cycles> <shown ms> <hidden ms>
@@ -45,6 +51,11 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["render", fonts, output] => render_all(Path::new(fonts), Path::new(output)),
+        ["frames", fonts, output] => sequence::frames(Path::new(fonts), Path::new(output), None),
+        ["frames", fonts, output, interval] => {
+            number(interval).and_then(|interval| sequence::frames(Path::new(fonts), Path::new(output), Some(interval)))
+        }
+        ["bench", fonts] => sequence::bench(Path::new(fonts)),
         ["follow", fonts, socket, png] => follow(Path::new(fonts), Path::new(socket), Path::new(png), Language::ENGLISH),
         ["follow", fonts, socket, png, code] => follow(Path::new(fonts), Path::new(socket), Path::new(png), chosen_language(code)),
         #[cfg(target_os = "linux")]
@@ -75,7 +86,6 @@ fn chosen_language(code: &str) -> Language {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("not a number: {text}"))
 }

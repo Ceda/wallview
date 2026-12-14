@@ -51,6 +51,11 @@ jobs:
       - name: Render every screen
         run: cargo run --locked -q -- render "$RUNNER_TEMP/fonts" "$RUNNER_TEMP/render"
 
+      - name: Render the voice screen's motion and measure its frames
+        run: |
+          cargo run --release --locked -q -- frames "$RUNNER_TEMP/fonts" "$RUNNER_TEMP/render/motion"
+          cargo run --release --locked -q -- bench "$RUNNER_TEMP/fonts"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
