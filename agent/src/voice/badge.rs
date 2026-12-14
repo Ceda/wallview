@@ -308,6 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_ui_connection_does_not_inherit_the_retry() {
+        let start = Instant::now();
+        let mut badge = Badge::default();
+        let first = Some(at(start, 0));
+        badge.step(start, watching(true, None, first, 0));
+        let answer = Some((at(start, 50), period(&badge)));
+        assert!(badge.step(at(start, 100), watching(true, answer, first, 0)).streams());
+        let second = Some(at(start, 400));
+        assert_eq!(badge.step(at(start, 400), watching(true, None, second, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 2400), watching(true, None, second, 0)), Verdict::Unseen(Cause::Late));
+    }
+
+    #[test]
     fn a_change_of_what_the_display_shows_does_not_reopen_the_stream_after_the_ui_closed() {
         let start = Instant::now();
         let mut badge = Badge::default();
