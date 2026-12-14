@@ -83,8 +83,11 @@ STARTED = []
 
 
 class Ui:
-    def __init__(self, as_ui, confirm=None, limit=None, stale=False):
+    def __init__(self, as_ui, confirm=None, limit=None, stale=False, wake=None):
         self.as_ui = as_ui
+        self.wake = wake
+        self.wake_shown = []
+        self.microphone = None
         self.confirm = confirm
         self.limit = limit
         self.stale = stale
@@ -111,10 +114,18 @@ class Ui:
                 self.ended.add(line["run"])
             if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
                 self.previous_ids.append(line)
+            if line["type"] == "voice":
+                if self.wake is not None and line["microphone"] == "wake" and self.microphone != "wake":
+                    asyncio.get_running_loop().call_later(self.wake, self.answer_wake)
+                self.microphone = line["microphone"]
             wanted = self.confirm is not None and line["type"] == "voice" and line["microphone"] == "speech" and line["run"]
             if wanted and line["run"] not in self.answered and (self.limit is None or len(self.answered) < self.limit):
                 self.answered.add(line["run"])
                 asyncio.get_running_loop().call_later(self.confirm, self.answer, line["run"] - 1 if self.stale else line["run"])
+
+    def answer_wake(self):
+        self.wake_shown.append(time.monotonic())
+        self.send({"type": "voice_shown", "run": None, "microphone": "wake"})
 
     def answer(self, run):
         self.shown_at.append((run, time.monotonic()))
@@ -228,6 +239,7 @@ class Panel:
         self.actions = []
         self.files = []
         self.ui = None
+        self.states = {}
 
     async def connect(self):
         await self.api.connect(login=True)
@@ -235,6 +247,7 @@ class Panel:
         self.entities = {entity.object_id: entity for entity in entities}
         self.services = {service.name: service for service in services}
         self.api.subscribe_home_assistant_states_and_services(lambda state: None, self.actions.append, lambda entity, attribute: None)
+        self.api.subscribe_states(lambda state: self.states.__setitem__(state.key, getattr(state, "state", None)))
         self.api.subscribe_voice_assistant(handle_start=self.started, handle_stop=self.stopped, handle_audio=self.heard)
         await asyncio.sleep(0.5)
 
@@ -675,6 +688,122 @@ async def gate(panel):
     check("the voice line never shows speech with the previous run's id", all(not ui.previous_ids for ui in STARTED))
 
 
+NEEDS_SCREEN = "Wake word in Home Assistant needs the panel's screen"
+PAUSED = "Wake word paused while the display is off"
+LISTENING = "Listening for the wake word"
+WAKE_MODE = "Wake word in Home Assistant"
+
+
+def set_power(value):
+    with open(f"{BACKLIGHT}/bl_power", "w") as file:
+        file.write(f"{value}\n")
+
+
+def loud(panel, since):
+    return [entry for entry in panel.chunk_log if entry[0] >= since and entry[2]]
+
+
+def silent(panel, since):
+    return [entry for entry in panel.chunk_log if entry[0] >= since and not entry[2]]
+
+
+async def wake_mode(panel):
+    mode = panel.entities["voice_assistant"].key
+
+    def status():
+        return panel.states.get(panel.entities["voice_status"].key)
+
+    async def drain():
+        while not panel.starts.empty():
+            panel.starts.get_nowait()
+
+    async def wake_run():
+        flags = await asyncio.wait_for(panel.starts.get(), 10)
+        panel.api.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_START, {})
+        return flags
+
+    def stops_since(moment):
+        return [stopped - moment for stopped in panel.stop_times if stopped > moment]
+
+    observer = await Ui(False).start()
+    await drain()
+    panel.chunk_log = []
+    began = time.monotonic()
+    panel.api.select_command(mode, WAKE_MODE)
+    flags = await wake_run()
+    await asyncio.sleep(3.5)
+    stops = stops_since(began)
+    lines = observer.of("voice", began)
+    wake_lines = [entry for entry in lines if entry["line"]["microphone"] == "wake"]
+    check("without a UI the mode starts a wake word run and waits for the badge", flags == 2 and len(wake_lines) >= 1)
+    check("not one captured block reaches Home Assistant before a confirmation", len(panel.chunk_log) > 0 and not loud(panel, began))
+    check("the stream stops 2 s after the mode started", len(stops) == 1 and 1.8 <= stops[0] <= 3.0)
+    check("the voice line says wake only while it streams", wake_lines and lines[-1]["line"]["microphone"] is None and wake_lines[-1]["t"] - began <= stops[0] + 0.3)
+    check("Voice status says the mode needs the panel's screen", status() == NEEDS_SCREEN)
+    await asyncio.sleep(2.5)
+    check("it does not start again by itself", panel.starts.empty())
+
+    ui = await Ui(True, wake=0.4).start()
+    panel.chunk_log = []
+    ui.send({"type": "screen", "name": "dashboard"})
+    connected = time.monotonic()
+    flags = await wake_run()
+    await asyncio.sleep(1.5)
+    check("a new UI connection starts the wake word run again", flags == 2 and ui.wake_shown)
+    shown = ui.wake_shown[0]
+    check("the UI answered to the line that said wake", ui.of("voice", connected) and ui.of("voice", connected)[0]["line"]["microphone"] == "wake")
+    check("blocks before the confirmation are zeros", len(silent(panel, connected)) > 0 and all(entry[0] > shown for entry in loud(panel, connected)))
+    check("captured audio flows after the confirmation", len(loud(panel, shown)) > 10)
+    check("Voice status says it listens", status() == LISTENING)
+    await asyncio.sleep(2.0)
+    check("the stream goes on with no further confirmation", not stops_since(connected))
+
+    dark = time.monotonic()
+    set_power(4)
+    await asyncio.sleep(1.0)
+    stops = stops_since(dark)
+    check("a dark display stops the stream", len(stops) == 1 and stops[0] < 0.8)
+    check("no captured block follows it", not loud(panel, dark + 0.3))
+    check("Voice status says why", status() == PAUSED)
+    check("the voice line stops saying wake", observer.of("voice", dark)[-1]["line"]["microphone"] is None)
+    await drain()
+
+    ui.wake = 0.5
+    lit = time.monotonic()
+    set_power(0)
+    panel.chunk_log = []
+    flags = await wake_run()
+    await asyncio.sleep(1.5)
+    check("the display coming on starts a wake word run", flags == 2 and len(ui.wake_shown) == 2)
+    again = ui.wake_shown[1]
+    check("the earlier confirmation does not count, blocks are zeros until a new one", len(silent(panel, lit)) > 5 and all(entry[0] > again for entry in loud(panel, lit)) and len(loud(panel, again)) > 10)
+    check("Voice status says it listens again", status() == LISTENING)
+
+    closed = time.monotonic()
+    await ui.stop()
+    await asyncio.sleep(1.0)
+    stops = stops_since(closed)
+    check("the close of the UI's connection stops the stream", len(stops) == 1 and stops[0] < 0.8 and not loud(panel, closed + 0.3))
+    check("and Voice status says the mode needs the screen", status() == NEEDS_SCREEN)
+    await drain()
+
+    late = await Ui(True, wake=2.6).start()
+    late.send({"type": "screen", "name": "dashboard"})
+    arrived = time.monotonic()
+    panel.chunk_log = []
+    await wake_run()
+    await asyncio.sleep(3.5)
+    stops = stops_since(arrived)
+    check("a confirmation after 2 s is too late", late.wake_shown and len(stops) == 1 and 1.8 <= stops[0] <= 3.0)
+    check("it lets no captured block through", not loud(panel, arrived))
+    check("and the status says the mode needs the screen", status() == NEEDS_SCREEN)
+    await late.stop()
+    await observer.stop()
+    panel.api.select_command(mode, "Button only")
+    await asyncio.sleep(0.3)
+    await drain()
+
+
 async def unkeyed(panel):
     audio = base64.b64encode(tone(FILLER_TONE, 0.5)).decode()
     calls = {
@@ -693,7 +822,7 @@ async def main():
     await panel.connect()
     phase = sys.argv[1]
     ui = await Ui(True, confirm=0.0).start() if phase in ("pushed", "restarted", "unkeyed") else None
-    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "unkeyed": unkeyed}[phase](panel)
+    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "wake": wake_mode, "unkeyed": unkeyed}[phase](panel)
     if ui:
         await ui.stop()
     await panel.api.disconnect()
