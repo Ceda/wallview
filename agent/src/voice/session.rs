@@ -23,6 +23,7 @@ use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
 use super::fillers::{FillerRun, Skip};
+use super::gate::{treat, Gate, Observation, Step};
 use super::levels::{self, OutQueue, Tap, OUT_HORIZON};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
@@ -355,6 +356,7 @@ struct Worker {
     pending_cue: bool,
     playback: Option<Playback>,
     playback_answer: bool,
+    answer_passed: bool,
     announcement: Option<Announcement>,
     announcement_source: Option<Source>,
     playback_announcement: bool,
@@ -372,11 +374,17 @@ struct Worker {
     playback_preview: bool,
     conversation: Option<Claim>,
     run: Option<Run>,
+    last_ended: Option<u64>,
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
     block_sent: bool,
     ended_by: Option<Finish>,
+    gate: Gate,
+    cue_skipped: bool,
+    cue_held: bool,
+    run_signed: bool,
+    display_held: bool,
 }
 
 impl Worker {
@@ -385,6 +393,7 @@ impl Worker {
         let listen_requests = device.voice.open_session();
         let previews_seen = device.voice.preview_requests();
         let mutings = device.voice.mutings();
+        device.voice.take_stops();
         Worker {
             sender,
             device,
@@ -414,6 +423,7 @@ impl Worker {
             pending_cue: false,
             playback: None,
             playback_answer: false,
+            answer_passed: false,
             announcement: None,
             announcement_source: None,
             playback_announcement: false,
@@ -431,11 +441,17 @@ impl Worker {
             playback_preview: false,
             conversation: None,
             run: None,
+            last_ended: None,
             pending_press: None,
             levels_run: None,
             mutings,
             block_sent: false,
             ended_by: None,
+            gate: Gate::default(),
+            cue_skipped: false,
+            cue_held: false,
+            run_signed: false,
+            display_held: false,
         }
     }
 
@@ -458,17 +474,21 @@ impl Worker {
                 self.levels_held_until = now + LEVEL_HOLD_OFF;
             }
             let muted = muted_this_turn(self.device.voice.muted(), &mut self.mutings, self.device.voice.mutings());
-            let mut actions = match message.map(|message| self.receive(now, message)) {
-                Some(Ok(actions)) => actions,
+            let mut actions = Vec::new();
+            for (run, confirmed) in self.device.voice.take_stops() {
+                actions.extend(self.stop_from_panel(now, run, confirmed));
+            }
+            match message.map(|message| self.receive(now, message)) {
+                Some(Ok(received)) => actions.extend(received),
                 Some(Err(_)) => {
                     failed = true;
                     break;
                 }
-                None => Vec::new(),
-            };
-            self.report_facts();
+                None => {}
+            }
+            self.report_facts(&actions);
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
-            let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up());
+            let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up() && !self.run_signed);
             if !follow_up_stopped.is_empty() && self.run.is_some() {
                 self.ended_by.get_or_insert(Finish::Stopped);
             }
@@ -508,7 +528,7 @@ impl Worker {
                 self.ended_by.get_or_insert(finish);
             }
             actions.extend(self.pipeline.tick(now, mode));
-            self.report_facts();
+            self.report_facts(&actions);
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
             self.play_due_filler(now);
@@ -519,10 +539,12 @@ impl Worker {
                 failed = true;
                 break;
             }
-            self.report_facts();
+            self.report_facts(&[]);
             self.send_out_levels(now);
             self.manage_listener(mode);
-            let actions = self.manage_microphone(now, mode);
+            let (_, mut actions) = self.gate_step(now, &[]);
+            self.hold_display();
+            actions.extend(self.manage_microphone(now, mode));
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
                 failed = true;
                 break;
@@ -537,7 +559,7 @@ impl Worker {
                 self.finish_run();
             }
             self.device.voice.report_session(&self.control, self.status(mode));
-            self.report_facts();
+            self.report_facts(&[]);
             self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
             self.device.sound.tick(now);
             self.hold_speaker();
@@ -552,6 +574,7 @@ impl Worker {
             run.fail("disconnected");
         }
         self.finish_run();
+        self.release_indicator();
         if !failed && self.announcement.take().is_some() {
             crate::log_info!("voice: announcement failed, the session ended");
             failed = self.apply(Action::AnnouncementFinished { success: false }).is_err();
@@ -591,7 +614,10 @@ impl Worker {
         }
     }
 
-    fn report_facts(&self) {
+    fn report_facts(&self, pending: &[Action]) {
+        if starts_run(pending) {
+            return;
+        }
         let pipeline = &self.pipeline;
         let microphone = Microphone::of(pipeline.speech_starting(), pipeline.streaming_stage());
         let activity = Activity {
@@ -615,7 +641,11 @@ impl Worker {
 
     fn begin_run(&mut self, trigger: Trigger, origin: Instant) {
         self.finish_run();
+        self.device.screensaver.voice_started();
         self.block_sent = false;
+        self.run_signed = false;
+        self.cue_skipped = false;
+        self.cue_held = false;
         let previous = std::mem::take(&mut self.filler);
         if trigger == Trigger::Continue && previous.played {
             self.filler.block();
@@ -623,13 +653,91 @@ impl Worker {
         self.run = Some(Run::start(trigger, origin, measure::test_directory()));
     }
 
+    fn gate_observation(&self, pending: &[Action]) -> Option<Observation> {
+        if starts_run(pending) {
+            return None;
+        }
+        let run = self.run.as_ref()?.id();
+        (Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech)).then(|| {
+            let (confirmed, left) = self.device.voice.indicator(run);
+            Observation { run, follow_up: self.pipeline.follow_up_run(), confirmed, left, display_awake: self.device.display_awake(), streaming: self.pipeline.streaming() && !self.pipeline.awaiting_start() }
+        })
+    }
+
+    fn signed(&self) -> bool {
+        self.gate.signing() && self.device.backlight_sign_active()
+    }
+
+    fn gate_step(&mut self, now: Instant, pending: &[Action]) -> (Step, Vec<Action>) {
+        let step = self.gate.step(now, self.gate_observation(pending));
+        if step.sign_started {
+            if self.device.start_backlight_sign() {
+                self.gate.sign_written(Instant::now());
+                self.run_signed = true;
+                crate::log_notice!("voice: no indicator confirmed within {} ms, the backlight sign is on", super::gate::FALLBACK.as_millis());
+                if std::mem::take(&mut self.cue_skipped) {
+                    self.request_cue();
+                }
+            } else {
+                self.gate.sign_failed();
+            }
+        }
+        if self.cue_held && self.gate.confirmed() {
+            self.cue_held = false;
+            self.request_cue();
+        }
+        if step.sign_stopped && self.device.stop_backlight_sign() {
+            crate::log_info!("voice: the backlight sign is off");
+        }
+        let mut actions = Vec::new();
+        if step.drop_follow_up {
+            crate::log_notice!("voice: follow-up dropped, no indicator");
+            self.ended_by.get_or_insert(Finish::Stopped);
+            self.cue_held = false;
+            actions = self.pipeline.end_follow_up_run(now);
+        }
+        if step.give_up {
+            crate::log_warning!("voice: no indicator and no backlight sign within {} ms, the run ended", 2 * super::gate::FALLBACK.as_millis());
+            self.fail_run("no-indicator");
+            if !self.end_prelude_with_error() {
+                self.error_tone();
+            }
+            actions.extend(self.pipeline.end_listening_run(now));
+        }
+        (step, actions)
+    }
+
+    fn hold_display(&mut self) {
+        let speech = Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech);
+        if self.display_held != speech {
+            self.display_held = speech;
+            self.device.screensaver.hold_for_speech(&self.device, speech);
+        }
+    }
+
+    fn release_indicator(&mut self) {
+        self.gate.step(Instant::now(), None);
+        if self.device.stop_backlight_sign() {
+            crate::log_info!("voice: the backlight sign is off");
+        }
+        if std::mem::take(&mut self.display_held) {
+            self.device.screensaver.hold_for_speech(&self.device, false);
+        }
+    }
+
+    fn microphone_wanted_by_run(&self) -> bool {
+        self.pipeline.wants_microphone() && !(self.pipeline.follow_up_run() && !self.gate.confirmed())
+    }
+
     fn finish_run(&mut self) {
         if let Some(mut run) = self.run.take() {
+            self.device.screensaver.voice_ended();
             run.set_filler_skip(self.filler.skip_reason());
             self.filler.played = run.filler_written();
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
+            self.last_ended = Some(run.id());
             self.device.voice.report_outcome(Outcome::ended(run.id(), Finish::of(self.ended_by.take(), run.error())));
             crate::log_info!("voice: {}", run.finish());
         }
@@ -807,35 +915,43 @@ impl Worker {
                 }
                 Ok(Vec::new())
             }
-            Inbound::Microphone(generation, Chunk { wake, mut stream }) => {
+            Inbound::Microphone(generation, Chunk { wake, mut stream, captured }) => {
                 if generation != self.capture_generation || self.capture.is_none() || self.device.voice.muted() {
                     return Ok(Vec::new());
                 }
                 self.capture_ready = true;
                 self.microphone_failed = false;
-                let actions = self.hear(now, &wake);
+                let mut actions = self.hear(now, &wake);
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
+                let (_, gate_actions) = self.gate_step(now, &actions);
+                actions.extend(gate_actions);
+                let admitted = self.gate.admits(captured, self.device.backlight_sign_active());
                 if self.pipeline.streaming() {
-                    let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound());
-                    if self.playback.is_some() || cue_due {
+                    let speech = self.pipeline.streaming_stage() == Some("speech");
+                    let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound(), self.signed());
+                    let treatment = treat(admitted || !speech, self.mode == Some(Mode::Button), self.playback.is_some() || cue_due, now < self.levels_held_until);
+                    if !treatment.send {
+                        return Ok(actions);
+                    }
+                    if treatment.zeroed {
                         stream.fill(0);
                     } else if !self.pipeline.awaiting_start() {
-                        self.block_sent |= self.pipeline.streaming_stage() == Some("speech");
+                        self.block_sent |= speech;
                         if let Some(capture) = &self.capture {
                             capture.start_test_input();
                         }
                     }
-                    if self.playback.is_some() || cue_due || now < self.levels_held_until {
-                        self.levels.hold(&stream, self.device.voice.gain());
-                    } else {
+                    if treatment.analysed {
                         self.levels.add(&stream, self.device.voice.gain());
                         if self.pipeline.listening(now) && self.speech.add(now, &stream) {
                             self.pipeline.speech_on_the_panel(now);
                         }
+                    } else {
+                        self.levels.hold(&stream, self.device.voice.gain());
                     }
-                    if self.device.voice.levels_wanted() && Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech) {
+                    if treatment.reported && self.device.voice.levels_wanted() && Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech) {
                         self.device.voice.report_in_level(levels::level_of(&stream));
                     }
                     let audio = VoiceAssistantAudio { data: stream, end: false, ..Default::default() };
@@ -892,6 +1008,7 @@ impl Worker {
                 if let (Ok(audio), Some(playback), true) = (VoiceAssistantAudio::decode(data), &self.playback, self.playback_answer) {
                     if !audio.data.is_empty() {
                         self.filler.block();
+                        self.answer_passed = true;
                         self.last_answer_audio = now;
                         self.playing_until = self.playing_until.max(now) + audio::duration(audio.data.len());
                         playback.write(audio.data);
@@ -993,6 +1110,14 @@ impl Worker {
             listener.restart(SETTLE_SAMPLES as u64, capture.injected());
         }
         self.listener = Some(listener);
+    }
+
+    fn request_cue(&mut self) {
+        if self.capture_ready {
+            self.cue();
+        } else {
+            self.pending_cue = true;
+        }
     }
 
     fn cue(&mut self) {
@@ -1111,6 +1236,10 @@ impl Worker {
     fn finish_announcement(&mut self, now: Instant, announcement: Announcement) -> Vec<Action> {
         let success = announcement.succeeded();
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
+        self.end_announcement(now, success)
+    }
+
+    fn end_announcement(&mut self, now: Instant, success: bool) -> Vec<Action> {
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
             self.play_chime();
@@ -1120,6 +1249,67 @@ impl Worker {
             self.play_sound(self.sound(Sound::Error), true);
         }
         vec![Action::AnnouncementFinished { success }]
+    }
+
+    fn stop_from_panel(&mut self, now: Instant, run: u64, confirmed: Option<u64>) -> Vec<Action> {
+        let latest = self.device.voice.facts().run;
+        let follow_up_unconfirmed = self.run.is_some() && self.pipeline.follow_up_run() && confirmed != Some(latest);
+        if !accepts_stop(run, latest, follow_up_unconfirmed, self.last_ended) {
+            crate::log_info!("voice: stop for run {run} ignored, the last run is {latest}");
+            return Vec::new();
+        }
+        let plan = stop_plan(self.pipeline.announcing(), self.run.is_some());
+        let mut actions = Vec::new();
+        let mut stopped = self.stop_chime();
+        if plan.announcement {
+            self.announcement = None;
+            self.announcement_source = None;
+            if std::mem::take(&mut self.playback_announcement) {
+                self.playback = None;
+            }
+            actions = self.end_announcement(now, true);
+            stopped = true;
+        }
+        if plan.abort {
+            self.filler.block();
+            self.ended_by.get_or_insert(Finish::Stopped);
+            self.pending_error_tone = false;
+            self.stop_answer(now, &mut actions);
+            actions.extend(self.pipeline.stop(now));
+            stopped = true;
+        }
+        let cancelled = plan.cancel_follow_up && self.pipeline.cancel_follow_up();
+        if stopped {
+            crate::log_info!("voice: stopped on the panel");
+        }
+        if cancelled {
+            crate::log_info!("voice: follow-up cancelled on the panel");
+        }
+        actions
+    }
+
+    fn stop_answer(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        if !self.playback_answer {
+            return;
+        }
+        if std::mem::take(&mut self.answer_passed) {
+            actions.extend(self.playback_ended(now, None));
+        } else if let Some(playback) = &mut self.playback {
+            playback.finish();
+            self.playback_answer = false;
+            self.playback_finishing = true;
+            self.playing_until = self.playing_until.max(now);
+        }
+    }
+
+    fn stop_chime(&mut self) -> bool {
+        let ringing = self.playback_chime && self.playback.is_some();
+        if ringing {
+            self.playback = None;
+            self.playback_chime = false;
+            self.chime_held = false;
+        }
+        ringing
     }
 
     fn ring(&mut self) {
@@ -1200,7 +1390,7 @@ impl Worker {
     fn start_playback(&mut self, format: Format, tap: Option<File>, out: bool) -> Option<Playback> {
         let levels = out.then(|| self.out_tap());
         let (speaker, written, finished) = self.next_playback();
-        opened(Playback::start(speaker, format, tap, levels, written, finished))
+        opened(Playback::start(speaker, format, tap, levels, self.device.voice.trouble(), written, finished))
     }
 
     fn out_tap(&mut self) -> Tap {
@@ -1257,7 +1447,7 @@ impl Worker {
         let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
         let levels = self.out_tap();
         let (speaker, written, finished) = self.next_playback();
-        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, Some(levels), written, finished));
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, Some(levels), self.device.voice.trouble(), written, finished));
         self.last_answer_audio = Instant::now();
         if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
             run.watch_prelude(report);
@@ -1374,6 +1564,7 @@ impl Worker {
                 self.last_answer_audio = Instant::now();
                 self.begin_answer_stream();
                 self.playback_answer = self.playback.is_some();
+                self.answer_passed = false;
                 if let (Some(run), Some(playback)) = (&mut self.run, &self.playback) {
                     run.watch_first_audio(playback.first_written());
                 }
@@ -1386,13 +1577,12 @@ impl Worker {
                 Ok(())
             }
             Action::Cue | Action::FollowUpCue => {
-                if cue_plays(action == Action::FollowUpCue, self.device.voice.wake_sound()) {
-                    if self.capture_ready {
-                        self.cue();
-                    } else {
-                        self.pending_cue = true;
-                    }
+                if action == Action::FollowUpCue && !self.gate.confirmed() {
+                    self.cue_held = true;
+                } else if cue_plays(action == Action::FollowUpCue, self.device.voice.wake_sound(), self.signed()) {
+                    self.request_cue();
                 } else {
+                    self.cue_skipped = true;
                     self.stop_preview();
                     if self.playback_chime && !self.chime_held {
                         self.playback = None;
@@ -1439,7 +1629,7 @@ impl Worker {
                 Ok(())
             }
             Action::WakeDisplay => {
-                self.device.screensaver.display_on(&self.device);
+                self.device.screensaver.voice_wake(&self.device);
                 Ok(())
             }
         }
@@ -1458,16 +1648,17 @@ impl Worker {
     }
 
     fn manage_microphone(&mut self, now: Instant, mode: Mode) -> Vec<Action> {
-        let wanted = microphone_wanted(self.device.voice.muted(), mode, self.listener.is_some(), self.pipeline.wants_microphone(), self.device.sound.enabled());
+        let run_wants_it = self.microphone_wanted_by_run();
+        let wanted = microphone_wanted(self.device.voice.muted(), mode, self.listener.is_some(), run_wants_it, self.device.sound.enabled());
         let injected = self.capture.as_ref().is_some_and(|capture| capture.injected());
-        if !wanted || injected_capture_outlived(injected, self.capture_mode, mode, self.pipeline.wants_microphone()) {
+        if !wanted || injected_capture_outlived(injected, self.capture_mode, mode, run_wants_it) {
             self.capture = None;
             return Vec::new();
         }
         if self.capture.is_some() {
             return Vec::new();
         }
-        if now < self.capture_retry && (mode.listens_continuously() || !self.pipeline.wants_microphone()) {
+        if now < self.capture_retry && (mode.listens_continuously() || !run_wants_it) {
             if !self.microphone_failed {
                 return Vec::new();
             }
@@ -1491,8 +1682,9 @@ impl Worker {
             }
         });
         let echo_cancellation = voice.echo_cancellation();
-        let injection = capture_injection(mode, self.pipeline.wants_microphone(), self.listener.is_some());
-        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, deliver, ended));
+        let trouble = voice.trouble();
+        let injection = capture_injection(mode, run_wants_it, self.listener.is_some());
+        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, trouble, deliver, ended));
         match opened {
             None => Vec::new(),
             Some(Ok(capture)) => {
@@ -1531,6 +1723,21 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     }
 }
 
+fn accepts_stop(run: u64, latest: u64, follow_up_unconfirmed: bool, last_ended: Option<u64>) -> bool {
+    run == latest || (follow_up_unconfirmed && last_ended == Some(run))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StopPlan {
+    announcement: bool,
+    abort: bool,
+    cancel_follow_up: bool,
+}
+
+fn stop_plan(announcing: bool, run_active: bool) -> StopPlan {
+    StopPlan { announcement: announcing, abort: !announcing && run_active, cancel_follow_up: !run_active }
+}
+
 fn ended_by_off(muted: bool, mode: Mode, has_run: bool, wants_microphone: bool) -> Option<Finish> {
     (mode == Mode::Off && has_run && wants_microphone).then_some(if muted { Finish::Muted } else { Finish::Off })
 }
@@ -1561,6 +1768,7 @@ pub fn play_error_tone(device: &Device) {
 
 pub fn play_aside(device: &Device, sound: Vec<u8>) {
     let speaker = device.media.speaker().clone();
+    let trouble = device.voice.trouble();
     let spawned = thread::Builder::new().name("voice-tone".into()).spawn(move || {
         let Some(claim) = speaker.claim_unless_busy() else {
             crate::log_info!("voice: a sound was skipped, another voice sound is playing");
@@ -1568,7 +1776,7 @@ pub fn play_aside(device: &Device, sound: Vec<u8>) {
         };
         let deadline = Instant::now() + audio::duration(sound.len()) + PLAYBACK_GRACE;
         let (done, finished) = mpsc::channel();
-        match Playback::start(claim, audio::VOICE_FORMAT, None, None, || {}, move |_: &AtomicBool, _: bool| {
+        match Playback::start(claim, audio::VOICE_FORMAT, None, None, trouble, || {}, move |_: &AtomicBool, _: bool| {
             let _ = done.send(());
         }) {
             Ok(mut playback) => {
@@ -1612,8 +1820,12 @@ fn drop_preview<T>(preview: &mut bool, playback: &mut Option<T>) -> bool {
     false
 }
 
-fn cue_plays(follow_up: bool, wake_sound: bool) -> bool {
-    follow_up || wake_sound
+fn starts_run(actions: &[Action]) -> bool {
+    actions.iter().any(|action| matches!(action, Action::Start { flags, .. } if flags & FLAG_USE_WAKE_WORD == 0))
+}
+
+fn cue_plays(follow_up: bool, wake_sound: bool, sign: bool) -> bool {
+    follow_up || wake_sound || sign
 }
 
 #[cfg(test)]
@@ -1649,6 +1861,45 @@ mod tests {
         pipeline.event(now, Event::RunStart);
         assert!(pipeline.wants_microphone());
         pipeline
+    }
+
+    fn blocks_until_the_deadline(confirmed_from_block: u64, button_only: bool) -> (Instant, Option<Instant>, Pipeline) {
+        let now = Instant::now();
+        let mut pipeline = listening(Mode::Button, now);
+        let mut gate = Gate::default();
+        let mut first_kept = None;
+        for block in 0..60u64 {
+            let at = now + Duration::from_millis(32 * block);
+            let shown_at = now + Duration::from_millis(32 * confirmed_from_block);
+            let observation = Observation { run: 1, follow_up: false, confirmed: (block >= confirmed_from_block).then_some(shown_at), left: 0, display_awake: true, streaming: true };
+            let step = gate.step(at, Some(observation));
+            if step.sign_started {
+                gate.sign_written(at + Duration::from_millis(1));
+            }
+            let treatment = treat(gate.admits(at, true), button_only, false, false);
+            if treatment.analysed && pipeline.listening(at) {
+                first_kept.get_or_insert(at);
+            }
+        }
+        (now, first_kept, pipeline)
+    }
+
+    #[test]
+    fn the_no_speech_window_counts_from_the_first_block_kept_after_the_confirmation() {
+        for button_only in [true, false] {
+            let (now, first_kept, mut pipeline) = blocks_until_the_deadline(5, button_only);
+            let first_kept = first_kept.unwrap();
+            assert_eq!(first_kept, now + Duration::from_millis(192));
+            assert!(pipeline.tick(now + OPEN_MICROPHONE, Mode::Button).is_empty());
+            assert!(pipeline.tick(first_kept + OPEN_MICROPHONE - Duration::from_millis(1), Mode::Button).is_empty());
+            assert_eq!(pipeline.tick(first_kept + OPEN_MICROPHONE, Mode::Button), vec![Action::CheckSpeech]);
+        }
+    }
+
+    #[test]
+    fn with_the_sign_the_window_starts_at_the_first_block_after_the_sign_began() {
+        let (now, first_kept, _) = blocks_until_the_deadline(1000, true);
+        assert_eq!(first_kept, Some(now + Duration::from_millis(32 * 18)));
     }
 
     fn turn(pipeline: &mut Pipeline, now: Instant, voice: &Voice, seen: &mut u64, mode: Mode) -> (Vec<Action>, bool) {
@@ -1806,11 +2057,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_counts_for_the_latest_run_or_the_run_before_an_unconfirmed_follow_up() {
+        assert!(accepts_stop(7, 7, false, None));
+        assert!(accepts_stop(7, 7, false, Some(7)));
+        assert!(!accepts_stop(6, 7, false, Some(6)));
+        assert!(!accepts_stop(6, 7, false, None));
+        assert!(accepts_stop(6, 7, true, Some(6)));
+        assert!(!accepts_stop(5, 7, true, Some(6)));
+        assert!(!accepts_stop(8, 7, true, Some(6)));
+    }
+
+    #[test]
+    fn a_stop_cancels_the_follow_up_whenever_no_run_is_active_even_with_a_chime_ringing() {
+        assert_eq!(stop_plan(false, false), StopPlan { announcement: false, abort: false, cancel_follow_up: true });
+        assert_eq!(stop_plan(false, true), StopPlan { announcement: false, abort: true, cancel_follow_up: false });
+        assert_eq!(stop_plan(true, false), StopPlan { announcement: true, abort: false, cancel_follow_up: true });
+        assert_eq!(stop_plan(true, true), StopPlan { announcement: true, abort: false, cancel_follow_up: false });
+    }
+
+    #[test]
     fn a_follow_up_cue_plays_even_with_the_wake_sound_off() {
-        assert!(cue_plays(true, false));
-        assert!(cue_plays(true, true));
-        assert!(cue_plays(false, true));
-        assert!(!cue_plays(false, false));
+        assert!(cue_plays(true, false, false));
+        assert!(cue_plays(true, true, false));
+        assert!(cue_plays(false, true, false));
+        assert!(!cue_plays(false, false, false));
+    }
+
+    #[test]
+    fn the_backlight_sign_makes_the_cue_play_with_the_wake_sound_off() {
+        assert!(cue_plays(false, false, true));
     }
 
     #[test]
@@ -1950,7 +2225,7 @@ mod tests {
         }
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &chunk));
         for _ in 0..MICROPHONE_QUEUE * 2 {
-            assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+            assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
         }
         inbox.post(Inbound::PlaybackFinished(1, true));
         let received: Vec<Inbound> = messages.try_iter().collect();
@@ -1961,10 +2236,10 @@ mod tests {
             inbox.taken(message);
         }
         assert!(inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+        assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
         drop(messages);
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(!inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+        assert!(!inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
     }
 
     #[test]
@@ -2150,5 +2425,14 @@ mod tests {
         voice.end_session(&new);
         voice.report_session(&new, STATUS_DISCONNECTED);
         assert_eq!(voice.status(), STATUS_BUTTON);
+    }
+
+    #[test]
+    fn facts_wait_for_the_run_to_begin_when_a_start_is_pending() {
+        let start = |flags| Action::Start { flags, conversation_id: String::new() };
+        assert!(starts_run(&[Action::Cue, start(0)]));
+        assert!(!starts_run(&[start(FLAG_USE_WAKE_WORD)]));
+        assert!(!starts_run(&[Action::Cue]));
+        assert!(!starts_run(&[]));
     }
 }

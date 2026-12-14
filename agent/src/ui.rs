@@ -867,6 +867,32 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_audio_trouble_reaches_the_socket_as_a_few_voice_lines_ending_with_the_full_count() {
+        let link = Link::default();
+        let voice = Voice::unmuted();
+        voice.attach(link.clone());
+        link.publish_state("{\"type\":\"state\"}".into());
+        let mut connected = connect(&link, 1, true);
+        assert_eq!(connected.line(), "{\"type\":\"state\"}\n");
+        assert!(connected.line().contains("\"audio_trouble\":0"));
+        let notify = voice.trouble();
+        for _ in 0..200 {
+            notify();
+        }
+        let mut lines = 0;
+        loop {
+            let line = connected.line();
+            lines += 1;
+            if line.contains("\"audio_trouble\":200") {
+                break;
+            }
+            assert!(lines < 10, "{line}");
+        }
+        assert!(lines <= 3, "{lines}");
+        assert_eq!(voice.facts().audio_trouble, 200);
+    }
+
+    #[test]
     fn events_wait_for_the_first_state_line_and_come_after_the_voice_line_that_has_their_outcome() {
         let link = Link::default();
         let voice = Voice::unmuted();

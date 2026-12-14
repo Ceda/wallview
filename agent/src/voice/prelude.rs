@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ChildStderr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -15,6 +15,7 @@ use super::audio::{record, FirstWritten, SAMPLE_RATE, VOICE_FORMAT};
 use super::fillers::Skip;
 use super::levels::{self, OutMeter, Tap};
 use super::sounds::Thinking;
+use super::trouble::{self, Notify};
 use crate::media::{Speaker, Tuning};
 
 pub const BLOCK: usize = 160;
@@ -761,13 +762,10 @@ impl Status {
     }
 }
 
-pub fn count_underruns(stderr: ChildStderr, report: Arc<Mutex<Report>>) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name("voice-underruns".into()).spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("{line}");
-            if line.contains("underrun") {
-                report.lock().unwrap().underruns += 1;
-            }
+pub fn count_underruns(stderr: ChildStderr, report: Arc<Mutex<Report>>, notify: Notify) -> io::Result<JoinHandle<()>> {
+    trouble::watch(stderr, "voice-underruns", notify, move |line| {
+        if trouble::is_underrun(line) {
+            report.lock().unwrap().underruns += 1;
         }
     })
 }
@@ -830,6 +828,27 @@ mod tests {
             assert!(queue >= LEAD - BLOCK, "{step}: {queue}");
             queue = queue.saturating_sub(if step % 7 == 0 { 120 } else { 80 });
         }
+    }
+
+    #[test]
+    fn the_thinking_sounds_underruns_are_counted_from_aplays_stderr_and_notified() {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicU64;
+        let mut child = Command::new("sh")
+            .args(["-c", "echo 'underrun!!! (at least 1.5 ms long)' >&2; echo 'something else' >&2; echo 'overrun!!!' >&2; printf 'underrun!!!' >&2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let report = Arc::new(Mutex::new(Report::default()));
+        let notified = Arc::new(AtomicU64::new(0));
+        let counting = notified.clone();
+        let notify: Notify = Arc::new(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+        });
+        count_underruns(child.stderr.take().unwrap(), report.clone(), notify).unwrap().join().unwrap();
+        child.wait().unwrap();
+        assert_eq!(report.lock().unwrap().underruns, 2);
+        assert_eq!(notified.load(Ordering::SeqCst), 3);
     }
 
     #[test]

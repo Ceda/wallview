@@ -1,4 +1,5 @@
 mod api;
+mod backlight_sign;
 mod bluetooth;
 mod brightness;
 mod browser_allowed;

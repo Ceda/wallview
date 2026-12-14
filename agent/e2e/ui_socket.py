@@ -109,7 +109,7 @@ async def voice_facts_and_refusals():
             "a new client gets the voice line after the state line",
             first is not None and first["mode"] == "off" and first["muted"] is False and first["microphone"] is None and first["phase"] == "idle" and first["outcome"] is None,
         ),
-        ("the voice line has no audio trouble counter yet", first is not None and "audio_trouble" not in first and "streaming" not in first),
+        ("the voice line starts with an audio trouble counter of 0", first is not None and first["audio_trouble"] == 0 and "streaming" not in first),
         ("the state line keeps its voice object without streaming", "streaming" not in state["voice"] and {"mode", "muted", "status", "volume"} <= state["voice"].keys()),
     ]
     api.button_command(keys["listen"])
