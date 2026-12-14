@@ -46,7 +46,6 @@ pub enum Feed {
     Filler(Arc<[i16]>),
     EndWith(Vec<u8>),
     FadeOut(Ended),
-    CancelFiller,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,7 +446,6 @@ impl Writer {
                 }
                 return Output { stream: self.mix(tone), ..Output::default() };
             }
-            Feed::CancelFiller => self.pending_filler = None,
             Feed::FadeOut(ended) => {
                 if matches!(self.state, State::Prelude) {
                     self.state = State::Closing(Ramp::new(1.0, 0.0, END_FADE));
@@ -1168,22 +1166,6 @@ mod tests {
         writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
         writer.feed(Feed::EndWith(bytes(0, 8)), 0);
         assert!(!writer.filler_pending() && writer.filler.is_none());
-    }
-
-    #[test]
-    fn cancelling_drops_a_waiting_filler_and_leaves_a_playing_one() {
-        let now = Instant::now();
-        let mut writer = started(now);
-        writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
-        writer.feed(Feed::CancelFiller, 0);
-        assert!(!writer.filler_pending());
-        assert!(rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK).iter().all(|&sample| sample == LEVEL));
-        assert!(writer.filler.is_none());
-        writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
-        rendered(&mut writer, now, FILLER_HOLD + BLOCK);
-        assert!(writer.filler.is_some());
-        writer.feed(Feed::CancelFiller, 0);
-        assert!(writer.filler.is_some());
     }
 
     type Recorded = Arc<Mutex<Vec<(Instant, Instant, Vec<u8>)>>>;

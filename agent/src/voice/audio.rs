@@ -579,12 +579,6 @@ impl Playback {
         }
     }
 
-    pub fn cancel_filler(&self) {
-        if self.prelude.as_ref().is_some_and(|shared| !shared.taken()) {
-            self.send(Feed::CancelFiller);
-        }
-    }
-
     pub fn record_answer(&self, tap: Option<File>) {
         if let Some(shared) = &self.prelude {
             *shared.answer_tap.lock().unwrap() = tap;

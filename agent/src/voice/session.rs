@@ -683,11 +683,6 @@ impl Worker {
         let mut spoken = false;
         if matches!(response.event_type, EVENT_ERROR | EVENT_RUN_END | EVENT_INTENT_END | EVENT_INTENT_PROGRESS | EVENT_TTS_START | EVENT_TTS_END) {
             self.filler.block();
-            if matches!(response.event_type, EVENT_INTENT_END | EVENT_INTENT_PROGRESS | EVENT_TTS_START | EVENT_TTS_END) {
-                if let Some(playback) = &self.playback {
-                    playback.cancel_filler();
-                }
-            }
         }
         match response.event_type {
             EVENT_ERROR => run.fail(&event_value(response, "code")),

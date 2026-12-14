@@ -173,13 +173,16 @@ pub struct OutMeter {
     last: Option<Instant>,
     per_second: usize,
     block: usize,
+    block_duration: Duration,
 }
 
 impl OutMeter {
     pub fn new(tap: Option<Tap>, format: Format) -> OutMeter {
         let per_second = format.rate as usize * usize::from(format.channels);
-        let block = per_second * CHUNK_SAMPLES / SAMPLE_RATE as usize;
-        OutMeter { timeline: Timeline::default(), tap, pending: Vec::new(), last: None, per_second, block }
+        let channels = usize::from(format.channels).max(1);
+        let frames = (format.rate as usize * CHUNK_SAMPLES).div_ceil(SAMPLE_RATE as usize).max(1);
+        let block = frames * channels;
+        OutMeter { timeline: Timeline::default(), tap, pending: Vec::new(), last: None, per_second, block, block_duration: duration_at(block, per_second) }
     }
 
     pub fn set_period(&mut self, period: usize) {
@@ -215,10 +218,10 @@ impl OutMeter {
         let mut blocks = Vec::new();
         while self.pending.len() >= self.block {
             let samples: Vec<i16> = self.pending.drain(..self.block).collect();
-            start = start.max(self.last.map_or(start, |last| last + duration_of(CHUNK_SAMPLES)));
+            start = start.max(self.last.map_or(start, |last| last + self.block_duration));
             blocks.push(OutBlock { at: start, level: level(&samples) });
             self.last = Some(start);
-            start += duration_of(CHUNK_SAMPLES);
+            start += self.block_duration;
         }
         let near = blocks.first().is_some_and(|block| block.at <= now + OUT_HORIZON);
         tap.queue.push(blocks);
@@ -376,6 +379,34 @@ mod tests {
         let span = blocks[30].at - blocks[0].at;
         assert_eq!(span, Duration::from_millis(32 * 30));
         assert!(blocks[0].at <= now + START_LATENCY + Duration::from_millis(1));
+    }
+
+    fn long_message(format: Format) -> (Vec<OutBlock>, usize) {
+        let now = Instant::now();
+        let tap = tap(true);
+        let mut meter = OutMeter::new(Some(tap.clone()), format);
+        let piece = format.rate as usize * usize::from(format.channels) / 10;
+        let mut all = Vec::new();
+        for index in 0..600u64 {
+            meter.record(now + Duration::from_millis(100 * index), None, piece, &bytes(&vec![8000i16; piece]));
+            all.extend(tap.queue.take_due(now + Duration::from_secs(1000)));
+        }
+        (all, meter.block)
+    }
+
+    #[test]
+    fn stamps_follow_the_real_block_duration_at_odd_rates_without_drift_over_a_minute() {
+        for (format, expected_block) in [(Format { rate: 22_050, channels: 1 }, 706), (Format { rate: 44_100, channels: 2 }, 2824), (Format { rate: 48_000, channels: 2 }, 3072), (VOICE, 512)] {
+            let (blocks, block) = long_message(format);
+            assert_eq!(block, expected_block);
+            assert_eq!(block % usize::from(format.channels), 0);
+            assert!(blocks.len() > 1800, "{}", blocks.len());
+            let per_second = format.rate as usize * usize::from(format.channels);
+            let span = blocks.last().unwrap().at - blocks[0].at;
+            let expected = duration_at(block * (blocks.len() - 1), per_second);
+            let drift = span.abs_diff(expected);
+            assert!(drift < Duration::from_millis(2), "{format:?}: {drift:?}");
+        }
     }
 
     #[test]
