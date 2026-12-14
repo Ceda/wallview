@@ -481,9 +481,9 @@ function showOverlay(opening, glowAlpha) {
 	wordsEl.classList.remove("leaving");
 	wordsEl.style.transition = "";
 	if (fromLeave) {
-		startedDark = false;
+		refusal = null;
 		Object.keys(params).forEach(n => jump(n, live || n === "backdrop" ? value(n, now) : DEFAULTS[n]));
-		if (!live) { frozenX = [0, 0]; frozenY = 0; }
+		if (!live) { frozenX = [0, 0]; frozenY = 0; blinkStart = -1; }
 	} else {
 		startedDark = sleepNow === "black" || sleepNow === "off";
 		if (refusing && pendingReturn && darkTimer) {
@@ -500,7 +500,7 @@ function showOverlay(opening, glowAlpha) {
 	}
 	shownAt = now;
 	screenEl.classList.remove("hidden-overlay");
-	if (startedDark) jump("backdrop", 1);
+	if (startedDark && !fromLeave) jump("backdrop", 1);
 	else set("backdrop", 1, 180, "enter");
 	if (opening === "cut") {
 		set("eyes", 1, 180, "enter");
