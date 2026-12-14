@@ -255,7 +255,7 @@ The `voice` line, `{"type": "voice", ...}`:
 - `run`: the run id (milliseconds since boot, strictly increasing), new with every run, follow-ups included; `follow_up`: this run is a follow-up;
 - `phase`: `idle`, `waking` (the run accepted, until the first unmuted block), `listening`, `thinking` (from `speech_end`, when the thinking sound starts, until the answer's first block is written), `speaking` (from the answer's first block written into `aplay`, heard 10–40 ms later, until the answer has played: this run's answer only, not a cue, the error tone, the thinking sound, a filler word or a chime), `announcing`, `timer`;
 - `outcome`: `{run, result, ended_at}` of the last run, also sent as a `voice_outcome` event; `ended_at` in `CLOCK_MONOTONIC` ms;
-- `audio_trouble`: the counter of capture overruns and playback underruns.
+- `audio_trouble`: the counter of capture overruns and playback underruns, cumulative since the agent started (a number, `0` before the first); a change publishes the line, at most twice per 100 ms ([implemented in #394](../voice-assistant.md#audio-trouble-394)).
 
 `result` and where it comes from:
 
