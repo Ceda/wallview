@@ -61,6 +61,8 @@ struct Current {
     left: u64,
     dropped: bool,
     confirmed: Option<Instant>,
+    dark_since: Option<Instant>,
+    lit_from: Option<Instant>,
     sign_wanted: Option<Instant>,
     gave_up: bool,
 }
@@ -93,10 +95,11 @@ impl Gate {
         let Some(current) = &self.current else {
             return false;
         };
-        if current.confirmed.is_some_and(|at| captured >= at + MARGIN) {
-            return true;
+        let shown = |at: Instant| captured >= current.lit_from.map_or(at, |lit| lit.max(at)) + MARGIN;
+        match current.confirmed.filter(|_| current.dark_since.is_none()) {
+            Some(confirmed) => shown(confirmed) || self.written.is_some_and(shown),
+            None => self.signing && sign_active && self.written.is_some_and(|at| captured >= at + MARGIN),
         }
-        self.written.is_some_and(|at| captured >= at + MARGIN) && (current.confirmed.is_some() || (self.signing && sign_active))
     }
 
     pub fn step(&mut self, now: Instant, observation: Option<Observation>) -> Step {
@@ -108,7 +111,7 @@ impl Gate {
             return Step { sign_stopped: applied, ..Step::default() };
         };
         if self.current.as_ref().is_none_or(|current| current.run != observation.run) {
-            self.current = Some(Current { run: observation.run, since: now, left: observation.left, dropped: false, confirmed: None, sign_wanted: None, gave_up: false });
+            self.current = Some(Current { run: observation.run, since: now, left: observation.left, dropped: false, confirmed: None, dark_since: None, lit_from: None, sign_wanted: None, gave_up: false });
             self.signing = false;
             self.written = None;
         }
@@ -117,8 +120,17 @@ impl Gate {
         let Some(current) = self.current.as_mut() else {
             return Step::default();
         };
-        let decision = decide(observation.follow_up, observation.confirmed.is_some(), now.saturating_duration_since(current.since), observation.left > current.left);
-        current.confirmed = observation.confirmed.filter(|_| decision == Decision::Confirmed);
+        if !observation.display_awake {
+            current.dark_since.get_or_insert(now);
+        } else if current.dark_since.take().is_some() {
+            current.lit_from = Some(now);
+        }
+        let counted = observation.confirmed.filter(|&at| match current.dark_since {
+            None => true,
+            Some(dark) => current.confirmed == Some(at) && now.saturating_duration_since(dark) < FALLBACK,
+        });
+        let decision = decide(observation.follow_up, counted.is_some(), now.saturating_duration_since(current.since), observation.left > current.left);
+        current.confirmed = counted;
         let sign = decision == Decision::Sign && (signed_this_run || observation.display_awake);
         let drop_follow_up = decision == Decision::Dropped && !std::mem::replace(&mut current.dropped, true);
         let wanted = if decision == Decision::Sign && observation.streaming {
@@ -294,6 +306,116 @@ mod tests {
         assert_eq!(gate.step(after(start, 600), dark), Step::default());
         assert_eq!(gate.step(after(start, 999), dark), Step::default());
         assert_eq!(gate.step(after(start, 1100), dark), Step { give_up: true, ..Step::default() });
+    }
+
+    fn dark(observation: Option<Observation>) -> Option<Observation> {
+        observation.map(|observation| Observation { display_awake: false, ..observation })
+    }
+
+    #[test]
+    fn a_confirmation_on_a_dark_display_does_not_count_and_the_run_gives_up() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = dark(watching(5, false, Some(start)));
+        for millis in [0, 200, 500, 999] {
+            assert_eq!(gate.step(after(start, millis), shown), Step::default(), "{millis} ms");
+            assert!(!gate.confirmed());
+            assert!(!gate.admits(after(start, millis + 40), true));
+        }
+        assert_eq!(gate.step(after(start, 1000), shown), Step { give_up: true, ..Step::default() });
+    }
+
+    #[test]
+    fn a_confirmation_from_the_dark_counts_from_when_the_display_is_seen_awake() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = watching(5, false, Some(after(start, 50)));
+        gate.step(after(start, 100), dark(shown));
+        gate.step(after(start, 300), shown);
+        assert!(gate.confirmed());
+        assert!(!gate.admits(after(start, 250), false));
+        assert!(!gate.admits(after(start, 331), false));
+        assert!(gate.admits(after(start, 332), false));
+    }
+
+    #[test]
+    fn a_follow_up_confirmed_on_a_dark_display_is_dropped() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = dark(watching(9, true, Some(start)));
+        assert_eq!(gate.step(start, shown), Step::default());
+        assert!(!gate.confirmed());
+        assert_eq!(gate.step(after(start, 500), shown), Step { drop_follow_up: true, ..Step::default() });
+    }
+
+    #[test]
+    fn a_blink_keeps_the_confirmation_but_nothing_from_the_dark_is_admitted() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = watching(9, true, Some(start));
+        gate.step(start, shown);
+        for blink in [600, 1400, 2200] {
+            assert_eq!(gate.step(after(start, blink), dark(shown)), Step::default(), "{blink} ms");
+            assert_eq!(gate.step(after(start, blink + 399), dark(shown)), Step::default(), "{blink} ms");
+            assert!(gate.confirmed());
+            assert!(!gate.admits(after(start, blink + 399), false));
+            assert_eq!(gate.step(after(start, blink + 400), shown), Step::default(), "{blink} ms");
+            assert!(!gate.admits(after(start, blink + 431), false));
+            assert!(gate.admits(after(start, blink + 432), false));
+        }
+    }
+
+    #[test]
+    fn a_confirmed_run_whose_display_stays_dark_gives_up() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = watching(5, false, Some(start));
+        gate.step(start, shown);
+        assert_eq!(gate.step(after(start, 600), dark(shown)), Step::default());
+        assert!(gate.confirmed());
+        assert_eq!(gate.step(after(start, 1100), dark(shown)), Step::default());
+        assert!(!gate.confirmed());
+        assert!(!gate.admits(after(start, 1140), true));
+        assert_eq!(gate.step(after(start, 1600), dark(shown)), Step { give_up: true, ..Step::default() });
+    }
+
+    #[test]
+    fn a_confirmation_lost_to_the_dark_counts_again_from_when_the_display_is_back() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let shown = watching(5, false, Some(start));
+        gate.step(start, shown);
+        gate.step(after(start, 100), dark(shown));
+        gate.step(after(start, 600), dark(shown));
+        assert!(!gate.confirmed());
+        gate.step(after(start, 700), shown);
+        assert!(gate.confirmed());
+        assert!(!gate.admits(after(start, 731), false));
+        assert!(gate.admits(after(start, 732), false));
+    }
+
+    #[test]
+    fn a_new_instant_during_a_blink_does_not_count_until_the_display_is_back() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        gate.step(start, watching(5, false, Some(start)));
+        let newer = watching(5, false, Some(after(start, 190)));
+        gate.step(after(start, 200), dark(newer));
+        assert!(!gate.confirmed());
+        gate.step(after(start, 300), newer);
+        assert!(gate.confirmed());
+        assert!(!gate.admits(after(start, 331), false));
+        assert!(gate.admits(after(start, 332), false));
+    }
+
+    #[test]
+    fn a_new_confirmation_replaces_the_earlier_instant() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        gate.step(start, watching(5, false, Some(start)));
+        gate.step(after(start, 300), watching(5, false, Some(after(start, 280))));
+        assert!(!gate.admits(after(start, 311), false));
+        assert!(gate.admits(after(start, 312), false));
     }
 
     #[test]
