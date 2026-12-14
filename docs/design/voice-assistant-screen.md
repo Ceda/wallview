@@ -65,7 +65,7 @@ Every state adds these loops to its pose (values in panel px at 480×480):
 | Error | sorry, sighing | 3, 6 / 3.4 s | ±14 % | 12, 5 / 1.4–2.6 s | 3 / 4.5 s |
 | Home Assistant unreachable | lost, looking around | 10, 3 / 4.6 s | ±10 % | 18, 9 / 0.9–1.9 s | 5 / 5.8 s |
 | Microphone off, Voice off | asleep, rocking ±4° and widening ±10 %; every 7.6 s, first 0.8 s after entry, one eye peeks half open for 2.3 s (the other by 55 % of that) and droops shut | 4, 6 / 3.8 s | – | 5, 2 / 2.4–4.2 s | 4 / 7.6 s |
-| Busy | impatient to help, looking aside | 2.5, 3.5 / 2.4 s | ±5 % | 14, 2 / 1.2–2.2 s | 2.5 / 2.8 s |
+| Busy | flustered and hurried, bouncing 6 px with squash and stretch, looking aside | 2.5, 3.5 / 1.4 s | ±5 % | 16, 2 / 0.6–1.3 s | 2.5 / 2.8 s |
 
 - **Head turn:** a gaze to one side (a glance or a saccade) turns the face like a head: the eye on that side grows and rises, the other shrinks and drops (per 10 px of gaze 2–7 % of the height and 2–4 px), so the two are never a mirror image. A glance moves in 320 ms with the Spring, overshooting a little and settling.
 - **Asymmetry:** Listening, Thinking, Error, Unreachable and Busy keep one eye taller than the other (by a few percent in Error and Unreachable, more in Thinking).

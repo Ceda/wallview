@@ -755,7 +755,7 @@ pub fn run(options: Options) -> Result<(), String> {
         if let Some(active) = stage.as_mut() {
             let at = monotonic_ms();
             if active.due(at) {
-                let contents = Contents { speech: active.overlay().listening_run, badge: overlay.badge };
+                let contents = Contents { speech: active.overlay().listening_run, badge: active.confirms(overlay.badge) };
                 let opaque = active.opaque(at);
                 let started = Instant::now();
                 let mut labelled = false;

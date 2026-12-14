@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::motion::{Motion, Source};
-use crate::voice::{Chip, Look, Overlay};
+use crate::voice::{Badge, Chip, Look, Overlay};
 use crate::voice_render::{self, Area, Label};
 
 pub const BUFFERS: usize = 2;
@@ -85,8 +85,12 @@ impl Stage {
         if resumed {
             if look.chip.is_some_and(Chip::listens) {
                 self.motion.label_now();
+                self.swap(label, look);
+            } else if same || !self.motion.label_shows(now) {
+                self.swap(label, look);
+            } else {
+                self.relabel(label, look, now);
             }
-            self.swap(label, look);
         } else if !same {
             self.relabel(label, look, now);
         } else if let Some((_, next)) = &mut self.pending {
@@ -95,6 +99,10 @@ impl Stage {
             self.label = label;
         }
         self.filled = [false; BUFFERS];
+    }
+
+    pub fn confirms(&self, badge: Option<Badge>) -> Option<Badge> {
+        badge.filter(|_| !self.motion.leaving())
     }
 
     fn swap(&mut self, label: Option<Label>, look: Look) {
@@ -204,7 +212,8 @@ impl Stage {
         let repaint = if full { Area::WHOLE } else { content.union(self.drawn[index]) };
         voice_render::paint(&figure, label, self.under.as_deref(), repaint, target);
         if let Some(badge) = &self.badge {
-            voice_render::stamp(badge, repaint, target);
+            let alpha = if self.motion.leaving() { figure.backdrop } else { 1.0 };
+            voice_render::stamp(badge, alpha, repaint, target);
         }
         self.filled[index] = figure.backdrop >= 1.0;
         self.drawn[index] = content;
@@ -331,6 +340,29 @@ mod tests {
         stage.set_badge(None);
         assert_eq!(stage.paint(0, &mut target, 3_016).damage, Area::WHOLE);
         assert_ne!(target[..4], [255; 4]);
+    }
+
+    #[test]
+    fn a_leaving_screen_fades_its_badge_and_confirms_none() {
+        let badge = Some(Badge { id: Some(3) });
+        let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
+        stage.set_badge(text().as_ref());
+        whole(&mut stage, 3_000);
+        assert_eq!(stage.confirms(badge), badge);
+        stage.leave(None, 3_000);
+        assert_eq!(stage.confirms(badge), None);
+        assert_eq!(whole(&mut stage, 3_500)[..4], [0; 4]);
+    }
+
+    #[test]
+    fn another_chip_on_an_early_reopen_waits_for_the_old_one_to_fade() {
+        let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
+        whole(&mut stage, 3_000);
+        stage.leave(None, 3_000);
+        whole(&mut stage, 3_016);
+        stage.show(showing(Some(Chip::Timer), None), text(), 3_032);
+        assert!(stage.pending.is_some() && label_at(&mut stage, 3_040) > 0.5);
+        assert_eq!(label_at(&mut stage, 3_400), 1.0);
     }
 
     #[test]

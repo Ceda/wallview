@@ -429,8 +429,8 @@ pub fn paint(figure: &Figure, label: Option<(&Label, f32)>, under: Option<&[u8]>
     }
 }
 
-pub fn stamp(label: &Label, area: Area, target: &mut [u8]) {
-    paint_label(label, 1.0, area, target);
+pub fn stamp(label: &Label, alpha: f32, area: Area, target: &mut [u8]) {
+    paint_label(label, alpha, area, target);
 }
 
 pub fn pixmap(bytes: &[u8]) -> Pixmap {

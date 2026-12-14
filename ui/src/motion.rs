@@ -365,12 +365,13 @@ fn mood(pose: Pose) -> Mood {
         },
         Pose::Busy => Mood {
             float: (2.5, 3.5),
-            float_period: 2.4,
+            float_period: 1.4,
             breath: 0.05,
             pulse: (0.05, 0.12),
             pulse_period: 2.0,
-            glance: (14.0, 2.0),
-            glance_every: (1200, 2200),
+            glance: (16.0, 2.0),
+            glance_every: (600, 1300),
+            hop: 6.0,
             blink_every: (2000, 3800),
             roll: (2.5, 2.8),
             turn: 0.07,
@@ -896,6 +897,10 @@ impl Motion {
 
     pub fn covers(&self, now: u64) -> bool {
         self.leaving.is_none() && self.value(Param::Backdrop, now) >= 1.0
+    }
+
+    pub fn label_shows(&self, now: u64) -> bool {
+        self.value(Param::Label, now) > 0.0
     }
 
     pub fn label_now(&mut self) {

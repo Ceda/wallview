@@ -72,7 +72,7 @@ pub fn draw(canvas: &mut Canvas, view: &View) {
         Some(figure) => {
             voice_render::paint(figure, label.as_ref().map(|label| (label, 1.0)), None, Area::WHOLE, &mut bytes);
             if let Some(badge) = overlay.badge.and_then(|_| badge_layer(canvas.fonts)) {
-                voice_render::stamp(&badge, Area::WHOLE, &mut bytes);
+                voice_render::stamp(&badge, 1.0, Area::WHOLE, &mut bytes);
             }
             canvas.cover(&voice_render::pixmap(&bytes));
         }
