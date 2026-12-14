@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -302,7 +302,7 @@ impl Capture {
         let mut conditioner = Conditioner::new();
         let mut reference = None;
         let microphone_overrun = Arc::new(AtomicBool::new(false));
-        let watcher = match child.stderr.take().map(|stderr| echo::watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone(), trouble.clone())).transpose() {
+        let watcher = match child.stderr.take().map(|stderr| watch_overruns(stderr, "voice-capture-log", microphone_overrun.clone(), trouble.clone())).transpose() {
             Ok(watcher) => watcher,
             Err(error) => {
                 stop(&mut child);
@@ -360,7 +360,7 @@ fn open_reference(trouble: Notify) -> io::Result<(Reference, SharedLoopback, Arc
         .name("voice-reference".into())
         .spawn(move || echo::read_reference(stdout, conditioner, &shared))
         .map(|reader| threads.push(reader))
-        .and_then(|()| echo::watch_overruns(stderr, "voice-reference-log", overrun.clone(), trouble))
+        .and_then(|()| watch_overruns(stderr, "voice-reference-log", overrun.clone(), trouble))
         .map(|watcher| threads.push(watcher));
     if let Err(error) = spawned {
         stop(&mut child);
@@ -370,6 +370,14 @@ fn open_reference(trouble: Notify) -> io::Result<(Reference, SharedLoopback, Arc
         return Err(error);
     }
     Ok((Reference { child, threads }, loopback, overrun))
+}
+
+fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, notify: Notify) -> io::Result<JoinHandle<()>> {
+    trouble::watch(stderr, name, notify, move |line| {
+        if line.contains("overrun") {
+            overrun.store(true, Ordering::SeqCst);
+        }
+    })
 }
 
 fn stop(child: &mut Child) {

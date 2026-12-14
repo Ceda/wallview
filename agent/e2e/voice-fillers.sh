@@ -65,7 +65,8 @@ printf 'rate: 16000 (16000/1)\n' > "$WORK/pcm/pcm0p/sub0/hw_params"
 cat > "$WORK/bin/arecord" <<'EOF'
 #!/usr/bin/env python3
 import math, struct, sys, time
-print("overrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
+for _ in range(100):
+    print("overrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
 out = sys.stdout.buffer
 n = 0
 begin = time.monotonic()

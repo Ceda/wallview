@@ -24,7 +24,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use prost::Message;
@@ -51,6 +51,7 @@ const SETTINGS_FILE: &str = "/data/wallview/voice";
 const MUTE_FILE: &str = "/data/wallview/microphone-mute";
 const MUTE_WARNING_EVERY: Duration = Duration::from_secs(60);
 const TROUBLE_GAP: Duration = Duration::from_millis(100);
+const TROUBLE_IDLE: Duration = Duration::from_secs(1);
 pub const MINIMUM_GAIN: i32 = 0;
 pub const MAXIMUM_GAIN: i32 = 30;
 pub const DEFAULT_GAIN: i32 = 12;
@@ -330,7 +331,8 @@ struct Shared {
     session: Mutex<Option<Arc<Control>>>,
     fillers: Fillers,
     facts: Mutex<Slot>,
-    trouble: AtomicU64,
+    trouble_changed: Condvar,
+    trouble_thread: OnceLock<bool>,
     link: OnceLock<Link>,
     ui: Mutex<Ui>,
     levels: Arc<AtomicBool>,
@@ -340,8 +342,7 @@ struct Shared {
 struct Slot {
     facts: Facts,
     published: Option<(Facts, Mode, bool)>,
-    trouble_published_at: Option<Instant>,
-    trouble_flush_scheduled: bool,
+    trouble: u64,
 }
 
 #[derive(Clone)]
@@ -421,7 +422,8 @@ impl Voice {
                 session: Mutex::new(None),
                 fillers: Fillers::default(),
                 facts: Mutex::new(Slot::default()),
-                trouble: AtomicU64::new(0),
+                trouble_changed: Condvar::new(),
+                trouble_thread: OnceLock::new(),
                 link: OnceLock::new(),
                 ui: Mutex::new(Ui::default()),
                 levels: Arc::new(AtomicBool::new(false)),
@@ -653,35 +655,44 @@ impl Voice {
     }
 
     fn count_audio_trouble(&self) {
-        let count = self.shared.trouble.fetch_add(1, Ordering::SeqCst) + 1;
         let mut slot = self.shared.facts.lock().unwrap();
-        let now = Instant::now();
-        let wait = slot.trouble_published_at.map_or(Duration::ZERO, |at| (at + TROUBLE_GAP).saturating_duration_since(now));
-        if wait.is_zero() {
-            slot.trouble_published_at = Some(now);
-            slot.facts.audio_trouble = count;
+        slot.trouble += 1;
+        if *self.shared.trouble_thread.get_or_init(|| self.start_trouble_publisher()) {
+            self.shared.trouble_changed.notify_one();
+        } else {
+            slot.facts.audio_trouble = slot.trouble;
             self.publish(&mut slot);
-        } else if !slot.trouble_flush_scheduled {
-            slot.trouble_flush_scheduled = true;
-            let flushing = self.clone();
-            let spawned = thread::Builder::new().name("voice-trouble".into()).spawn(move || {
-                thread::sleep(wait);
-                flushing.flush_audio_trouble();
-            });
-            if let Err(error) = spawned {
-                crate::log_warning!("voice: cannot schedule the audio trouble count: {error}");
-                slot.trouble_flush_scheduled = false;
-                slot.facts.audio_trouble = count;
-                self.publish(&mut slot);
+        }
+    }
+
+    fn start_trouble_publisher(&self) -> bool {
+        let shared = Arc::downgrade(&self.shared);
+        let spawned = thread::Builder::new().name("voice-trouble".into()).spawn(move || {
+            while let Some(shared) = shared.upgrade() {
+                let voice = Voice { shared };
+                voice.publish_audio_trouble();
+                thread::sleep(TROUBLE_GAP);
+            }
+        });
+        match spawned {
+            Ok(_) => true,
+            Err(error) => {
+                crate::log_warning!("voice: cannot start the audio trouble publisher, every count is published at once: {error}");
+                false
             }
         }
     }
 
-    fn flush_audio_trouble(&self) {
+    fn publish_audio_trouble(&self) {
         let mut slot = self.shared.facts.lock().unwrap();
-        slot.trouble_flush_scheduled = false;
-        slot.trouble_published_at = Some(Instant::now());
-        slot.facts.audio_trouble = self.shared.trouble.load(Ordering::SeqCst);
+        while slot.facts.audio_trouble == slot.trouble {
+            let (waited, _) = self.shared.trouble_changed.wait_timeout(slot, TROUBLE_IDLE).unwrap();
+            slot = waited;
+            if Arc::strong_count(&self.shared) == 1 {
+                return;
+            }
+        }
+        slot.facts.audio_trouble = slot.trouble;
         self.publish(&mut slot);
     }
 
@@ -989,6 +1000,29 @@ fn master_level(volume: u32) -> u32 {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn the_audio_trouble_count_never_falls_while_readers_count_at_once_and_ends_complete() {
+        let voice = Voice::unmuted();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let notify = voice.trouble();
+                thread::spawn(move || (0..500).for_each(|_| notify()))
+            })
+            .collect();
+        let mut last = 0;
+        while readers.iter().any(|reader| !reader.is_finished()) {
+            let seen = voice.facts().audio_trouble;
+            assert!(seen >= last, "{seen} after {last}");
+            last = seen;
+        }
+        readers.into_iter().for_each(|reader| reader.join().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while voice.facts().audio_trouble != 2000 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(voice.facts().audio_trouble, 2000);
+    }
 
     #[test]
     fn ui_commands_and_closes_are_applied_without_a_session() {

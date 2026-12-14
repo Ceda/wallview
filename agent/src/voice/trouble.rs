@@ -34,10 +34,10 @@ pub fn watch(stderr: impl Read + Send + 'static, name: &'static str, notify: Not
             let line = String::from_utf8_lossy(&bytes);
             let line = line.trim_end_matches(['\n', '\r']);
             eprintln!("{line}");
+            each(line);
             if is_trouble(line) {
                 notify();
             }
-            each(line);
         }
     })
 }

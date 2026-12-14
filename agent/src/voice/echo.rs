@@ -1,12 +1,11 @@
 use std::collections::VecDeque;
 use std::io::Read;
-use std::process::{Child, ChildStderr};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::aec::{low_pass, Canceller, Preset, BLOCK};
-use super::trouble::{self, Notify};
 use crate::media::Biquad;
 
 pub const REFERENCE_DEVICE: &str = "hw:CARD=Pro,DEV=0";
@@ -119,14 +118,6 @@ pub fn read_reference(mut stdout: impl Read, mut conditioner: ReferenceCondition
         }
     }
     loopback.lock().unwrap().ended = true;
-}
-
-pub fn watch_overruns(stderr: ChildStderr, name: &'static str, overrun: Arc<AtomicBool>, notify: Notify) -> std::io::Result<JoinHandle<()>> {
-    trouble::watch(stderr, name, notify, move |line| {
-        if line.contains("overrun") {
-            overrun.store(true, Ordering::SeqCst);
-        }
-    })
 }
 
 pub struct Reference {
