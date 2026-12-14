@@ -45,13 +45,13 @@ pub struct Ui {
     pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone)>,
     speech: Option<(u64, Instant)>,
-    stops: Vec<u64>,
+    stops: Vec<(u64, Option<u64>)>,
 }
 
 const STOPS_KEPT: usize = 8;
 
 impl Ui {
-    pub fn take_stops(&mut self) -> Vec<u64> {
+    pub fn take_stops(&mut self) -> Vec<(u64, Option<u64>)> {
         std::mem::take(&mut self.stops)
     }
 
@@ -78,8 +78,9 @@ impl Ui {
                     Command::Screen(voice) => self.screen = voice,
                     Command::Stop(run) => {
                         crate::log_info!("voice: the panel UI asked to stop run {run}");
-                        if !self.stops.contains(&run) && self.stops.len() < STOPS_KEPT {
-                            self.stops.push(run);
+                        if self.stops.iter().all(|(stopped, _)| *stopped != run) && self.stops.len() < STOPS_KEPT {
+                            let confirmed = self.speech.map(|(shown, _)| shown);
+                            self.stops.push((run, confirmed));
                         }
                     }
                 }
@@ -121,12 +122,22 @@ mod tests {
         ui.apply(Input::Command(3, Command::Stop(7)));
         ui.apply(Input::Command(3, Command::Stop(7)));
         ui.apply(Input::Command(3, Command::Stop(8)));
-        assert_eq!(ui.take_stops(), vec![7, 8]);
+        assert_eq!(ui.take_stops(), vec![(7, None), (8, None)]);
         assert!(ui.take_stops().is_empty());
         for run in 0..20 {
             ui.apply(Input::Command(3, Command::Stop(run)));
         }
         assert_eq!(ui.take_stops().len(), STOPS_KEPT);
+    }
+
+    #[test]
+    fn a_stop_remembers_which_run_the_ui_had_confirmed_when_it_arrived() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Stop(6)));
+        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        assert_eq!(ui.take_stops(), vec![(6, Some(6))]);
+        assert!(ui.confirmed(7).is_some());
     }
 
     #[test]

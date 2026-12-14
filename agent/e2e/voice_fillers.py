@@ -88,7 +88,9 @@ STARTED = []
 
 
 class Ui:
-    def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None, probe=None):
+    def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None, probe=None, stop_with_confirm=False):
+        self.stop_with_confirm = stop_with_confirm
+        self.last_outcome = None
         self.as_ui = as_ui
         self.probe = probe
         self.marks = []
@@ -119,6 +121,13 @@ class Ui:
                 self.ended.add(line["run"])
             if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
                 self.previous_ids.append(line)
+            if line["type"] == "voice_outcome":
+                self.last_outcome = line["run"]
+            if self.stop_with_confirm and line["type"] == "voice" and line["microphone"] == "speech" and line["run"] not in self.answered and self.last_outcome and line["run"] > self.last_outcome:
+                self.answered.add(line["run"])
+                self.send({"type": "voice_stop", "run": self.last_outcome})
+                self.answer(line["run"])
+                continue
             if line["type"] == "voice_outcome" and self.probe is not None:
                 self.marks.append(self.probe())
             if line["type"] == "voice_outcome" and self.stop_after_outcome is not None:
@@ -916,6 +925,17 @@ async def stop(panel):
     check("by cancelling the follow-up or by stopping it before it listens", log_count(CANCELLED_LINE) + log_count(STOPPED_LINE) == cancelled + logged + 1 and len(panel.aborts) == stops + follow_up_runs)
     check("the stop comes before the follow-up's own timeout", log_count(DROPPED_LINE) == dropped)
     check("no audio reaches Home Assistant and no cue plays after the tap", bool(ui.marks) and probe() == ui.marks[0])
+    await ui.stop()
+    await asyncio.sleep(0.5)
+
+    ui = await Ui(True, confirm=0.0, stop_with_confirm=True, probe=probe).start()
+    while not panel.starts.empty():
+        panel.starts.get_nowait()
+    await panel.run(LOCAL, continued=True)
+    await asyncio.sleep(1.5)
+    outcomes = [entry["line"]["result"] for entry in ui.of("voice_outcome")]
+    check("a stop that arrives together with the follow-up's voice_shown still stops the follow-up", outcomes == ["ok", "stopped"])
+    check("whose cue does not play and whose microphone sends nothing", len(ui.marks) == 2 and ui.marks[1] == ui.marks[0])
     await ui.stop()
 
 

@@ -356,6 +356,7 @@ struct Worker {
     pending_cue: bool,
     playback: Option<Playback>,
     playback_answer: bool,
+    answer_passed: bool,
     announcement: Option<Announcement>,
     announcement_source: Option<Source>,
     playback_announcement: bool,
@@ -422,6 +423,7 @@ impl Worker {
             pending_cue: false,
             playback: None,
             playback_answer: false,
+            answer_passed: false,
             announcement: None,
             announcement_source: None,
             playback_announcement: false,
@@ -473,8 +475,8 @@ impl Worker {
             }
             let muted = muted_this_turn(self.device.voice.muted(), &mut self.mutings, self.device.voice.mutings());
             let mut actions = Vec::new();
-            for run in self.device.voice.take_stops() {
-                actions.extend(self.stop_from_panel(now, run));
+            for (run, confirmed) in self.device.voice.take_stops() {
+                actions.extend(self.stop_from_panel(now, run, confirmed));
             }
             match message.map(|message| self.receive(now, message)) {
                 Some(Ok(received)) => actions.extend(received),
@@ -1004,6 +1006,7 @@ impl Worker {
                 if let (Ok(audio), Some(playback), true) = (VoiceAssistantAudio::decode(data), &self.playback, self.playback_answer) {
                     if !audio.data.is_empty() {
                         self.filler.block();
+                        self.answer_passed = true;
                         self.last_answer_audio = now;
                         self.playing_until = self.playing_until.max(now) + audio::duration(audio.data.len());
                         playback.write(audio.data);
@@ -1246,9 +1249,9 @@ impl Worker {
         vec![Action::AnnouncementFinished { success }]
     }
 
-    fn stop_from_panel(&mut self, now: Instant, run: u64) -> Vec<Action> {
+    fn stop_from_panel(&mut self, now: Instant, run: u64, confirmed: Option<u64>) -> Vec<Action> {
         let latest = self.device.voice.facts().run;
-        let follow_up_unconfirmed = self.run.is_some() && self.pipeline.follow_up_run() && self.device.voice.indicator(latest).0.is_none();
+        let follow_up_unconfirmed = self.run.is_some() && self.pipeline.follow_up_run() && confirmed != Some(latest);
         if !accepts_stop(run, latest, follow_up_unconfirmed, self.last_ended) {
             crate::log_info!("voice: stop for run {run} ignored, the last run is {latest}");
             return Vec::new();
@@ -1262,7 +1265,7 @@ impl Worker {
             if std::mem::take(&mut self.playback_announcement) {
                 self.playback = None;
             }
-            actions = self.end_announcement(now, stopped_announcement_succeeds());
+            actions = self.end_announcement(now, true);
             stopped = true;
         }
         if plan.abort {
@@ -1287,8 +1290,7 @@ impl Worker {
         if !self.playback_answer {
             return;
         }
-        let heard = self.playback.as_ref().is_some_and(|playback| playback.first_written().get().is_some());
-        if heard {
+        if std::mem::take(&mut self.answer_passed) {
             actions.extend(self.playback_ended(now, None));
         } else if let Some(playback) = &mut self.playback {
             playback.finish();
@@ -1560,6 +1562,7 @@ impl Worker {
                 self.last_answer_audio = Instant::now();
                 self.begin_answer_stream();
                 self.playback_answer = self.playback.is_some();
+                self.answer_passed = false;
                 if let (Some(run), Some(playback)) = (&mut self.run, &self.playback) {
                     run.watch_first_audio(playback.first_written());
                 }
@@ -1715,10 +1718,6 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     for id in active.iter().filter(|id| !listener.ids().contains(id)) {
         crate::log_warning!("voice: cannot load the wake word {id}: it is not among the counted models, no run starts on it");
     }
-}
-
-fn stopped_announcement_succeeds() -> bool {
-    true
 }
 
 fn accepts_stop(run: u64, latest: u64, follow_up_unconfirmed: bool, last_ended: Option<u64>) -> bool {
@@ -2070,11 +2069,6 @@ mod tests {
         assert_eq!(stop_plan(false, true), StopPlan { announcement: false, abort: true, cancel_follow_up: false });
         assert_eq!(stop_plan(true, false), StopPlan { announcement: true, abort: false, cancel_follow_up: true });
         assert_eq!(stop_plan(true, true), StopPlan { announcement: true, abort: false, cancel_follow_up: false });
-    }
-
-    #[test]
-    fn a_stopped_announcement_is_reported_finished_with_success() {
-        assert!(stopped_announcement_succeeds());
     }
 
     #[test]
