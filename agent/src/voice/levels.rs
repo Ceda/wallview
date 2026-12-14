@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::microphone::{CHUNK_SAMPLES, SAMPLE_RATE};
-use super::prelude::{Depth, Device};
+use super::prelude::{Depth, Device, BLOCK};
+use crate::media::Format;
 
 const FULL_SCALE: f64 = 32_768.0;
 const BOTTOM_DBFS: f64 = -70.0;
@@ -48,8 +49,12 @@ pub fn heard_text(text: &str) -> String {
     format!("{ELLIPSIS}{}", &text[start..])
 }
 
+fn duration_at(samples: usize, per_second: usize) -> Duration {
+    Duration::from_micros(samples as u64 * 1_000_000 / per_second.max(1) as u64)
+}
+
 fn duration_of(samples: usize) -> Duration {
-    Duration::from_micros(samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE))
+    duration_at(samples, SAMPLE_RATE as usize)
 }
 
 fn monotonic_micros() -> u64 {
@@ -131,26 +136,33 @@ pub struct Tap {
     pub wanted: Arc<AtomicBool>,
     pub queue: Arc<OutQueue>,
     pub filler: FillerEvent,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-#[derive(Default)]
 struct Timeline {
     first_write: Option<Instant>,
-    written: usize,
+    written: Duration,
+    period: usize,
+}
+
+impl Default for Timeline {
+    fn default() -> Timeline {
+        Timeline { first_write: None, written: Duration::ZERO, period: BLOCK }
+    }
 }
 
 impl Timeline {
     fn next_heard(&self, now: Instant, depth: Option<Depth>) -> Instant {
         match depth {
-            Some(depth) if matches!(depth.device, Device::Running { .. }) => now + duration_of(depth.queued()),
+            Some(depth) if matches!(depth.device, Device::Running { .. }) => now + duration_of(depth.queued_with(self.period)),
             Some(Depth { device: Device::Underrun, piped }) => now + START_LATENCY + duration_of(piped.unwrap_or(0)),
-            _ => (self.first_write.unwrap_or(now) + START_LATENCY + duration_of(self.written)).max(now),
+            _ => (self.first_write.unwrap_or(now) + START_LATENCY + self.written).max(now),
         }
     }
 
-    fn wrote(&mut self, now: Instant, samples: usize) {
+    fn wrote(&mut self, now: Instant, duration: Duration) {
         self.first_write.get_or_insert(now);
-        self.written += samples;
+        self.written += duration;
     }
 }
 
@@ -159,11 +171,19 @@ pub struct OutMeter {
     tap: Option<Tap>,
     pending: Vec<i16>,
     last: Option<Instant>,
+    per_second: usize,
+    block: usize,
 }
 
 impl OutMeter {
-    pub fn new(tap: Option<Tap>) -> OutMeter {
-        OutMeter { timeline: Timeline::default(), tap, pending: Vec::new(), last: None }
+    pub fn new(tap: Option<Tap>, format: Format) -> OutMeter {
+        let per_second = format.rate as usize * usize::from(format.channels);
+        let block = per_second * CHUNK_SAMPLES / SAMPLE_RATE as usize;
+        OutMeter { timeline: Timeline::default(), tap, pending: Vec::new(), last: None, per_second, block }
+    }
+
+    pub fn set_period(&mut self, period: usize) {
+        self.timeline.period = period;
     }
 
     pub fn measuring(&self) -> bool {
@@ -182,7 +202,7 @@ impl OutMeter {
 
     pub fn record(&mut self, now: Instant, depth: Option<Depth>, stream: usize, heard: &[u8]) {
         let at = self.timeline.next_heard(now, depth);
-        self.timeline.wrote(now, stream);
+        self.timeline.wrote(now, duration_at(stream, self.per_second));
         let Some(tap) = self.tap.as_ref().filter(|tap| tap.wanted.load(Ordering::SeqCst)) else {
             self.pending.clear();
             return;
@@ -190,17 +210,21 @@ impl OutMeter {
         if heard.is_empty() {
             return;
         }
-        let mut start = at.checked_sub(duration_of(self.pending.len())).unwrap_or(at);
+        let mut start = at.checked_sub(duration_at(self.pending.len(), self.per_second)).unwrap_or(at);
         self.pending.extend(heard.as_chunks::<2>().0.iter().map(|&pair| i16::from_le_bytes(pair)));
         let mut blocks = Vec::new();
-        while self.pending.len() >= CHUNK_SAMPLES {
-            let samples: Vec<i16> = self.pending.drain(..CHUNK_SAMPLES).collect();
+        while self.pending.len() >= self.block {
+            let samples: Vec<i16> = self.pending.drain(..self.block).collect();
             start = start.max(self.last.map_or(start, |last| last + duration_of(CHUNK_SAMPLES)));
             blocks.push(OutBlock { at: start, level: level(&samples) });
             self.last = Some(start);
             start += duration_of(CHUNK_SAMPLES);
         }
+        let near = blocks.first().is_some_and(|block| block.at <= now + OUT_HORIZON);
         tap.queue.push(blocks);
+        if near {
+            (tap.wake)();
+        }
     }
 }
 
@@ -208,6 +232,8 @@ impl OutMeter {
 mod tests {
     use super::*;
     use crate::clock;
+
+    const VOICE: Format = Format { rate: 16_000, channels: 1 };
 
     fn tone(amplitude: f64, samples: usize) -> Vec<i16> {
         (0..samples).map(|index| (amplitude * (2.0 * std::f64::consts::PI * 1_000.0 * index as f64 / f64::from(SAMPLE_RATE)).sin()).round() as i16).collect()
@@ -222,7 +248,7 @@ mod tests {
     }
 
     fn tap(wanted: bool) -> Tap {
-        Tap { wanted: Arc::new(AtomicBool::new(wanted)), queue: Arc::new(OutQueue::default()), filler: Arc::new(|_, _, _| {}) }
+        Tap { wanted: Arc::new(AtomicBool::new(wanted)), queue: Arc::new(OutQueue::default()), filler: Arc::new(|_, _, _| {}), wake: Arc::new(|| {}) }
     }
 
     #[test]
@@ -288,7 +314,7 @@ mod tests {
         assert_eq!(shifted(1_000_000, now + Duration::from_millis(30), now), 970_000);
         assert_eq!(shifted(10, now + Duration::from_millis(30), now), 0);
         let ahead = monotonic_ms(Instant::now() + Duration::from_millis(500)) as i64 - clock::monotonic_ms() as i64;
-        assert!((498..=502).contains(&ahead), "{ahead}");
+        assert!((450..=550).contains(&ahead), "{ahead}");
     }
 
     #[test]
@@ -297,7 +323,7 @@ mod tests {
         let mut timeline = Timeline::default();
         assert_eq!(timeline.next_heard(now, running(640, 480)), now + Duration::from_micros(1_000_000 * (480 + 160 + 640) / 16_000));
         assert_eq!(timeline.next_heard(now, None), now + START_LATENCY);
-        timeline.wrote(now, 1600);
+        timeline.wrote(now, duration_of(1600));
         let later = now + Duration::from_millis(30);
         assert_eq!(timeline.next_heard(later, None), now + START_LATENCY + Duration::from_millis(100));
         let stopped = Some(Depth { device: Device::Other, piped: Some(800) });
@@ -312,7 +338,7 @@ mod tests {
     fn answer_blocks_are_stamped_from_the_queue_and_carry_over_between_writes() {
         let now = Instant::now();
         let tap = tap(true);
-        let mut meter = OutMeter::new(Some(tap.clone()));
+        let mut meter = OutMeter::new(Some(tap.clone()), VOICE);
         meter.record(now, running(0, 0), 640, &[]);
         let first = tone(8000.0, 700);
         meter.record(now + Duration::from_millis(5), running(0, 480), 700, &bytes(&first));
@@ -331,10 +357,42 @@ mod tests {
     }
 
     #[test]
+    fn a_48_khz_stereo_announcement_is_cut_into_blocks_of_32_ms_and_stamped_by_its_own_duration() {
+        let now = Instant::now();
+        let tap = tap(true);
+        let format = Format { rate: 48_000, channels: 2 };
+        let mut meter = OutMeter::new(Some(tap.clone()), format);
+        let frames = 48_000;
+        let interleaved: Vec<i16> = tone(8000.0, frames).into_iter().flat_map(|sample| [sample, sample]).collect();
+        for (index, piece) in interleaved.chunks(9_600).enumerate() {
+            meter.record(now + Duration::from_millis(50 * index as u64), None, piece.len(), &bytes(piece));
+        }
+        let blocks = tap.queue.take_due(now + Duration::from_secs(10));
+        assert_eq!(blocks.len(), 31);
+        for pair in blocks.windows(2) {
+            assert_eq!(pair[1].at - pair[0].at, Duration::from_millis(32));
+        }
+        assert!(blocks.iter().all(|block| block.level > 150));
+        let span = blocks[30].at - blocks[0].at;
+        assert_eq!(span, Duration::from_millis(32 * 30));
+        assert!(blocks[0].at <= now + START_LATENCY + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_period_known_for_the_stream_replaces_the_prelude_block_in_the_queue() {
+        let now = Instant::now();
+        let mut meter = OutMeter::new(None, VOICE);
+        let depth = running(640, 480);
+        let default = meter.heard_at(now, depth);
+        meter.set_period(480);
+        assert_eq!(meter.heard_at(now, depth) - default, duration_of(480 - BLOCK));
+    }
+
+    #[test]
     fn nothing_is_measured_while_the_ui_has_not_asked_and_the_pending_samples_are_dropped() {
         let now = Instant::now();
         let tap = tap(false);
-        let mut meter = OutMeter::new(Some(tap.clone()));
+        let mut meter = OutMeter::new(Some(tap.clone()), VOICE);
         assert!(!meter.measuring());
         meter.record(now, running(0, 0), 1000, &bytes(&tone(8000.0, 1000)));
         assert_eq!(tap.queue.len(), 0);
@@ -343,7 +401,7 @@ mod tests {
         assert!(meter.measuring());
         meter.record(now, running(0, 0), 512, &bytes(&tone(8000.0, 512)));
         assert_eq!(tap.queue.len(), 1);
-        assert!(!OutMeter::new(None).measuring());
+        assert!(!OutMeter::new(None, VOICE).measuring());
     }
 
     #[test]

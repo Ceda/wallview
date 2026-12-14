@@ -46,6 +46,7 @@ pub enum Feed {
     Filler(Arc<[i16]>),
     EndWith(Vec<u8>),
     FadeOut(Ended),
+    CancelFiller,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,7 @@ pub struct Writer {
     gap: usize,
     filler: Option<(Arc<[i16]>, usize)>,
     pending_filler: Option<(Arc<[i16]>, usize)>,
+    hold: usize,
     state: State,
     started: Instant,
     closing_since: Option<Instant>,
@@ -254,6 +256,7 @@ impl Writer {
             gap: 0,
             filler: None,
             pending_filler: None,
+            hold: FILLER_HOLD,
             state: State::Prelude,
             started: now,
             closing_since: None,
@@ -265,6 +268,14 @@ impl Writer {
             ended: None,
             filler_cut: false,
         }
+    }
+
+    pub fn set_hold(&mut self, hold: usize) {
+        self.hold = hold;
+    }
+
+    pub fn hold(&self) -> usize {
+        self.hold
     }
 
     pub fn paced(&self) -> bool {
@@ -426,7 +437,7 @@ impl Writer {
             Feed::Answer(data) => return self.answer(data, queued),
             Feed::Filler(clip) => {
                 if matches!(self.state, State::Prelude) && self.trim_budget.is_none() && self.filler.is_none() && self.pending_filler.is_none() && !clip.is_empty() {
-                    self.pending_filler = Some((clip, FILLER_HOLD));
+                    self.pending_filler = Some((clip, self.hold));
                 }
             }
             Feed::EndWith(tone) => {
@@ -436,6 +447,7 @@ impl Writer {
                 }
                 return Output { stream: self.mix(tone), ..Output::default() };
             }
+            Feed::CancelFiller => self.pending_filler = None,
             Feed::FadeOut(ended) => {
                 if matches!(self.state, State::Prelude) {
                     self.state = State::Closing(Ramp::new(1.0, 0.0, END_FADE));
@@ -475,9 +487,13 @@ pub struct Depth {
 
 impl Depth {
     pub fn queued(self) -> usize {
+        self.queued_with(BLOCK)
+    }
+
+    pub fn queued_with(self, period: usize) -> usize {
         let piped = self.piped.unwrap_or(0);
         match self.device {
-            Device::Running { delay } => piped + BLOCK + delay,
+            Device::Running { delay } => piped + period + delay,
             Device::Underrun | Device::Other => piped,
         }
     }
@@ -536,11 +552,11 @@ fn samples_duration(samples: usize) -> Duration {
 impl<'a, W: Write> Outlet<'a, W> {
     pub fn new(sink: W, speaker: &'a Speaker, stream_tap: Option<File>, first_written: &'a FirstWritten, shared: &'a Shared, tap: Option<Tap>) -> Self {
         let tuning = || Tuning::new(VOICE_FORMAT.rate, VOICE_FORMAT.channels, speaker.tuned());
-        Outlet { sink, speaker, tuning: tuning(), answer_tuning: tuning(), answer_tap: None, stream_tap, first_written, shared, meter: OutMeter::new(tap) }
+        Outlet { sink, speaker, tuning: tuning(), answer_tuning: tuning(), answer_tap: None, stream_tap, first_written, shared, meter: OutMeter::new(tap, VOICE_FORMAT) }
     }
 
-    fn announce_filler(&mut self, clip: &[i16], depth: Option<Depth>) {
-        let at = self.meter.heard_at(Instant::now(), depth) + samples_duration(FILLER_HOLD);
+    fn announce_filler(&mut self, clip: &[i16], hold: usize, depth: Option<Depth>) {
+        let at = self.meter.heard_at(Instant::now(), depth) + samples_duration(hold);
         let until = at + samples_duration(clip.len());
         self.meter.filler(at, until, levels::envelope(clip));
         self.shared.report.lock().unwrap().filler_event = Some(FillerEvent { sent: Instant::now(), at, until });
@@ -633,7 +649,7 @@ pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, stopping: 
                 let output = writer.feed(feed, queued);
                 note(shared, &writer);
                 if let Some(clip) = clip.filter(|_| writer.filler_pending()) {
-                    outlet.announce_filler(&clip, measured);
+                    outlet.announce_filler(&clip, writer.hold(), measured);
                 }
                 outlet.write(output, depth)?;
             }
@@ -684,6 +700,11 @@ fn parse_rate(text: &str) -> Option<u64> {
     field(text, "rate")?.split_whitespace().next()?.parse().ok().filter(|rate| *rate > 0)
 }
 
+fn parse_period(text: &str, rate: u64) -> Option<usize> {
+    let frames: u64 = field(text, "period_size")?.split_whitespace().next()?.parse().ok().filter(|frames| *frames > 0)?;
+    Some((frames * u64::from(SAMPLE_RATE) / rate.max(1)) as usize)
+}
+
 pub fn readable() -> bool {
     fs::read_to_string(Path::new(PCM_DIRECTORY).join("sub0/status")).is_ok()
 }
@@ -693,11 +714,16 @@ pub struct Status {
     owner: u32,
     substream: Option<PathBuf>,
     rate: Option<u64>,
+    period: Option<usize>,
 }
 
 impl Status {
     pub fn new(owner: u32) -> Status {
-        Status { directory: PathBuf::from(PCM_DIRECTORY), owner, substream: None, rate: None }
+        Status { directory: PathBuf::from(PCM_DIRECTORY), owner, substream: None, rate: None, period: None }
+    }
+
+    pub fn period(&self) -> Option<usize> {
+        self.period
     }
 
     fn find(&self) -> Option<PathBuf> {
@@ -726,7 +752,9 @@ impl Status {
             return Device::Other;
         };
         if self.rate.is_none() && matches!(field(&status, "state"), Some("RUNNING" | "XRUN")) {
-            self.rate = fs::read_to_string(substream.join("hw_params")).ok().and_then(|text| parse_rate(&text));
+            let params = fs::read_to_string(substream.join("hw_params")).ok();
+            self.rate = params.as_deref().and_then(parse_rate);
+            self.period = params.as_deref().zip(self.rate).and_then(|(text, rate)| parse_period(text, rate));
         }
         match self.rate {
             Some(rate) => parse_status(&status, rate),
@@ -990,6 +1018,10 @@ mod tests {
         assert_eq!(parse_status("state: DRAINING\ndelay       : 960\n", 16_000), Device::Other);
         assert_eq!(parse_rate("access: RW_INTERLEAVED\nrate: 48000 (48000/1)\n"), Some(48_000));
         assert_eq!(parse_rate("closed\n"), None);
+        assert_eq!(parse_period("rate: 48000 (48000/1)\nperiod_size: 480\n", 48_000), Some(160));
+        assert_eq!(parse_period("rate: 16000 (16000/1)\nperiod_size: 128\n", 16_000), Some(128));
+        assert_eq!(parse_period("rate: 16000 (16000/1)\n", 16_000), None);
+        assert_eq!(parse_period("period_size: 0\n", 16_000), None);
     }
 
     fn driven(feeds: Vec<Feed>) -> (Vec<u8>, bool, Option<Ended>) {
@@ -1071,17 +1103,19 @@ mod tests {
         let before = shared.report.lock().unwrap().json();
         assert!(before["filler"].is_null() && before.get("filler_key").is_none());
         assert_eq!(before["filler_skip"], "not_due");
-        let (sender, received) = mpsc::channel();
-        sender.send(Feed::Filler(vec![5000; 16_000].into())).unwrap();
-        let answering = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            sender.send(Feed::Answer(bytes(1000, 1600))).unwrap();
-        });
+        let now = Instant::now();
+        let mut writer = Writer::new(thinking(), now);
         let mut sink = Vec::new();
         let mut outlet = Outlet::new(&mut sink, &speaker, None, &first_written, &shared, None);
         let mut depth = || Depth { device: Device::Running { delay: 0 }, piped: Some(0) };
-        drive(Writer::new(thinking(), Instant::now()), &received, &AtomicBool::new(false), &mut depth, &mut outlet).unwrap();
-        answering.join().unwrap();
+        writer.feed(Feed::Filler(vec![5000; 16_000].into()), 0);
+        for _ in 0..FILLER_HOLD / BLOCK + 4 {
+            outlet.write(writer.render(now), &mut depth).unwrap();
+            note(&shared, &writer);
+        }
+        let output = writer.feed(Feed::Answer(bytes(1000, 1600)), 0);
+        note(&shared, &writer);
+        outlet.write(output, &mut depth).unwrap();
         let report = shared.report.lock().unwrap();
         assert!(report.filler_written.is_some() && report.filler_cut);
         let json = report.json();
@@ -1133,10 +1167,23 @@ mod tests {
         let mut writer = started(now);
         writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
         writer.feed(Feed::EndWith(bytes(0, 8)), 0);
-        assert!(!writer.filler_pending() || {
-            writer.render(now);
-            !writer.filler_pending() && writer.filler.is_none()
-        });
+        assert!(!writer.filler_pending() && writer.filler.is_none());
+    }
+
+    #[test]
+    fn cancelling_drops_a_waiting_filler_and_leaves_a_playing_one() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
+        writer.feed(Feed::CancelFiller, 0);
+        assert!(!writer.filler_pending());
+        assert!(rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK).iter().all(|&sample| sample == LEVEL));
+        assert!(writer.filler.is_none());
+        writer.feed(Feed::Filler(vec![5000; 3200].into()), 0);
+        rendered(&mut writer, now, FILLER_HOLD + BLOCK);
+        assert!(writer.filler.is_some());
+        writer.feed(Feed::CancelFiller, 0);
+        assert!(writer.filler.is_some());
     }
 
     type Recorded = Arc<Mutex<Vec<(Instant, Instant, Vec<u8>)>>>;
@@ -1145,7 +1192,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorded = events.clone();
         let filler: levels::FillerEvent = Arc::new(move |at, until, levels| recorded.lock().unwrap().push((at, until, levels)));
-        (Tap { wanted: Arc::new(AtomicBool::new(true)), queue: Arc::new(levels::OutQueue::default()), filler }, events)
+        (Tap { wanted: Arc::new(AtomicBool::new(true)), queue: Arc::new(levels::OutQueue::default()), filler, wake: Arc::new(|| {}) }, events)
     }
 
     #[test]

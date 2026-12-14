@@ -683,6 +683,11 @@ impl Worker {
         let mut spoken = false;
         if matches!(response.event_type, EVENT_ERROR | EVENT_RUN_END | EVENT_INTENT_END | EVENT_INTENT_PROGRESS | EVENT_TTS_START | EVENT_TTS_END) {
             self.filler.block();
+            if matches!(response.event_type, EVENT_INTENT_END | EVENT_INTENT_PROGRESS | EVENT_TTS_START | EVENT_TTS_END) {
+                if let Some(playback) = &self.playback {
+                    playback.cancel_filler();
+                }
+            }
         }
         match response.event_type {
             EVENT_ERROR => run.fail(&event_value(response, "code")),
@@ -1205,9 +1210,15 @@ impl Worker {
 
     fn out_tap(&mut self) -> Tap {
         let voice = self.device.voice.clone();
+        let inbox = self.inbox.clone();
         self.out_queue = Arc::new(OutQueue::default());
         self.out_run = voice.facts().run;
-        Tap { wanted: voice.levels_flag(), queue: self.out_queue.clone(), filler: Arc::new(move |at, until, levels| voice.report_filler(at, until, levels)) }
+        Tap {
+            wanted: voice.levels_flag(),
+            queue: self.out_queue.clone(),
+            filler: Arc::new(move |at, until, levels| voice.report_filler(at, until, levels)),
+            wake: Arc::new(move || inbox.post(Inbound::AnswerWritten)),
+        }
     }
 
     fn send_out_levels(&mut self, now: Instant) {

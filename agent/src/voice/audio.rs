@@ -472,7 +472,7 @@ impl Playback {
     pub fn start(speaker: Claim, format: Format, tap: Option<File>, levels: Option<Tap>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { child, stdin } = spawn_player(format, false)?;
         let owner = child.id();
-        Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written, OutMeter::new(levels), owner))
+        Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written, OutMeter::new(levels, format), owner))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -492,7 +492,11 @@ impl Playback {
             let mut status = Status::new(owner);
             let mut depth = || Depth { device: status.read(), piped: piped_samples(&stdin) };
             let mut outlet = Outlet::new(&stdin, output, stream_tap, first_written, &writing, levels);
-            let delivered = prelude::drive(Writer::new(thinking, Instant::now()), &received, stopping, &mut depth, &mut outlet).is_ok();
+            let mut writer = Writer::new(thinking, Instant::now());
+            if let Some(hold) = measure::filler_hold_samples() {
+                writer.set_hold(hold);
+            }
+            let delivered = prelude::drive(writer, &received, stopping, &mut depth, &mut outlet).is_ok();
             drop(stdin);
             if let Some(watcher) = watcher {
                 let _ = watcher.join();
@@ -575,6 +579,12 @@ impl Playback {
         }
     }
 
+    pub fn cancel_filler(&self) {
+        if self.prelude.as_ref().is_some_and(|shared| !shared.taken()) {
+            self.send(Feed::CancelFiller);
+        }
+    }
+
     pub fn record_answer(&self, tap: Option<File>) {
         if let Some(shared) = &self.prelude {
             *shared.answer_tap.lock().unwrap() = tap;
@@ -642,7 +652,10 @@ fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker,
         };
         tuning.set_enabled(speaker.tuned());
         let tuned = tuning.process(&data);
-        let depth = meter.measuring().then(|| Depth { device: status.read(), piped: piped_samples(&stdin) });
+        let depth = meter.measuring().then(|| Depth { device: status.read(), piped: piped_samples(&stdin).map(|samples| samples / usize::from(format.channels) * SAMPLE_RATE as usize / format.rate as usize) });
+        if let Some(period) = status.period() {
+            meter.set_period(period);
+        }
         let before = Instant::now();
         if stdin.write_all(&tuned).is_err() {
             return false;
