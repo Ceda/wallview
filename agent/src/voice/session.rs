@@ -721,6 +721,7 @@ impl Worker {
 
     fn finish_run(&mut self) {
         if let Some(mut run) = self.run.take() {
+            self.device.screensaver.voice_ended();
             run.set_filler_skip(self.filler.skip_reason());
             self.filler.played = run.filler_written();
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
@@ -1550,7 +1551,7 @@ impl Worker {
                 Ok(())
             }
             Action::WakeDisplay => {
-                self.device.screensaver.display_on(&self.device);
+                self.device.screensaver.voice_wake(&self.device);
                 Ok(())
             }
         }

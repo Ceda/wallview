@@ -688,12 +688,46 @@ async def unkeyed(panel):
     check("and no filler plays", outcome(record) == (None, "no_set") and filler == 0)
 
 
+def sleeps(ui, since):
+    return [(entry["t"], entry["line"]["display"]["sleep"]) for entry in ui.lines if entry["t"] >= since and "display" in entry["line"]]
+
+
+async def sleep_return(panel):
+    await panel.use(FIRST_KEY)
+    ui = await Ui(True, confirm=0.0).start()
+    ui.send({"type": "screen", "name": "dashboard"})
+    panel.api.select_command(panel.entities["screensaver"].key, "Black")
+    panel.api.number_command(panel.entities["screensaver_delay"].key, 30)
+    begin = time.monotonic()
+    for _ in range(400):
+        if sleeps(ui, begin) and sleeps(ui, begin)[-1][1] == "black":
+            break
+        await asyncio.sleep(0.1)
+    check("the panel sleeps black after the delay", sleeps(ui, begin)[-1][1] == "black")
+    ui.send({"type": "screen", "name": "voice"})
+    begin = time.monotonic()
+    await panel.run(LOCAL)
+    ended = time.monotonic()
+    ui.send({"type": "screen", "name": "dashboard"})
+    awake = [moment for moment, sleep in sleeps(ui, begin) if sleep == "none"]
+    check("the run wakes the display", bool(awake))
+    for _ in range(300):
+        if sleeps(ui, ended) and sleeps(ui, ended)[-1][1] == "black":
+            break
+        await asyncio.sleep(0.1)
+    back = [moment for moment, sleep in sleeps(ui, ended) if sleep == "black"]
+    check("the panel is black again", bool(back))
+    if back:
+        within("the return to black comes after the run's end by", back[0] - ended + 0.3, (9.7, 10.6), (8.5, 12.5), "s")
+    await ui.stop()
+
+
 async def main():
     panel = Panel()
     await panel.connect()
     phase = sys.argv[1]
     ui = await Ui(True, confirm=0.0).start() if phase in ("pushed", "restarted", "unkeyed") else None
-    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "unkeyed": unkeyed}[phase](panel)
+    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "sleep_return": sleep_return, "unkeyed": unkeyed}[phase](panel)
     if ui:
         await ui.stop()
     await panel.api.disconnect()
