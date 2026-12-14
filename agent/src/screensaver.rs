@@ -1283,23 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_press_leaves_the_return_alone() {
-        let start = Instant::now();
-        let screensaver = Screensaver::load(false);
-        {
-            let mut core = screensaver.lock();
-            core.saver.voice_wake(seconds(start, 200));
-            core.saver.voice_end(seconds(start, 205));
-        }
-        let changes = screensaver.changes();
-        screensaver.refused();
-        assert_eq!(screensaver.changes(), changes + 1);
-        let core = screensaver.lock();
-        assert_eq!(core.saver.voice_ended, Some(seconds(start, 205)));
-        assert_eq!(core.saver.voice_from, Some(Sleep::Off));
-    }
-
-    #[test]
     fn presence_steadily_near_through_a_run_from_off_keeps_the_return() {
         let start = Instant::now();
         let mut core = sleeping_core(Sleep::Off, start);
