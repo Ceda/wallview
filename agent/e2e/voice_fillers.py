@@ -304,8 +304,10 @@ class Panel:
             self.api.send_voice_assistant_audio(answer[start : start + 1024])
             await asyncio.sleep(0.02)
         event(E.VOICE_ASSISTANT_TTS_STREAM_END, {})
+        self.record_seen_at = None
         for _ in range(200):
             if set(glob.glob(f"{RECORDS}/*.json")) - records:
+                self.record_seen_at = time.monotonic()
                 break
             await asyncio.sleep(0.05)
         await asyncio.sleep(0.3)
@@ -688,12 +690,55 @@ async def unkeyed(panel):
     check("and no filler plays", outcome(record) == (None, "no_set") and filler == 0)
 
 
+def sleeps(ui, since):
+    return [(entry["t"], entry["line"]["display"]["sleep"]) for entry in ui.lines if entry["t"] >= since and "display" in entry["line"]]
+
+
+def latest_sleep(ui, since):
+    seen = sleeps(ui, since)
+    return seen[-1][1] if seen else None
+
+
+async def sleep_return(panel):
+    await panel.use(FIRST_KEY)
+    ui = await Ui(True, confirm=0.0).start()
+    ui.send({"type": "screen", "name": "dashboard"})
+    panel.api.select_command(panel.entities["screensaver"].key, "Black")
+    panel.api.number_command(panel.entities["screensaver_delay"].key, 30)
+    begin = time.monotonic()
+    for _ in range(400):
+        if latest_sleep(ui, begin) == "black":
+            break
+        await asyncio.sleep(0.1)
+    check("the panel sleeps black after the delay", latest_sleep(ui, begin) == "black")
+    ui.send({"type": "screen", "name": "voice"})
+    begin = time.monotonic()
+    await panel.run(LOCAL)
+    ended = panel.record_seen_at
+    check("the run's record appeared", ended is not None)
+    if ended is None:
+        await ui.stop()
+        return
+    ui.send({"type": "screen", "name": "dashboard"})
+    awake = [moment for moment, sleep in sleeps(ui, begin) if sleep == "none"]
+    check("the run wakes the display", bool(awake))
+    for _ in range(300):
+        if latest_sleep(ui, ended) == "black":
+            break
+        await asyncio.sleep(0.1)
+    back = [moment for moment, sleep in sleeps(ui, ended) if sleep == "black"]
+    check("the panel is black again", bool(back))
+    if back:
+        within("the return to black comes after the run's end by", back[0] - ended, (9.7, 10.6), (8.5, 12.5), "s")
+    await ui.stop()
+
+
 async def main():
     panel = Panel()
     await panel.connect()
     phase = sys.argv[1]
     ui = await Ui(True, confirm=0.0).start() if phase in ("pushed", "restarted", "unkeyed") else None
-    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "unkeyed": unkeyed}[phase](panel)
+    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "sleep_return": sleep_return, "unkeyed": unkeyed}[phase](panel)
     if ui:
         await ui.stop()
     await panel.api.disconnect()
