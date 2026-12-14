@@ -109,10 +109,12 @@ impl Sign {
         }
     }
 
-    pub fn level_of(&self, read: u32) -> u32 {
-        match &*self.lock() {
-            Some(active) if active.written == read => active.level,
-            _ => read,
+    pub fn read_level(&self, read: impl FnOnce() -> u32) -> u32 {
+        let active = self.lock();
+        let duty = read();
+        match &*active {
+            Some(active) if active.written == duty => active.level,
+            _ => duty,
         }
     }
 }
@@ -186,16 +188,16 @@ mod tests {
     fn the_level_read_back_is_the_level_while_the_modulated_duty_stands() {
         let sign = Sign::default();
         let now = Instant::now();
-        assert_eq!(sign.level_of(833), 833);
+        assert_eq!(sign.read_level(|| 833), 833);
         sign.start(833, MAX, now, |_| {});
-        assert_eq!(sign.level_of(333), 833);
-        assert_eq!(sign.level_of(500), 500);
+        assert_eq!(sign.read_level(|| 333), 833);
+        assert_eq!(sign.read_level(|| 500), 500);
         let written = Cell::new(0);
         sign.frame(MAX, now + Duration::from_millis(500), |duty| written.set(duty));
         assert_eq!(written.get(), duty_at(833, MAX, Duration::from_millis(500)));
-        assert_eq!(sign.level_of(written.get()), 833);
+        assert_eq!(sign.read_level(|| written.get()), 833);
         sign.stop(|_| {});
-        assert_eq!(sign.level_of(written.get()), written.get());
+        assert_eq!(sign.read_level(|| written.get()), written.get());
     }
 
     #[test]
@@ -206,7 +208,7 @@ mod tests {
         sign.start(833, MAX, now, |duty| written.set(duty));
         sign.write_level(200, MAX, now, |duty| written.set(duty));
         assert_eq!(written.get(), 80);
-        assert_eq!(sign.level_of(80), 200);
+        assert_eq!(sign.read_level(|| 80), 200);
         sign.write_level(1, MAX, now, |duty| written.set(duty));
         assert_eq!(written.get(), 3);
         sign.stop(|duty| written.set(duty));

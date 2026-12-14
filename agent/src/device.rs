@@ -317,7 +317,7 @@ impl Device {
     }
 
     pub fn brightness(&self) -> u32 {
-        self.backlight_sign.level_of(read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32)
+        self.backlight_sign.read_level(|| read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32)
     }
 
     pub fn backlight_on(&self) -> bool {
