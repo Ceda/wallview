@@ -470,8 +470,10 @@ fn piped_bytes_of(descriptor: std::os::fd::RawFd) -> Option<usize> {
     (read == 0).then(|| usize::try_from(bytes).unwrap_or(0))
 }
 
+const PIPE_CAPACITY: usize = 65536;
+
 fn piped_bytes(descriptor: std::os::fd::RawFd) -> usize {
-    piped_bytes_of(descriptor).unwrap_or(0)
+    piped_bytes_of(descriptor).unwrap_or(PIPE_CAPACITY)
 }
 
 fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {

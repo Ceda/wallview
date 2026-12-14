@@ -650,7 +650,7 @@ impl Worker {
         let run = self.run.as_ref()?.id();
         (Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech)).then(|| {
             let (confirmed, left) = self.device.voice.indicator(run);
-            Observation { run, follow_up: self.pipeline.follow_up_run(), confirmed, left, display_awake: self.device.display_awake(), streaming: self.pipeline.streaming() }
+            Observation { run, follow_up: self.pipeline.follow_up_run(), confirmed, left, display_awake: self.device.display_awake(), streaming: self.pipeline.streaming() && !self.pipeline.awaiting_start() }
         })
     }
 
