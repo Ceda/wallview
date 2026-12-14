@@ -65,6 +65,7 @@ printf 'rate: 16000 (16000/1)\n' > "$WORK/pcm/pcm0p/sub0/hw_params"
 cat > "$WORK/bin/arecord" <<'EOF'
 #!/usr/bin/env python3
 import math, struct, sys, time
+print("overrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
 out = sys.stdout.buffer
 n = 0
 begin = time.monotonic()
@@ -84,6 +85,7 @@ EOF
 cat > "$WORK/bin/aplay" <<'EOF'
 #!/usr/bin/env python3
 import os, sys, time
+print("underrun!!! (at least 1.0 ms long)", file=sys.stderr, flush=True)
 rate = int(sys.argv[sys.argv.index("-r") + 1])
 name = f"{os.environ['STUBS']}/played/{time.time_ns()}"
 offset = 0

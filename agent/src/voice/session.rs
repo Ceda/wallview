@@ -1312,7 +1312,7 @@ impl Worker {
     fn start_playback(&mut self, format: Format, tap: Option<File>, out: bool) -> Option<Playback> {
         let levels = out.then(|| self.out_tap());
         let (speaker, written, finished) = self.next_playback();
-        opened(Playback::start(speaker, format, tap, levels, written, finished))
+        opened(Playback::start(speaker, format, tap, levels, self.device.voice.trouble(), written, finished))
     }
 
     fn out_tap(&mut self) -> Tap {
@@ -1369,7 +1369,7 @@ impl Worker {
         let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
         let levels = self.out_tap();
         let (speaker, written, finished) = self.next_playback();
-        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, Some(levels), written, finished));
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, Some(levels), self.device.voice.trouble(), written, finished));
         self.last_answer_audio = Instant::now();
         if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
             run.watch_prelude(report);
@@ -1603,8 +1603,9 @@ impl Worker {
             }
         });
         let echo_cancellation = voice.echo_cancellation();
+        let trouble = voice.trouble();
         let injection = capture_injection(mode, run_wants_it, self.listener.is_some());
-        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, deliver, ended));
+        let opened = self.device.voice.unless_muted(|| Capture::open(move || voice.gain(), echo_cancellation, injection, meter, trouble, deliver, ended));
         match opened {
             None => Vec::new(),
             Some(Ok(capture)) => {
@@ -1673,6 +1674,7 @@ pub fn play_error_tone(device: &Device) {
 
 pub fn play_aside(device: &Device, sound: Vec<u8>) {
     let speaker = device.media.speaker().clone();
+    let trouble = device.voice.trouble();
     let spawned = thread::Builder::new().name("voice-tone".into()).spawn(move || {
         let Some(claim) = speaker.claim_unless_busy() else {
             crate::log_info!("voice: a sound was skipped, another voice sound is playing");
@@ -1680,7 +1682,7 @@ pub fn play_aside(device: &Device, sound: Vec<u8>) {
         };
         let deadline = Instant::now() + audio::duration(sound.len()) + PLAYBACK_GRACE;
         let (done, finished) = mpsc::channel();
-        match Playback::start(claim, audio::VOICE_FORMAT, None, None, || {}, move |_: &AtomicBool, _: bool| {
+        match Playback::start(claim, audio::VOICE_FORMAT, None, None, trouble, || {}, move |_: &AtomicBool, _: bool| {
             let _ = done.send(());
         }) {
             Ok(mut playback) => {

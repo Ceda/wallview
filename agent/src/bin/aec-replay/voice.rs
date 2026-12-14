@@ -4,3 +4,5 @@ pub mod aec;
 pub mod echo;
 #[path = "../../voice/microphone.rs"]
 pub mod microphone;
+#[path = "../../voice/trouble.rs"]
+pub mod trouble;

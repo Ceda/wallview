@@ -16,6 +16,7 @@ mod pipeline;
 mod prelude;
 mod session;
 mod sounds;
+mod trouble;
 mod wake;
 
 use std::fs;
@@ -42,12 +43,14 @@ use facts::{Facts, Outcome, Refusal};
 use filler_store::Fillers;
 use listener::{installed_wake_words, InstalledWakeWord, MAX_ACTIVE_WAKE_WORDS};
 use session::Control;
+use trouble::Notify;
 pub use sounds::SoundSet;
 pub use session::Session;
 
 const SETTINGS_FILE: &str = "/data/wallview/voice";
 const MUTE_FILE: &str = "/data/wallview/microphone-mute";
 const MUTE_WARNING_EVERY: Duration = Duration::from_secs(60);
+const TROUBLE_GAP: Duration = Duration::from_millis(100);
 pub const MINIMUM_GAIN: i32 = 0;
 pub const MAXIMUM_GAIN: i32 = 30;
 pub const DEFAULT_GAIN: i32 = 12;
@@ -327,6 +330,7 @@ struct Shared {
     session: Mutex<Option<Arc<Control>>>,
     fillers: Fillers,
     facts: Mutex<Slot>,
+    trouble: AtomicU64,
     link: OnceLock<Link>,
     ui: Mutex<Ui>,
     levels: Arc<AtomicBool>,
@@ -336,6 +340,8 @@ struct Shared {
 struct Slot {
     facts: Facts,
     published: Option<(Facts, Mode, bool)>,
+    trouble_published_at: Option<Instant>,
+    trouble_flush_scheduled: bool,
 }
 
 #[derive(Clone)]
@@ -415,6 +421,7 @@ impl Voice {
                 session: Mutex::new(None),
                 fillers: Fillers::default(),
                 facts: Mutex::new(Slot::default()),
+                trouble: AtomicU64::new(0),
                 link: OnceLock::new(),
                 ui: Mutex::new(Ui::default()),
                 levels: Arc::new(AtomicBool::new(false)),
@@ -638,6 +645,44 @@ impl Voice {
         if let Some(link) = self.shared.link.get() {
             link.push_event(line, level);
         }
+    }
+
+    pub(crate) fn trouble(&self) -> Notify {
+        let voice = self.clone();
+        Arc::new(move || voice.count_audio_trouble())
+    }
+
+    fn count_audio_trouble(&self) {
+        let count = self.shared.trouble.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut slot = self.shared.facts.lock().unwrap();
+        let now = Instant::now();
+        let wait = slot.trouble_published_at.map_or(Duration::ZERO, |at| (at + TROUBLE_GAP).saturating_duration_since(now));
+        if wait.is_zero() {
+            slot.trouble_published_at = Some(now);
+            slot.facts.audio_trouble = count;
+            self.publish(&mut slot);
+        } else if !slot.trouble_flush_scheduled {
+            slot.trouble_flush_scheduled = true;
+            let flushing = self.clone();
+            let spawned = thread::Builder::new().name("voice-trouble".into()).spawn(move || {
+                thread::sleep(wait);
+                flushing.flush_audio_trouble();
+            });
+            if let Err(error) = spawned {
+                crate::log_warning!("voice: cannot schedule the audio trouble count: {error}");
+                slot.trouble_flush_scheduled = false;
+                slot.facts.audio_trouble = count;
+                self.publish(&mut slot);
+            }
+        }
+    }
+
+    fn flush_audio_trouble(&self) {
+        let mut slot = self.shared.facts.lock().unwrap();
+        slot.trouble_flush_scheduled = false;
+        slot.trouble_published_at = Some(Instant::now());
+        slot.facts.audio_trouble = self.shared.trouble.load(Ordering::SeqCst);
+        self.publish(&mut slot);
     }
 
     pub(crate) fn facts(&self) -> Facts {

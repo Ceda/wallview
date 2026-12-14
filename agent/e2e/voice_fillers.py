@@ -430,6 +430,10 @@ async def events(panel):
     heard = ui.of("voice_heard", begin)
     check("the recognised words are sent once, within 200 bytes, with the end kept", len(heard) == 1 and heard[0]["line"]["run"] == run_id and len(heard[0]["line"]["text"].encode()) <= 200 and heard[0]["line"]["text"].startswith("…") and heard[0]["line"]["text"].endswith("pokoji "))
 
+    troubles = [entry["line"]["audio_trouble"] for entry in ui.of("voice", 0.0)]
+    check("the voice line carries the count of overruns and underruns, which never falls", troubles and troubles == sorted(troubles) and troubles[-1] >= 2)
+    check("the thinking sound's run record counts the underrun aplay logged", record["prelude"]["underruns"] == 1)
+
     listening = [entry for entry in voices if entry["line"]["microphone"] == "speech"]
     quiet = [entry for entry in voices if entry["line"]["microphone"] is None and entry["t"] > listening[-1]["t"]][0]
     inside = [entry for entry in ui.of("voice_level", begin) if entry["line"]["in"] is not None]
