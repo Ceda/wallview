@@ -317,6 +317,7 @@ pub struct Voice {
     resolved_run: Option<u64>,
     released: bool,
     dismissed: bool,
+    stop_sent: bool,
 }
 
 fn pose_of(line: &Line) -> Option<Pose> {
@@ -401,6 +402,7 @@ impl Voice {
         }
         if new_run || announced && starts {
             self.dismissed = false;
+            self.stop_sent = false;
         }
         if announced && starts {
             self.words = None;
@@ -534,7 +536,7 @@ impl Voice {
         self.hold = None;
         self.cover = None;
         self.words = None;
-        Some(run)
+        (!std::mem::replace(&mut self.stop_sent, true)).then_some(run)
     }
 
     fn hidden(&self) -> bool {
@@ -1135,6 +1137,9 @@ mod tests {
         assert!(!voice.shows(NOW + 2));
         voice.apply(Message::Line(line(Phase::Listening, SPEECH, 8)), NOW + 3, true);
         assert!(voice.shows(NOW + 3));
+        voice.apply(Message::Line(line(Phase::Thinking, None, 8)), NOW + 4, true);
+        assert!(voice.shows(NOW + 4));
+        assert_eq!(voice.tap(NOW + 4), Some(8));
     }
 
     #[test]
@@ -1158,6 +1163,8 @@ mod tests {
         assert!(!voice.shows(NOW));
         voice.apply(Message::Refused(Refusal::Muted, NOW + 1), NOW + 1, true);
         assert!(voice.shows(NOW + 1));
+        assert_eq!(voice.tap(NOW + 1), None);
+        assert!(!voice.shows(NOW + 1));
     }
 
     #[test]
