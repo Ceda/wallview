@@ -21,6 +21,7 @@ use crate::sound::SPEAKER_HOLD_OFF;
 
 use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
+use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
 use super::fillers::{FillerRun, Skip};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
@@ -60,6 +61,7 @@ enum Inbound {
     Microphone(u64, Chunk),
     MicrophoneEnded(u64),
     PlaybackFinished(u64, bool),
+    AnswerWritten,
 }
 
 #[derive(Default)]
@@ -130,7 +132,7 @@ impl Inbox {
             Inbound::Microphone(..) => {
                 self.queued.microphone.fetch_sub(1, Ordering::SeqCst);
             }
-            Inbound::MicrophoneEnded(_) | Inbound::PlaybackFinished(..) => {}
+            Inbound::MicrophoneEnded(_) | Inbound::PlaybackFinished(..) | Inbound::AnswerWritten => {}
         }
     }
 }
@@ -181,7 +183,7 @@ struct Ending {
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.voice.report_session(&self.control, STATUS_DISCONNECTED, false);
+        self.voice.report_session(&self.control, STATUS_DISCONNECTED);
         self.voice.end_session(&self.control);
         self.control.finish();
     }
@@ -190,7 +192,7 @@ impl Drop for Ending {
 fn launch(voice: &Voice, body: impl FnOnce(Arc<Control>, bool) + Send + 'static) -> io::Result<(Arc<Control>, JoinHandle<()>)> {
     let control = Arc::new(Control::default());
     let previous = voice.replace_session(control.clone());
-    voice.report_session(&control, STATUS_DISCONNECTED, false);
+    voice.report_session(&control, STATUS_DISCONNECTED);
     if let Some(previous) = &previous {
         crate::log_notice!("voice: a new Home Assistant session replaces the previous one, stopping it");
         previous.stop();
@@ -370,6 +372,8 @@ struct Worker {
     pending_press: Option<Instant>,
     levels_run: Option<u64>,
     mutings: u64,
+    block_sent: bool,
+    ended_by: Option<Finish>,
 }
 
 impl Worker {
@@ -425,6 +429,8 @@ impl Worker {
             pending_press: None,
             levels_run: None,
             mutings,
+            block_sent: false,
+            ended_by: None,
         }
     }
 
@@ -455,8 +461,13 @@ impl Worker {
                 }
                 None => Vec::new(),
             };
+            self.report_facts();
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
-            actions.extend(self.pipeline.set_follow_up(now, self.device.voice.follow_up()));
+            let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up());
+            if !follow_up_stopped.is_empty() && self.run.is_some() {
+                self.ended_by.get_or_insert(Finish::Stopped);
+            }
+            actions.extend(follow_up_stopped);
             if self.mode.replace(mode) != Some(mode) {
                 self.microphone_failed = false;
             }
@@ -468,15 +479,18 @@ impl Worker {
                     self.pending_press = Some(self.device.voice.last_listen().unwrap_or(now));
                 } else if muted {
                     crate::log_notice!("voice: Listen refused while muted");
+                    self.device.voice.refuse(Refusal::Muted);
                     self.error_tone();
                 } else if mode == Mode::Off {
                     crate::log_info!("voice: Listen ignored while off");
+                    self.device.voice.refuse(Refusal::Off);
                 } else if self.pipeline.announcing() {
                     crate::log_info!("voice: Listen ignored during an announcement");
                 } else if self.pipeline.press_answered() {
                     crate::log_info!("voice: Listen ignored, a Listen run is in progress");
                 } else {
                     crate::log_notice!("voice: Listen refused while busy, playing the error tone");
+                    self.device.voice.refuse(Refusal::Busy);
                     self.error_tone();
                 }
                 actions.extend(started);
@@ -485,7 +499,11 @@ impl Worker {
                 self.previews_seen = self.device.voice.preview_requests();
                 self.preview();
             }
+            if let Some(finish) = ended_by_off(muted, mode, self.run.is_some(), self.pipeline.wants_microphone()) {
+                self.ended_by.get_or_insert(finish);
+            }
             actions.extend(self.pipeline.tick(now, mode));
+            self.report_facts();
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
             self.play_due_filler(now);
@@ -496,6 +514,7 @@ impl Worker {
                 failed = true;
                 break;
             }
+            self.report_facts();
             self.manage_listener(mode);
             let actions = self.manage_microphone(now, mode);
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
@@ -511,7 +530,8 @@ impl Worker {
             if self.run.is_some() && !self.pipeline.in_conversation() {
                 self.finish_run();
             }
-            self.device.voice.report_session(&self.control, self.status(mode), self.pipeline.streaming());
+            self.device.voice.report_session(&self.control, self.status(mode));
+            self.report_facts();
             self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
             self.device.sound.tick(now);
             self.hold_speaker();
@@ -533,8 +553,9 @@ impl Worker {
         if !failed {
             failed = refuse_queued_announcements(&self.sender, &self.inbox, &messages).is_err();
         }
+        self.device.voice.reset_facts(&self.control);
         self.control.finish();
-        self.device.voice.report_session(&self.control, STATUS_DISCONNECTED, false);
+        self.device.voice.report_session(&self.control, STATUS_DISCONNECTED);
         if failed {
             if !self.control.stopping() {
                 crate::log_notice!("voice: cannot reach Home Assistant, closing the connection");
@@ -564,8 +585,31 @@ impl Worker {
         }
     }
 
+    fn report_facts(&self) {
+        let pipeline = &self.pipeline;
+        let microphone = Microphone::of(pipeline.speech_starting(), pipeline.streaming_stage());
+        let activity = Activity {
+            announcing: pipeline.announcing(),
+            answer_heard: self.playback_answer && self.playback.as_ref().is_some_and(|playback| playback.first_written().get().is_some()),
+            timer_chime: self.playback_chime && self.playback.is_some(),
+            microphone,
+            speech_starting: pipeline.speech_starting(),
+            block_sent: self.block_sent,
+            in_conversation: self.run.is_some() && pipeline.in_conversation(),
+        };
+        let run = self.run.as_ref().map(Run::id);
+        let follow_up = run.is_some() && pipeline.follow_up_run();
+        self.device.voice.update_facts(|facts| {
+            facts.microphone = microphone;
+            facts.phase = activity.phase();
+            facts.follow_up = follow_up;
+            facts.run = run.unwrap_or(facts.run);
+        });
+    }
+
     fn begin_run(&mut self, trigger: Trigger, origin: Instant) {
         self.finish_run();
+        self.block_sent = false;
         let previous = std::mem::take(&mut self.filler);
         if trigger == Trigger::Continue && previous.played {
             self.filler.block();
@@ -580,6 +624,7 @@ impl Worker {
             if let (Some(counted), Some(listener)) = (self.counted_run.take(), &mut self.listener) {
                 counted.end(listener, run.id(), run.failed());
             }
+            self.device.voice.report_outcome(Outcome::ended(run.id(), Finish::of(self.ended_by.take(), run.error())));
             crate::log_info!("voice: {}", run.finish());
         }
     }
@@ -768,6 +813,7 @@ impl Worker {
                     if self.playback.is_some() || cue_due {
                         stream.fill(0);
                     } else if !self.pipeline.awaiting_start() {
+                        self.block_sent |= self.pipeline.streaming_stage() == Some("speech");
                         if let Some(capture) = &self.capture {
                             capture.start_test_input();
                         }
@@ -785,6 +831,7 @@ impl Worker {
                 }
                 Ok(actions)
             }
+            Inbound::AnswerWritten => Ok(Vec::new()),
             Inbound::PlaybackFinished(generation, played) => {
                 if generation != self.generation || self.playback.is_none() {
                     return Ok(Vec::new());
@@ -1130,11 +1177,11 @@ impl Worker {
     }
 
     fn start_playback(&mut self, format: Format, tap: Option<File>) -> Option<Playback> {
-        let (speaker, finished) = self.next_playback();
-        opened(Playback::start(speaker, format, tap, finished))
+        let (speaker, written, finished) = self.next_playback();
+        opened(Playback::start(speaker, format, tap, written, finished))
     }
 
-    fn next_playback(&mut self) -> (Claim, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
+    fn next_playback(&mut self) -> (Claim, impl Fn() + Send + 'static, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
         self.generation += 1;
         let generation = self.generation;
         let inbox = self.inbox.clone();
@@ -1142,7 +1189,8 @@ impl Worker {
         self.playing_until = Instant::now();
         self.playback_finishing = false;
         let speaker = self.device.media.speaker().claim();
-        (speaker, move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played)))
+        let writing = inbox.clone();
+        (speaker, move || writing.post(Inbound::AnswerWritten), move |_: &AtomicBool, played: bool| inbox.post(Inbound::PlaybackFinished(generation, played)))
     }
 
     fn preluding(&self) -> bool {
@@ -1164,8 +1212,8 @@ impl Worker {
             return;
         }
         let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
-        let (speaker, finished) = self.next_playback();
-        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, finished));
+        let (speaker, written, finished) = self.next_playback();
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, written, finished));
         self.last_answer_audio = Instant::now();
         if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
             run.watch_prelude(report);
@@ -1439,6 +1487,10 @@ fn warn_unloaded(listener: &Listener, active: &[String]) {
     }
 }
 
+fn ended_by_off(muted: bool, mode: Mode, has_run: bool, wants_microphone: bool) -> Option<Finish> {
+    (mode == Mode::Off && has_run && wants_microphone).then_some(if muted { Finish::Muted } else { Finish::Off })
+}
+
 fn muted_this_turn(muted: bool, seen: &mut u64, mutings: u64) -> bool {
     muted || std::mem::replace(seen, mutings) != mutings
 }
@@ -1472,7 +1524,7 @@ pub fn play_aside(device: &Device, sound: Vec<u8>) {
         };
         let deadline = Instant::now() + audio::duration(sound.len()) + PLAYBACK_GRACE;
         let (done, finished) = mpsc::channel();
-        match Playback::start(claim, audio::VOICE_FORMAT, None, move |_: &AtomicBool, _: bool| {
+        match Playback::start(claim, audio::VOICE_FORMAT, None, || {}, move |_: &AtomicBool, _: bool| {
             let _ = done.send(());
         }) {
             Ok(mut playback) => {
@@ -1701,6 +1753,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_run_that_still_needs_the_microphone_ends_by_mute_or_off() {
+        assert_eq!(ended_by_off(true, Mode::Off, true, true), Some(Finish::Muted));
+        assert_eq!(ended_by_off(false, Mode::Off, true, true), Some(Finish::Off));
+        assert_eq!(ended_by_off(true, Mode::Off, true, false), None);
+        assert_eq!(ended_by_off(false, Mode::Off, false, true), None);
+        assert_eq!(ended_by_off(false, Mode::Button, true, true), None);
+    }
+
+    #[test]
     fn a_follow_up_cue_plays_even_with_the_wake_sound_off() {
         assert!(cue_plays(true, false));
         assert!(cue_plays(true, true));
@@ -1907,12 +1968,12 @@ mod tests {
                 return;
             }
             let busy = microphone.swap(true, Ordering::SeqCst);
-            voice.report_session(&control, status, true);
+            voice.report_session(&control, status);
             report.send(busy).unwrap();
             wait_until_stopped(&control);
             exit();
             microphone.store(false, Ordering::SeqCst);
-            voice.report_session(&control, STATUS_DISCONNECTED, false);
+            voice.report_session(&control, STATUS_DISCONNECTED);
         }
     }
 
@@ -1934,11 +1995,11 @@ mod tests {
             let busy = new_microphone.swap(true, Ordering::SeqCst);
             new_report.send(busy).unwrap();
             started.recv().unwrap();
-            new_voice.report_session(&control, STATUS_BUTTON, true);
+            new_voice.report_session(&control, STATUS_BUTTON);
             new_report.send(false).unwrap();
             wait_until_stopped(&control);
             new_microphone.store(false, Ordering::SeqCst);
-            new_voice.report_session(&control, STATUS_DISCONNECTED, false);
+            new_voice.report_session(&control, STATUS_DISCONNECTED);
         })
         .unwrap();
         assert!(old_control.stopping());
@@ -1947,7 +2008,6 @@ mod tests {
         assert!(!new_reports.recv().unwrap(), "the new session found the microphone still open");
         old_worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
-        assert!(!voice.streaming());
 
         go.send(()).unwrap();
         new_reports.recv().unwrap();
@@ -1956,7 +2016,6 @@ mod tests {
         new_control.stop();
         new_worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
-        assert!(!voice.streaming());
     }
 
     #[test]
@@ -2022,7 +2081,7 @@ mod tests {
     fn a_session_that_ended_on_its_own_is_not_stopped_again() {
         let voice = Voice::unmuted();
         let report = voice.clone();
-        let (first, worker) = launch(&voice, move |control, _| report.report_session(&control, STATUS_BUTTON, false)).unwrap();
+        let (first, worker) = launch(&voice, move |control, _| report.report_session(&control, STATUS_BUTTON)).unwrap();
         worker.join().unwrap();
         assert_eq!(voice.status(), STATUS_DISCONNECTED);
         let (second, worker) = launch(&voice, |control, _| wait_until_stopped(&control)).unwrap();
@@ -2036,17 +2095,16 @@ mod tests {
         let voice = Voice::unmuted();
         let old = Arc::new(Control::default());
         assert!(voice.replace_session(old.clone()).is_none());
-        voice.report_session(&old, STATUS_WAKE_WORD, true);
+        voice.report_session(&old, STATUS_WAKE_WORD);
         let new = Arc::new(Control::default());
         assert!(voice.replace_session(new.clone()).is_some_and(|previous| Arc::ptr_eq(&previous, &old)));
-        voice.report_session(&old, STATUS_DISCONNECTED, false);
+        voice.report_session(&old, STATUS_DISCONNECTED);
         voice.end_session(&old);
         assert_eq!(voice.status(), STATUS_WAKE_WORD);
-        assert!(voice.streaming());
-        voice.report_session(&new, STATUS_BUTTON, false);
+        voice.report_session(&new, STATUS_BUTTON);
         assert_eq!(voice.status(), STATUS_BUTTON);
         voice.end_session(&new);
-        voice.report_session(&new, STATUS_DISCONNECTED, false);
+        voice.report_session(&new, STATUS_DISCONNECTED);
         assert_eq!(voice.status(), STATUS_BUTTON);
     }
 }

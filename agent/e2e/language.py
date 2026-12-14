@@ -62,7 +62,9 @@ class Ui:
                 return False
             if not line:
                 return False
-            self.state = json.loads(line)
+            state = json.loads(line)
+            if state["type"] == "state":
+                self.state = state
         return True
 
     def language(self):

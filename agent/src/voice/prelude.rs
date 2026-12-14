@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::ChildStderr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::audio::{record, SAMPLE_RATE, VOICE_FORMAT};
+use super::audio::{record, FirstWritten, SAMPLE_RATE, VOICE_FORMAT};
 use super::fillers::Skip;
 use super::sounds::Thinking;
 use crate::media::{Speaker, Tuning};
@@ -482,12 +482,12 @@ pub struct Outlet<'a, W: Write> {
     answer_tuning: Tuning,
     answer_tap: Option<File>,
     stream_tap: Option<File>,
-    first_written: &'a OnceLock<Instant>,
+    first_written: &'a FirstWritten,
     shared: &'a Shared,
 }
 
 impl<'a, W: Write> Outlet<'a, W> {
-    pub fn new(sink: W, speaker: &'a Speaker, stream_tap: Option<File>, first_written: &'a OnceLock<Instant>, shared: &'a Shared) -> Self {
+    pub fn new(sink: W, speaker: &'a Speaker, stream_tap: Option<File>, first_written: &'a FirstWritten, shared: &'a Shared) -> Self {
         let tuning = || Tuning::new(VOICE_FORMAT.rate, VOICE_FORMAT.channels, speaker.tuned());
         Outlet { sink, speaker, tuning: tuning(), answer_tuning: tuning(), answer_tap: None, stream_tap, first_written, shared }
     }
@@ -508,7 +508,7 @@ impl<'a, W: Write> Outlet<'a, W> {
         drop(report);
         record(&mut self.stream_tap, &tuned);
         if !output.answer.is_empty() {
-            let _ = self.first_written.set(now);
+            self.first_written.set(now);
             if self.answer_tap.is_none() {
                 self.answer_tap = self.shared.answer_tap.lock().unwrap().take();
             }
@@ -924,7 +924,7 @@ mod tests {
         let shared = Shared::new("wood");
         let speaker = Speaker::default();
         speaker.set_tuned(false);
-        let first_written = OnceLock::new();
+        let first_written = FirstWritten::new(|| {});
         let mut sink = Vec::new();
         let (sender, received) = mpsc::channel();
         for feed in feeds {
@@ -956,7 +956,7 @@ mod tests {
             let shared = Shared::new("wood");
             let speaker = Speaker::default();
             speaker.set_tuned(false);
-            let first_written = OnceLock::new();
+            let first_written = FirstWritten::new(|| {});
             let mut sink = Vec::new();
             let (sender, received) = mpsc::channel();
             for feed in feeds {
@@ -994,7 +994,7 @@ mod tests {
         let shared = Shared::new("wood");
         let speaker = Speaker::default();
         speaker.set_tuned(false);
-        let first_written = OnceLock::new();
+        let first_written = FirstWritten::new(|| {});
         shared.report.lock().unwrap().filler = Some(("Moment.".into(), "0123456789abcdef".into()));
         let before = shared.report.lock().unwrap().json();
         assert!(before["filler"].is_null() && before.get("filler_key").is_none());

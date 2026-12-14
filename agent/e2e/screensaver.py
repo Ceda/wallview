@@ -131,11 +131,15 @@ class Ui:
         return ui
 
     async def next(self, timeout):
-        line = await asyncio.wait_for(self.reader.readline(), timeout)
-        if not line:
-            raise EOFError
-        self.state = json.loads(line)
-        return self.state
+        deadline = time.monotonic() + timeout
+        while True:
+            line = await asyncio.wait_for(self.reader.readline(), max(deadline - time.monotonic(), 0))
+            if not line:
+                raise EOFError
+            state = json.loads(line)
+            if state["type"] == "state":
+                self.state = state
+                return self.state
 
     async def sleep_is(self, sleep, timeout=2.0):
         return await self.display_is("sleep", sleep, timeout)

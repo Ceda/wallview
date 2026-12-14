@@ -1,8 +1,10 @@
 mod aec;
 mod announce;
-mod audio;
+pub(crate) mod audio;
+pub mod commands;
 mod custom;
 mod echo;
+pub(crate) mod facts;
 pub mod filler_store;
 mod fillers;
 mod listener;
@@ -27,8 +29,12 @@ use prost::Message;
 use crate::api::{VoiceAssistantConfigurationResponse, VoiceAssistantSetConfiguration, VoiceAssistantWakeWord};
 use crate::device::Device;
 use crate::storage;
+use crate::ui::Link;
 
 use aec::Preset;
+
+use commands::{Input, Ui};
+use facts::{Facts, Outcome, Refusal};
 
 use filler_store::Fillers;
 use listener::{installed_wake_words, InstalledWakeWord, MAX_ACTIVE_WAKE_WORDS};
@@ -311,9 +317,17 @@ struct Shared {
     changes: AtomicU64,
     previews: AtomicU64,
     presses: Mutex<Presses>,
-    streaming: AtomicBool,
     session: Mutex<Option<Arc<Control>>>,
     fillers: Fillers,
+    facts: Mutex<Slot>,
+    link: OnceLock<Link>,
+    ui: Mutex<Ui>,
+}
+
+#[derive(Default)]
+struct Slot {
+    facts: Facts,
+    published: Option<(Facts, Mode, bool)>,
 }
 
 #[derive(Clone)]
@@ -390,9 +404,11 @@ impl Voice {
                 changes: AtomicU64::new(0),
                 previews: AtomicU64::new(0),
                 presses: Mutex::new(Presses::default()),
-                streaming: AtomicBool::new(false),
                 session: Mutex::new(None),
                 fillers: Fillers::default(),
+                facts: Mutex::new(Slot::default()),
+                link: OnceLock::new(),
+                ui: Mutex::new(Ui::default()),
             }),
         }
     }
@@ -583,14 +599,55 @@ impl Voice {
         self.update(|settings| settings.wake_words = wake_words.clone());
     }
 
-    pub fn streaming(&self) -> bool {
-        self.shared.streaming.load(Ordering::SeqCst)
+    pub fn attach(&self, link: Link) {
+        let mut slot = self.shared.facts.lock().unwrap();
+        if self.shared.link.set(link).is_ok() {
+            self.publish(&mut slot);
+        }
     }
 
-    fn set_streaming(&self, streaming: bool) {
-        if self.shared.streaming.swap(streaming, Ordering::SeqCst) != streaming {
-            crate::push::notify();
+    fn publish(&self, slot: &mut Slot) {
+        let Some(link) = self.shared.link.get() else {
+            return;
+        };
+        let current = (slot.facts, self.mode(), self.muted());
+        if slot.published != Some(current) {
+            link.publish_voice(slot.facts.line(current.1, current.2));
+            slot.published = Some(current);
         }
+    }
+
+    fn event(&self, line: String) {
+        if let Some(link) = self.shared.link.get() {
+            link.push_event(line, false);
+        }
+    }
+
+    pub(crate) fn update_facts<T>(&self, change: impl FnOnce(&mut Facts) -> T) -> T {
+        let mut slot = self.shared.facts.lock().unwrap();
+        let changed = change(&mut slot.facts);
+        self.publish(&mut slot);
+        changed
+    }
+
+    fn reset_facts(&self, control: &Arc<Control>) {
+        let current = self.shared.session.lock().unwrap();
+        if current.as_ref().is_none_or(|current| Arc::ptr_eq(current, control)) {
+            self.update_facts(|facts| *facts = facts.resting());
+        }
+    }
+
+    pub(crate) fn report_outcome(&self, outcome: Outcome) {
+        self.update_facts(|facts| facts.outcome = Some(outcome));
+        self.event(outcome.event());
+    }
+
+    pub(crate) fn refuse(&self, refusal: Refusal) {
+        self.event(refusal.event());
+    }
+
+    pub fn command(&self, input: Input) {
+        self.shared.ui.lock().unwrap().apply(input);
     }
 
     pub fn status(&self) -> &'static str {
@@ -614,6 +671,7 @@ impl Voice {
     fn changed(&self) {
         self.shared.changes.fetch_add(1, Ordering::SeqCst);
         crate::push::notify();
+        self.publish(&mut self.shared.facts.lock().unwrap());
     }
 
     pub fn set_wake_sound(&self, on: bool) {
@@ -691,11 +749,10 @@ impl Voice {
         }
     }
 
-    fn report_session(&self, control: &Arc<Control>, status: &'static str, streaming: bool) {
+    fn report_session(&self, control: &Arc<Control>, status: &'static str) {
         let current = self.shared.session.lock().unwrap();
         if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, control)) {
             self.set_status(status);
-            self.set_streaming(streaming);
         }
     }
 
@@ -768,9 +825,13 @@ pub fn listen(device: &Device) {
     }
     if device.voice.muted() {
         crate::log_notice!("voice: Listen refused while muted");
+        device.voice.refuse(Refusal::Muted);
         session::play_error_tone(device);
-    } else if device.voice.mode() != Mode::Off {
+    } else if device.voice.mode() == Mode::Off {
+        device.voice.refuse(Refusal::Off);
+    } else {
         crate::log_notice!("voice: Listen while Home Assistant has no voice session, playing the error tone");
+        device.voice.refuse(Refusal::NoSession);
         session::play_error_tone(device);
     }
 }
@@ -825,6 +886,17 @@ fn master_level(volume: u32) -> u32 {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn ui_commands_and_closes_are_applied_without_a_session() {
+        use super::commands::Command;
+        let voice = Voice::unmuted();
+        for connection in 0..200 {
+            voice.command(Input::Command(connection, Command::Levels(true)));
+            voice.command(Input::Closed(connection));
+        }
+        assert_eq!(voice.shared.ui.lock().unwrap().connection, None);
+    }
 
     #[test]
     fn volume_follows_the_vendor_speaker_curve() {
