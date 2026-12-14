@@ -6,6 +6,7 @@ import math
 import os
 import struct
 import sys
+import time
 
 from aioesphomeapi import APIClient, SupportsResponseType, VoiceAssistantEventType as E
 
@@ -22,6 +23,19 @@ TEXTS = ["Moment.", "One second.", "Hold on.", "On it."]
 FILLERS = [(text, 0.5) for text in TEXTS[:3]] + [(TEXTS[3], 1.5)]
 LOCAL = 0.03
 SLOW = 2.4
+
+UI_SOURCE = """
+import json, socket, sys, threading, time
+client = socket.socket(socket.AF_UNIX)
+client.connect("/run/wallview/ui.sock")
+def forward():
+    for line in sys.stdin:
+        client.sendall(line.encode())
+threading.Thread(target=forward, daemon=True).start()
+for raw in client.makefile("rb"):
+    sys.stdout.write(json.dumps({"t": time.monotonic(), "line": json.loads(raw)}) + "\\n")
+    sys.stdout.flush()
+"""
 
 failed = []
 
@@ -51,6 +65,71 @@ def windows_of_tone(data, frequency):
     return found
 
 
+class Ui:
+    def __init__(self, as_ui):
+        self.as_ui = as_ui
+        self.lines = []
+
+    async def start(self):
+        command = ["setpriv", "--reuid=64990", "--regid=64990", "--clear-groups"] if self.as_ui else []
+        self.process = await asyncio.create_subprocess_exec(*command, "/usr/bin/python3", "-c", UI_SOURCE, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        self.reader = asyncio.create_task(self.read())
+        await asyncio.sleep(0.3)
+        return self
+
+    async def read(self):
+        async for raw in self.process.stdout:
+            self.lines.append(json.loads(raw))
+
+    def send(self, message):
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+
+    def of(self, kind, since=0.0):
+        return [entry for entry in self.lines if entry["line"]["type"] == kind and entry["t"] >= since]
+
+    async def wait(self, kind, condition=lambda line: True, since=0.0, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for entry in self.of(kind, since):
+                if condition(entry["line"]):
+                    return entry
+            await asyncio.sleep(0.002)
+        return None
+
+    async def stop(self):
+        self.process.kill()
+        await self.process.wait()
+        self.reader.cancel()
+
+
+def stub_timeline(path):
+    with open(path) as file:
+        return [tuple(int(value) for value in line.split()) for line in file]
+
+
+def span_of_tone(files, frequency, window=160):
+    step = 2 * math.pi * frequency / RATE
+    first = last = None
+    for raw, times in files:
+        with open(raw, "rb") as file:
+            data = file.read()
+        samples = struct.unpack(f"<{len(data) // 2}h", data[: len(data) // 2 * 2])
+        marks = stub_timeline(times)
+
+        def clock(sample):
+            moment, offset = [mark for mark in marks if mark[1] <= sample * 2][-1]
+            return (moment + (sample * 2 - offset) / 2 / RATE * 1e9) / 1e6
+
+        for start in range(0, len(samples) - window + 1, window):
+            part = samples[start : start + window]
+            real = sum(value * math.cos(step * n) for n, value in enumerate(part))
+            imaginary = sum(value * math.sin(step * n) for n, value in enumerate(part))
+            if 2 * math.hypot(real, imaginary) / window > 6000:
+                first = clock(start) if first is None else first
+                last = clock(start + window)
+    return first, last
+
+
 class Panel:
     def __init__(self):
         psk = None
@@ -61,6 +140,8 @@ class Panel:
         self.starts = asyncio.Queue()
         self.chunks = 0
         self.actions = []
+        self.files = []
+        self.ui = None
 
     async def connect(self):
         await self.api.connect(login=True)
@@ -97,7 +178,7 @@ class Panel:
         results.append((await self.call("voice_fillers_commit", {"key": key, "count": len(FILLERS), "language": "en"})).success)
         return all(results)
 
-    async def run(self, answer_after, request="Turn on the light", continued=False, follow_up=False):
+    async def run(self, answer_after, request="Turn on the light", continued=False, follow_up=False, until=None):
         records = set(glob.glob(f"{RECORDS}/*.json"))
         played = set(glob.glob(f"{STUBS}/played/*.raw"))
         if not follow_up:
@@ -113,10 +194,14 @@ class Panel:
             await asyncio.sleep(0.05)
         event(E.VOICE_ASSISTANT_STT_VAD_START, {})
         await asyncio.sleep(0.3)
+        self.started_at = time.monotonic()
         event(E.VOICE_ASSISTANT_STT_VAD_END, {})
         await asyncio.sleep(0.05)
         event(E.VOICE_ASSISTANT_STT_END, {"text": request})
-        await asyncio.sleep(answer_after)
+        if until:
+            await until()
+        else:
+            await asyncio.sleep(answer_after)
         event(E.VOICE_ASSISTANT_INTENT_END, {"conversation_id": "c1", "continue_conversation": "1" if continued else "0"})
         event(E.VOICE_ASSISTANT_TTS_START, {"text": "ok"})
         event(E.VOICE_ASSISTANT_TTS_STREAM_START, {})
@@ -138,9 +223,12 @@ class Panel:
             with open(new[0]) as file:
                 record = json.load(file)
         sound = b""
+        self.files = []
         for path in sorted(set(glob.glob(f"{STUBS}/played/*.raw")) - played):
+            self.files.append((path, path[:-4] + ".times"))
             with open(path, "rb") as file:
                 sound += file.read()
+        self.record_path = new[0] if new else None
         return flags, record, windows_of_tone(sound, FILLER_TONE), windows_of_tone(sound, ANSWER_TONE)
 
 
@@ -216,6 +304,122 @@ async def restarted(panel):
     check("and plays again", outcome(record)[0] in TEXTS and filler >= 15)
 
 
+def milliseconds(entry):
+    return entry["t"] * 1000
+
+
+async def events(panel):
+    await panel.use(FIRST_KEY)
+    root = await Ui(False).start()
+    root.send({"type": "screen", "name": "voice"})
+    root.send({"type": "voice_levels", "on": True})
+    await asyncio.sleep(0.3)
+    begin = time.monotonic()
+    await panel.run(LOCAL)
+    check("a client that is not the wallview-ui user cannot turn levels or the words on", not root.of("voice_level", begin) and not root.of("voice_heard", begin))
+    await root.stop()
+
+    ui = await Ui(True).start()
+    ui.send({"type": "screen", "name": "dashboard"})
+    await asyncio.sleep(0.2)
+    begin = time.monotonic()
+    await panel.run(SLOW)
+    check("without the voice screen no words are sent", not ui.of("voice_heard", begin))
+    check("without voice_levels no level lines are sent", not ui.of("voice_level", begin))
+    check("the filler event is sent once without either", len(ui.of("voice_filler", begin)) == 1)
+
+    ui.send({"type": "screen", "name": "voice"})
+    ui.send({"type": "voice_levels", "on": True})
+    await asyncio.sleep(0.3)
+    begin = time.monotonic()
+    _, record, _, _ = await panel.run(SLOW, request="Zapni světlo v " + "obývacím pokoji " * 20)
+    voices = [entry for entry in ui.of("voice", begin)]
+    run_id = voices[-1]["line"]["run"]
+    heard = ui.of("voice_heard", begin)
+    check("the recognised words are sent once, within 200 bytes, with the end kept", len(heard) == 1 and heard[0]["line"]["run"] == run_id and len(heard[0]["line"]["text"].encode()) <= 200 and heard[0]["line"]["text"].startswith("…") and heard[0]["line"]["text"].endswith("pokoji "))
+
+    listening = [entry for entry in voices if entry["line"]["microphone"] == "speech"]
+    quiet = [entry for entry in voices if entry["line"]["microphone"] is None and entry["t"] > listening[-1]["t"]][0]
+    inside = [entry for entry in ui.of("voice_level", begin) if entry["line"]["in"] is not None]
+    check("input levels come only while the microphone is speech", len(inside) > 5 and all(listening[0]["t"] - 0.05 <= entry["t"] <= quiet["t"] + 0.05 for entry in inside) and all(entry["line"]["out"] is None and entry["line"]["run"] == run_id for entry in inside))
+    check("input levels are 0-255 integers", all(isinstance(entry["line"]["in"], int) and 0 <= entry["line"]["in"] <= 255 for entry in inside))
+
+    thinking = [entry for entry in voices if entry["line"]["phase"] == "thinking"][0]
+    check("a phase change reaches the client quickly", 0 <= thinking["t"] - panel.started_at < 0.05)
+    print(f"phase thinking delivered {1000 * (thinking['t'] - panel.started_at):.1f} ms after the end of speech event was sent", flush=True)
+    speaking = [entry for entry in voices if entry["line"]["phase"] == "speaking"][0]
+
+    outputs = [entry for entry in ui.of("voice_level", begin) if entry["line"]["out"] is not None]
+    check("output lines carry no input level", len(outputs) > 0 and all(entry["line"]["in"] is None and entry["line"]["run"] == run_id for entry in outputs))
+    check("the answer's 0.6 s are 17 to 19 blocks of 32 ms", 17 <= len(outputs) <= 19)
+    check("output levels follow the tone, loud", all(entry["line"]["out"] > 230 for entry in outputs))
+    ahead = [entry["line"]["at"] - milliseconds(entry) for entry in outputs]
+    check("each output level arrives at most 500 ms before it is heard", max(ahead) <= 505 and min(ahead) >= -150)
+    steps = [b["line"]["at"] - a["line"]["at"] for a, b in zip(outputs, outputs[1:])]
+    print(f"output level steps {steps}", flush=True)
+    check("output levels are one block apart", all(32 <= step <= 50 for step in steps))
+    first, last = span_of_tone(panel.files, ANSWER_TONE)
+    check("the first output level is stamped when the answer's first sample is heard", abs(outputs[0]["line"]["at"] - first) <= 45)
+    print(f"first answer out stamp {outputs[0]['line']['at'] - first:+.1f} ms against the audio the stub received", flush=True)
+    check("the thinking sound and the filler word never make output levels", all(entry["line"]["at"] > first - 45 for entry in outputs))
+
+    filler = ui.of("voice_filler", begin)
+    check("one filler event per run", len(filler) == 1)
+    event = filler[0]["line"]
+    text, _ = outcome(record)
+    seconds = dict(FILLERS)[text]
+    check("the event carries the run, the phrase's duration and one level per 32 ms block", event["run"] == run_id and event["until"] - event["at"] == int(seconds * 1000) and len(event["levels"]) == math.ceil(seconds * RATE / 512) and all(level > 230 for level in event["levels"]))
+    start, end = span_of_tone(panel.files, FILLER_TONE)
+    check("at is when the phrase's first sample is heard", abs(event["at"] - start) <= 45)
+    check("until is when its last sample is heard", abs(event["until"] - end) <= 45)
+    print(f"filler at {event['at'] - start:+.1f} ms, until {event['until'] - end:+.1f} ms against the audio the stub received", flush=True)
+    lead = event["at"] - milliseconds(filler[0])
+    prelude = record["prelude"]
+    delivery = (filler[0]["t"] * 1e6 - prelude["filler_committed_us"]) / 1000
+    sent = (filler[0]["t"] * 1e6 - prelude["filler_event_us"]) / 1000
+    print(f"filler committed to the line on the client socket {delivery:.1f} ms (agent push to client {sent:.1f} ms), event leads at by {lead:.1f} ms, stamped lead {prelude['filler_lead_us'] / 1000:.1f} ms", flush=True)
+    check("the event is delivered within 25 ms of the commit", 0 <= delivery <= 25)
+    check("the event leads the first sample by about 80 ms", 60 <= lead <= 100 and 70 <= prelude["filler_lead_us"] / 1000 <= 85)
+    check("the agent's stamp at the write agrees with the one in the event", abs(prelude["filler_heard_us"] / 1000 - event["at"]) <= 15)
+    check("the event comes in phase thinking", event["at"] < milliseconds(speaking) + 50 and filler[0]["t"] > thinking["t"])
+
+    ui.send({"type": "voice_levels", "on": False})
+    await asyncio.sleep(0.3)
+    begin = time.monotonic()
+    await panel.run(LOCAL)
+    check("voice_levels off stops the level lines, the words still come", not ui.of("voice_level", begin) and len(ui.of("voice_heard", begin)) == 1)
+
+    ui.send({"type": "voice_levels", "on": True})
+    await asyncio.sleep(0.3)
+    begin = time.monotonic()
+
+    async def answer_in_the_window():
+        entry = await ui.wait("voice_filler", since=begin)
+        check("the filler event arrives before the answer", entry is not None)
+
+    _, record, filler_windows, answered = await panel.run(0, until=answer_in_the_window)
+    arrived = ui.of("voice_filler", begin)
+    check("an answer inside the lead window wins: no phrase is heard", len(arrived) == 1 and filler_windows == 0 and answered > 10)
+    check("and the run says why", outcome(record) == (None, "blocked") and record["prelude"]["filler_cut"] is False and record["prelude"]["ended"] == "answer")
+    speaking = [entry for entry in ui.of("voice", begin) if entry["line"]["phase"] == "speaking"]
+    check("the phase goes to speaking at the answer", len(speaking) == 1 and speaking[0]["t"] > arrived[0]["t"])
+    print(f"answer inside the window: speaking {1000 * (speaking[0]['t'] - arrived[0]['t']):.1f} ms after the event", flush=True)
+
+    panel.api.switch_command(panel.entities["thinking_sound"].key, False)
+    await asyncio.sleep(0.3)
+    begin = time.monotonic()
+    _, record, _, answered = await panel.run(LOCAL)
+    plain = [entry for entry in ui.of("voice_level", begin) if entry["line"]["out"] is not None]
+    first, _ = span_of_tone(panel.files, ANSWER_TONE)
+    check("the plain answer stream, without the thinking sound, makes output levels too", answered > 10 and 17 <= len(plain) <= 19 and "prelude" not in record)
+    check("stamped from the measured queue as well", abs(plain[0]["line"]["at"] - first) <= 45)
+    print(f"plain stream first out stamp {plain[0]['line']['at'] - first:+.1f} ms against the audio the stub received", flush=True)
+    panel.api.switch_command(panel.entities["thinking_sound"].key, True)
+    await asyncio.sleep(0.3)
+
+    await ui.stop()
+
+
 async def unkeyed(panel):
     audio = base64.b64encode(tone(FILLER_TONE, 0.5)).decode()
     calls = {
@@ -232,7 +436,7 @@ async def unkeyed(panel):
 async def main():
     panel = Panel()
     await panel.connect()
-    await {"pushed": pushed, "restarted": restarted, "unkeyed": unkeyed}[sys.argv[1]](panel)
+    await {"pushed": pushed, "restarted": restarted, "events": events, "unkeyed": unkeyed}[sys.argv[1]](panel)
     await panel.api.disconnect()
     print(f"{len(failed)} failed")
     sys.exit(1 if failed else 0)
