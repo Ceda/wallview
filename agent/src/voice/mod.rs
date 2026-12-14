@@ -180,7 +180,6 @@ struct Settings {
     sound_set: SoundSet,
     thinking_sound: bool,
     filler_words: bool,
-    reduce_motion: bool,
 }
 
 impl Default for Settings {
@@ -199,7 +198,6 @@ impl Default for Settings {
             sound_set: SoundSet::DEFAULT,
             thinking_sound: true,
             filler_words: true,
-            reduce_motion: false,
         }
     }
 }
@@ -256,7 +254,6 @@ fn parse_settings(text: &str) -> Settings {
             "sound-set" => settings.sound_set = SoundSet::parse(value.trim()).unwrap_or(SoundSet::DEFAULT),
             "thinking-sound" => settings.thinking_sound = value.trim() != "off",
             "filler-words" => settings.filler_words = value.trim() != "off",
-            "reduce-motion" => settings.reduce_motion = value.trim() == "on",
             _ => {}
         }
     }
@@ -271,7 +268,7 @@ fn parse_settings(text: &str) -> Settings {
 
 fn format_settings(settings: &Settings) -> String {
     format!(
-        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\nsound-set={}\nthinking-sound={}\nfiller-words={}\nreduce-motion={}\n",
+        "version={}\nmode={}\ngain={}\nwake-sound={}\nvolume={}\nspeaker-tuning={}\necho-cancellation={}\nfollow-up={}\nwake-words={}\nwake-word-mode={}\nwake-sensitivity={}\nsound-set={}\nthinking-sound={}\nfiller-words={}\n",
         SETTINGS_VERSION,
         settings.mode.key(),
         settings.gain,
@@ -285,8 +282,7 @@ fn format_settings(settings: &Settings) -> String {
         settings.wake_sensitivity.key(),
         settings.sound_set.as_str(),
         if settings.thinking_sound { "on" } else { "off" },
-        if settings.filler_words { "on" } else { "off" },
-        if settings.reduce_motion { "on" } else { "off" }
+        if settings.filler_words { "on" } else { "off" }
     )
 }
 
@@ -558,10 +554,6 @@ impl Voice {
         self.shared.settings.lock().unwrap().thinking_sound
     }
 
-    pub fn reduce_motion(&self) -> bool {
-        self.shared.settings.lock().unwrap().reduce_motion
-    }
-
     pub fn follow_up(&self) -> bool {
         self.shared.settings.lock().unwrap().follow_up
     }
@@ -799,10 +791,6 @@ impl Voice {
 
     pub fn set_wake_sound(&self, on: bool) {
         self.update(|settings| settings.wake_sound = on);
-    }
-
-    pub fn set_reduce_motion(&self, on: bool) {
-        self.update(|settings| settings.reduce_motion = on);
     }
 
     pub fn set_thinking_sound(&self, on: bool) {
@@ -1080,7 +1068,6 @@ mod tests {
                 sound_set: SoundSet::Classic,
                 thinking_sound: true,
                 filler_words: true,
-                reduce_motion: false,
             }
         );
         assert_eq!(parse_settings("mode=wake-word\ngain=12\n"), Settings { mode: Mode::WakeWord, gain: 12, wake_word_mode: Some(Mode::WakeWord), ..defaults.clone() });
@@ -1090,8 +1077,13 @@ mod tests {
         assert_eq!(parse_settings("thinking-sound=off\n"), Settings { thinking_sound: false, ..defaults.clone() });
         assert_eq!(parse_settings("thinking-sound=maybe\n"), defaults);
         assert_eq!(parse_settings("filler-words=off\n"), Settings { filler_words: false, ..defaults.clone() });
-        assert_eq!(parse_settings("reduce-motion=on\n"), Settings { reduce_motion: true, ..defaults.clone() });
-        assert_eq!(parse_settings("reduce-motion=maybe\n"), defaults);
+    }
+
+    #[test]
+    fn a_stored_reduce_motion_line_is_ignored() {
+        let settings = Settings { mode: Mode::Button, gain: 7, ..Settings::default() };
+        let stored = format!("{}reduce-motion=on\n", format_settings(&settings));
+        assert_eq!(parse_settings(&stored), settings);
     }
 
     #[test]
@@ -1112,7 +1104,7 @@ mod tests {
         for mode in Mode::ALL {
             for wake_word_mode in [Some(Mode::WakeWord), Some(Mode::PanelWakeWord)] {
                 let wake_words = vec!["hey_jarvis".into(), "okay_nabu".into()];
-                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very, sound_set: SoundSet::Glass, thinking_sound: false, filler_words: false, reduce_motion: true };
+                let settings = Settings { mode, gain: 7, wake_sound: false, volume: 40, speaker_tuning: false, echo_cancellation: None, follow_up: true, wake_words, wake_word_mode, wake_sensitivity: Sensitivity::Very, sound_set: SoundSet::Glass, thinking_sound: false, filler_words: false };
                 assert_eq!(parse_settings(&format_settings(&settings)), settings);
             }
         }
