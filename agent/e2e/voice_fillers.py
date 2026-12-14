@@ -88,9 +88,14 @@ STARTED = []
 
 
 class Ui:
-    def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None, probe=None, stop_with_confirm=False):
-        self.stop_with_confirm = stop_with_confirm
+    def __init__(self, as_ui, confirm=None, limit=None, stale=False, wake=None, wake_offset=0, stop_after_outcome=None, probe=None, stop_with_confirm=False):
         self.as_ui = as_ui
+        self.wake = wake
+        self.wake_offset = wake_offset
+        self.wake_shown = []
+        self.badges = []
+        self.microphone = None
+        self.stop_with_confirm = stop_with_confirm
         self.probe = probe
         self.marks = []
         self.stop_after_outcome = stop_after_outcome
@@ -120,6 +125,11 @@ class Ui:
                 self.ended.add(line["run"])
             if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
                 self.previous_ids.append(line)
+            if line["type"] == "voice":
+                if self.wake is not None and line["microphone"] == "wake" and line["badge"] not in self.badges:
+                    self.badges.append(line["badge"])
+                    asyncio.get_running_loop().call_later(self.wake, self.answer_wake, line["badge"] + self.wake_offset)
+                self.microphone = line["microphone"]
             if self.stop_with_confirm and line["type"] == "voice" and line["microphone"] == "speech" and line["follow_up"] and line["run"] not in self.answered:
                 self.answered.add(line["run"])
                 self.send({"type": "voice_stop", "run": line["outcome"]["run"]})
@@ -133,6 +143,10 @@ class Ui:
             if wanted and line["run"] not in self.answered and (self.limit is None or len(self.answered) < self.limit):
                 self.answered.add(line["run"])
                 asyncio.get_running_loop().call_later(self.confirm, self.answer, line["run"] - 1 if self.stale else line["run"])
+
+    def answer_wake(self, badge):
+        self.wake_shown.append(time.monotonic())
+        self.send({"type": "voice_shown", "run": None, "microphone": "wake", "badge": badge})
 
     def answer(self, run):
         self.shown_at.append((run, time.monotonic()))
@@ -247,6 +261,7 @@ class Panel:
         self.actions = []
         self.files = []
         self.ui = None
+        self.states = {}
         self.finished = []
 
     async def connect(self):
@@ -255,6 +270,7 @@ class Panel:
         self.entities = {entity.object_id: entity for entity in entities}
         self.services = {service.name: service for service in services}
         self.api.subscribe_home_assistant_states_and_services(lambda state: None, self.actions.append, lambda entity, attribute: None)
+        self.api.subscribe_states(lambda state: self.states.__setitem__(state.key, getattr(state, "state", None)))
         self.api.subscribe_voice_assistant(handle_start=self.started, handle_stop=self.stopped, handle_audio=self.heard, handle_announcement_finished=self.announced)
         await asyncio.sleep(0.5)
 
@@ -715,6 +731,186 @@ async def gate(panel):
     check("the voice line never shows speech with the previous run's id", all(not ui.previous_ids for ui in STARTED))
 
 
+NEEDS_SCREEN = "Wake word in Home Assistant needs the panel's screen"
+PAUSED = "Wake word paused while the display is off"
+LISTENING = "Listening for the wake word"
+WAKE_MODE = "Wake word in Home Assistant"
+
+
+def set_power(value):
+    with open(f"{BACKLIGHT}/bl_power", "w") as file:
+        file.write(f"{value}\n")
+
+
+def loud(panel, since):
+    return [entry for entry in panel.chunk_log if entry[0] >= since and entry[2]]
+
+
+def silent(panel, since):
+    return [entry for entry in panel.chunk_log if entry[0] >= since and not entry[2]]
+
+
+async def wake_mode(panel):
+    mode = panel.entities["voice_assistant"].key
+
+    def status():
+        return panel.states.get(panel.entities["voice_status"].key)
+
+    async def drain():
+        while not panel.starts.empty():
+            panel.starts.get_nowait()
+
+    async def wake_run():
+        flags = await asyncio.wait_for(panel.starts.get(), 10)
+        panel.api.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_START, {})
+        return flags
+
+    def stops_since(moment):
+        return [stopped - moment for stopped in panel.stop_times if stopped > moment]
+
+    observer = await Ui(False).start()
+    await drain()
+    panel.chunk_log = []
+    began = time.monotonic()
+    panel.api.select_command(mode, WAKE_MODE)
+    flags = await wake_run()
+    await asyncio.sleep(3.5)
+    stops = stops_since(began)
+    lines = observer.of("voice", began)
+    wake_lines = [entry for entry in lines if entry["line"]["microphone"] == "wake"]
+    check("without a UI the mode starts a wake word run and waits for the badge", flags == 2 and len(wake_lines) >= 1)
+    check("not one captured block reaches Home Assistant before a confirmation", len(panel.chunk_log) > 0 and not loud(panel, began))
+    check("the stream stops 2 s after the mode started", len(stops) == 1 and 1.8 <= stops[0] <= 3.0)
+    check("the voice line says wake only while it streams", wake_lines and lines[-1]["line"]["microphone"] is None and wake_lines[-1]["t"] - began <= stops[0] + 0.3)
+    check("Voice status says the mode needs the panel's screen", status() == NEEDS_SCREEN)
+    await asyncio.sleep(2.5)
+    check("it does not start again by itself", panel.starts.empty())
+
+    ui = await Ui(True, wake=0.4).start()
+    panel.chunk_log = []
+    ui.send({"type": "screen", "name": "dashboard"})
+    connected = time.monotonic()
+    flags = await wake_run()
+    await asyncio.sleep(1.5)
+    check("a new UI connection starts the wake word run again", flags == 2 and ui.wake_shown)
+    check("the voice line carries the id of the wake period while it says wake", all((entry["line"]["badge"] is not None) == (entry["line"]["microphone"] == "wake") for entry in observer.of("voice")))
+    shown = ui.wake_shown[0]
+    check("the UI answered to the line that said wake", ui.of("voice", connected) and ui.of("voice", connected)[0]["line"]["microphone"] == "wake")
+    check("blocks before the confirmation are zeros", len(silent(panel, connected)) > 0 and all(entry[0] > shown for entry in loud(panel, connected)))
+    check("captured audio flows after the confirmation", len(loud(panel, shown)) > 10)
+    check("Voice status says it listens", status() == LISTENING)
+    await asyncio.sleep(2.0)
+    check("the stream goes on with no further confirmation", not stops_since(connected))
+
+    dark = time.monotonic()
+    set_power(4)
+    await asyncio.sleep(1.0)
+    stops = stops_since(dark)
+    check("a dark display stops the stream", len(stops) == 1 and stops[0] < 0.8)
+    check("no captured block follows it", not loud(panel, dark + 0.08))
+    check("Voice status says why", status() == PAUSED)
+    check("the voice line stops saying wake", observer.of("voice", dark)[-1]["line"]["microphone"] is None)
+    await drain()
+
+    ui.wake = 0.5
+    answered = len(ui.wake_shown)
+    old_badge = ui.badges[-1]
+    lit = time.monotonic()
+    set_power(0)
+    panel.chunk_log = []
+    flags = await wake_run()
+    await asyncio.sleep(1.5)
+    check("the display coming on starts a wake word run", flags == 2 and len(ui.wake_shown) > answered)
+    again = ui.wake_shown[answered]
+    check("the new period has a larger id than the old one", ui.badges == sorted(set(ui.badges)) and ui.badges[-1] > old_badge)
+    check("the earlier confirmation does not count, blocks are zeros until a new one", len(silent(panel, lit)) > 5 and all(entry[0] > again for entry in loud(panel, lit)) and len(loud(panel, again)) > 10)
+    check("Voice status says it listens again", status() == LISTENING)
+
+    closed = time.monotonic()
+    await ui.stop()
+    await asyncio.sleep(1.0)
+    stops = stops_since(closed)
+    check("the close of the UI's connection stops the stream", len(stops) == 1 and stops[0] < 0.8 and not loud(panel, closed + 0.08))
+    check("and Voice status says the mode needs the screen", status() == NEEDS_SCREEN)
+    await drain()
+
+    late = await Ui(True, wake=2.6).start()
+    late.send({"type": "screen", "name": "dashboard"})
+    arrived = time.monotonic()
+    panel.chunk_log = []
+    await wake_run()
+    await asyncio.sleep(3.5)
+    stops = stops_since(arrived)
+    check("a confirmation after 2 s is too late", late.wake_shown and len(stops) == 1 and 1.8 <= stops[0] <= 3.0)
+    check("it lets no captured block through", not loud(panel, arrived))
+    check("and the status says the mode needs the screen", status() == NEEDS_SCREEN)
+    await late.stop()
+    await drain()
+
+    other = await Ui(True, wake=0.1, wake_offset=-1).start()
+    panel.chunk_log = []
+    other.send({"type": "screen", "name": "dashboard"})
+    arrived = time.monotonic()
+    await wake_run()
+    await asyncio.sleep(3.5)
+    stops = stops_since(arrived)
+    check("a confirmation with another period's id never counts", other.wake_shown and len(stops) == 1 and not loud(panel, arrived))
+    check("and the status says the mode needs the screen", status() == NEEDS_SCREEN)
+    await other.stop()
+    await drain()
+
+    delay = panel.entities["screensaver_delay"].key
+    screen = panel.entities["screen"].key
+    panel.api.number_command(delay, 30)
+    clock = await Ui(True, wake=0.2).start()
+    clock.send({"type": "screen", "name": "dashboard"})
+    await wake_run()
+    deadline = time.monotonic() + 45
+    while panel.states.get(screen) != "screensaver" and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    clock.send({"type": "screen", "name": "screensaver"})
+    await asyncio.sleep(1.5)
+    over_clock = time.monotonic()
+    await asyncio.sleep(0.5)
+    with open(f"{BACKLIGHT}/bl_power") as file:
+        power = file.read().strip()
+    check("the badge is confirmed over the lit Clock screensaver", panel.states.get(screen) == "screensaver" and power == "0" and status() == LISTENING and len(loud(panel, over_clock)) > 5)
+    clock.wake = None
+    woken = time.monotonic()
+    clock.send({"type": "wake"})
+    clock.send({"type": "screen", "name": "dashboard"})
+    await asyncio.sleep(3.5)
+    stops = stops_since(woken)
+    check("the confirmation over the Clock does not carry over to the dashboard", not loud(panel, woken + 0.08) and len(silent(panel, woken)) > 5)
+    check("the stream stops 2 s after the display left the Clock", len(stops) == 1 and 1.8 <= stops[0] <= 2.3)
+    check("and Voice status says the mode needs the screen again", status() == NEEDS_SCREEN)
+    panel.api.number_command(delay, 120)
+    await clock.stop()
+    await drain()
+
+    shown = await Ui(True, wake=0.2).start()
+    shown.send({"type": "screen", "name": "setup"})
+    root = await Ui(False).start()
+    root.send({"type": "screen", "name": "setup"})
+    panel.chunk_log = []
+    began = time.monotonic()
+    await wake_run()
+    await asyncio.sleep(1.5)
+    check("the badge is confirmed on the UI's screen", status() == LISTENING and len(loud(panel, began)) > 5)
+    shown.wake = None
+    left = time.monotonic()
+    shown.send({"type": "screen", "name": "dashboard"})
+    await asyncio.sleep(3.5)
+    stops = stops_since(left)
+    check("another client's screen does not keep the UI's confirmation alive", not loud(panel, left + 0.08) and len(silent(panel, left)) > 5 and len(stops) == 1 and 1.8 <= stops[0] <= 2.3)
+    await root.stop()
+    await shown.stop()
+    await observer.stop()
+    panel.api.select_command(mode, "Button only")
+    await asyncio.sleep(0.3)
+    await drain()
+
+
 def long_wav():
     path = f"{STUBS}/message.wav"
     with wave.open(path, "wb") as file:
@@ -1012,7 +1208,7 @@ async def main():
     await panel.connect()
     phase = sys.argv[1]
     ui = await Ui(True, confirm=0.0).start() if phase in ("pushed", "restarted", "unkeyed") else None
-    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "stop": stop, "sleep_return": sleep_return, "unkeyed": unkeyed}[phase](panel)
+    await {"pushed": pushed, "restarted": restarted, "events": events, "gate": gate, "wake": wake_mode, "stop": stop, "sleep_return": sleep_return, "unkeyed": unkeyed}[phase](panel)
     if ui:
         await ui.stop()
     await panel.api.disconnect()

@@ -7,7 +7,7 @@ use super::facts::Microphone;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Levels(bool),
-    Shown { run: Option<u64>, microphone: Microphone },
+    Shown { run: Option<u64>, microphone: Microphone, badge: Option<u64> },
     Stop(u64),
     Screen(bool),
 }
@@ -25,7 +25,12 @@ impl Command {
             "voice_shown" => {
                 let microphone = Microphone::from_key(message.get("microphone")?.as_str()?)?;
                 let run = message.get("run").and_then(Value::as_u64);
-                (run.is_some() == (microphone == Microphone::Speech)).then_some(Command::Shown { run, microphone })
+                let badge = message.get("badge").and_then(Value::as_u64);
+                let fits = match microphone {
+                    Microphone::Speech => run.is_some() && badge.is_none(),
+                    Microphone::Wake => run.is_none() && badge.is_some(),
+                };
+                fits.then_some(Command::Shown { run, microphone, badge })
             }
             "voice_stop" => Some(Command::Stop(message.get("run")?.as_u64()?)),
             _ => None,
@@ -42,9 +47,12 @@ pub struct Ui {
     pub(super) connection: Option<u64>,
     pub(super) levels: bool,
     pub(super) screen: bool,
+    pub(super) screens: u64,
     pub(super) left: u64,
-    shown: Option<(Option<u64>, Microphone)>,
+    shown: Option<(Option<u64>, Microphone, Option<u64>)>,
     speech: Option<(u64, Instant)>,
+    wake: Option<(Instant, u64)>,
+    connected: Option<Instant>,
     stops: Vec<(u64, Option<u64>)>,
 }
 
@@ -60,23 +68,36 @@ impl Ui {
         self.speech.filter(|(shown, _)| *shown == run && !held_by_stop).map(|(_, at)| at)
     }
 
+    pub fn wake_confirmed(&self) -> Option<(Instant, u64)> {
+        self.wake
+    }
+
+    pub fn connected_at(&self) -> Option<Instant> {
+        self.connected
+    }
+
     pub fn apply(&mut self, input: Input) {
         match input {
             Input::Command(connection, command) => {
                 if self.connection != Some(connection) {
-                    *self = Ui { connection: Some(connection), left: self.left, ..Ui::default() };
+                    *self = Ui { connection: Some(connection), left: self.left, connected: Some(Instant::now()), ..Ui::default() };
                     crate::log_info!("voice: the panel UI is connection {connection}");
                 }
                 let before = (self.levels, self.screen, self.shown);
                 match command {
                     Command::Levels(on) => self.levels = on,
-                    Command::Shown { run, microphone } => {
-                        self.shown = Some((run, microphone));
-                        if let (Some(run), Microphone::Speech) = (run, microphone) {
-                            self.speech = Some((run, Instant::now()));
+                    Command::Shown { run, microphone, badge } => {
+                        self.shown = Some((run, microphone, badge));
+                        match (run, microphone, badge) {
+                            (Some(run), Microphone::Speech, _) => self.speech = Some((run, Instant::now())),
+                            (_, Microphone::Wake, Some(badge)) => self.wake = Some((Instant::now(), badge)),
+                            _ => {}
                         }
                     }
-                    Command::Screen(voice) => self.screen = voice,
+                    Command::Screen(voice) => {
+                        self.screen = voice;
+                        self.screens += 1;
+                    }
                     Command::Stop(run) => {
                         crate::log_info!("voice: the panel UI asked to stop run {run}");
                         if self.stops.iter().all(|(stopped, _)| *stopped != run) && self.stops.len() < STOPS_KEPT {
@@ -102,6 +123,17 @@ impl Ui {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_screen_report_of_the_ui_counts_also_one_that_leads_back() {
+        let mut ui = Ui::default();
+        for voice in [true, false, true] {
+            ui.apply(Input::Command(3, Command::Screen(voice)));
+        }
+        assert_eq!(ui.screens, 3);
+        ui.apply(Input::Command(3, Command::Levels(true)));
+        assert_eq!(ui.screens, 3);
+    }
 
     #[test]
     fn the_ui_state_follows_commands_and_the_close_of_its_connection() {
@@ -134,10 +166,10 @@ mod tests {
     #[test]
     fn a_stop_remembers_which_run_the_ui_had_confirmed_when_it_arrived() {
         let mut ui = Ui::default();
-        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech, badge: None }));
         ui.apply(Input::Command(3, Command::Stop(6)));
         assert!(ui.confirmed(6).is_some());
-        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech, badge: None }));
         assert!(ui.confirmed(7).is_none());
         assert_eq!(ui.take_stops(), vec![(6, Some(6))]);
         assert!(ui.confirmed(7).is_some());
@@ -159,11 +191,11 @@ mod tests {
         assert_eq!(Command::parse(&json!({"type": "voice_levels", "on": true})), Some(Command::Levels(true)));
         assert_eq!(
             Command::parse(&json!({"type": "voice_shown", "run": 12, "microphone": "speech"})),
-            Some(Command::Shown { run: Some(12), microphone: Microphone::Speech })
+            Some(Command::Shown { run: Some(12), microphone: Microphone::Speech, badge: None })
         );
         assert_eq!(
-            Command::parse(&json!({"type": "voice_shown", "run": null, "microphone": "wake"})),
-            Some(Command::Shown { run: None, microphone: Microphone::Wake })
+            Command::parse(&json!({"type": "voice_shown", "run": null, "microphone": "wake", "badge": 7})),
+            Some(Command::Shown { run: None, microphone: Microphone::Wake, badge: Some(7) })
         );
         assert_eq!(Command::parse(&json!({"type": "voice_stop", "run": 12})), Some(Command::Stop(12)));
     }
@@ -191,6 +223,10 @@ mod tests {
             json!({"type": "voice_levels", "on": "yes"}),
             json!({"type": "voice_shown", "microphone": "speech"}),
             json!({"type": "voice_shown", "run": 1, "microphone": "wake"}),
+            json!({"type": "voice_shown", "run": null, "microphone": "wake"}),
+            json!({"type": "voice_shown", "run": 1, "microphone": "wake", "badge": 3}),
+            json!({"type": "voice_shown", "run": null, "microphone": "wake", "badge": -3}),
+            json!({"type": "voice_shown", "run": 1, "microphone": "speech", "badge": 3}),
             json!({"type": "voice_shown", "run": 1, "microphone": "loud"}),
             json!({"type": "voice_stop"}),
             json!({"type": "voice_stop", "run": -1}),
@@ -205,8 +241,8 @@ mod tests {
     fn follows_the_connection_that_spoke_last_and_forgets_it_when_it_closes() {
         let mut ui = Ui::default();
         ui.apply(Input::Command(4, Command::Levels(true)));
-        ui.apply(Input::Command(4, Command::Shown { run: Some(2), microphone: Microphone::Speech }));
-        assert_eq!((ui.connection, ui.levels, ui.shown), (Some(4), true, Some((Some(2), Microphone::Speech))));
+        ui.apply(Input::Command(4, Command::Shown { run: Some(2), microphone: Microphone::Speech, badge: None }));
+        assert_eq!((ui.connection, ui.levels, ui.shown), (Some(4), true, Some((Some(2), Microphone::Speech, None))));
         ui.apply(Input::Closed(3));
         assert_eq!(ui.connection, Some(4));
         ui.apply(Input::Command(5, Command::Levels(false)));
@@ -222,11 +258,13 @@ mod tests {
         let mut ui = Ui::default();
         assert!(ui.confirmed(7).is_none());
         let before = Instant::now();
-        ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech, badge: None }));
         let at = ui.confirmed(7).unwrap();
         assert!(at >= before && ui.confirmed(8).is_none());
         assert_eq!(ui.left, 0);
-        ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake }));
+        assert!(ui.wake_confirmed().is_none());
+        ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake, badge: Some(7) }));
+        assert_eq!(ui.wake_confirmed().map(|(_, badge)| badge), Some(7));
         assert_eq!(ui.confirmed(7), Some(at));
         ui.apply(Input::Closed(9));
         assert_eq!(ui.confirmed(7), Some(at));
@@ -236,5 +274,21 @@ mod tests {
         ui.apply(Input::Command(6, Command::Levels(true)));
         ui.apply(Input::Closed(6));
         assert_eq!(ui.left, 2);
+    }
+
+    #[test]
+    fn the_wake_confirmation_and_the_connection_time_go_with_their_connection() {
+        let mut ui = Ui::default();
+        assert!(ui.connected_at().is_none() && ui.wake_confirmed().is_none());
+        ui.apply(Input::Command(4, Command::Screen(false)));
+        let connected = ui.connected_at().unwrap();
+        ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake, badge: Some(7) }));
+        assert_eq!(ui.connected_at(), Some(connected));
+        assert!(ui.wake_confirmed().unwrap().0 >= connected);
+        ui.apply(Input::Command(5, Command::Levels(true)));
+        assert!(ui.connected_at().unwrap() >= connected && ui.wake_confirmed().is_none());
+        ui.apply(Input::Command(5, Command::Shown { run: None, microphone: Microphone::Wake, badge: Some(7) }));
+        ui.apply(Input::Closed(5));
+        assert!(ui.connected_at().is_none() && ui.wake_confirmed().is_none());
     }
 }

@@ -852,7 +852,7 @@ pub fn run(device: Device) {
     loop {
         let now = Instant::now();
         if clock_known.is_none_or(|(checked_at, _)| now.duration_since(checked_at) >= CLOCK_CHECK) {
-            clock_known = Some((now, clock::source().is_some() && clock::zone().is_some()));
+            clock_known = Some((now, clock::known()));
             device.screensaver.store_if_unsaved();
         }
         let known = clock_known.is_some_and(|(_, known)| known);

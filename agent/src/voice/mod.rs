@@ -1,5 +1,6 @@
 mod aec;
 mod announce;
+mod badge;
 pub(crate) mod audio;
 pub mod commands;
 mod custom;
@@ -73,6 +74,8 @@ pub const STATUS_CONVERSATION: &str = "In conversation";
 pub const STATUS_NO_WAKE_WORD: &str = "Wake word not working in Home Assistant";
 pub const STATUS_WAKE_WORD: &str = "Listening for the wake word";
 pub const STATUS_NO_PANEL_WAKE_WORD: &str = "No wake word chosen on the panel";
+pub const STATUS_NO_SCREEN: &str = "Wake word in Home Assistant needs the panel's screen";
+pub const STATUS_DISPLAY_OFF: &str = "Wake word paused while the display is off";
 pub const STATUS_BUTTON: &str = "Waiting for the Listen button";
 pub const STATUS_MUTED: &str = "Microphone off";
 pub const STATUS_MUTE_NOT_SAVED: &str = "Mute not saved";
@@ -435,6 +438,7 @@ impl Voice {
         self.shared.settings.lock().unwrap().mode
     }
 
+    #[cfg(test)]
     pub fn active_mode(&self) -> Mode {
         if self.muted() {
             Mode::Off
@@ -752,6 +756,11 @@ impl Voice {
     pub(crate) fn indicator(&self, run: u64) -> (Option<Instant>, u64) {
         let ui = self.shared.ui.lock().unwrap();
         (ui.confirmed(run), ui.left)
+    }
+
+    pub(crate) fn wake_badge(&self) -> (Option<(Instant, u64)>, Option<Instant>, u64, u64) {
+        let ui = self.shared.ui.lock().unwrap();
+        (ui.wake_confirmed(), ui.connected_at(), ui.left, ui.screens)
     }
 
     pub(crate) fn take_stops(&self) -> Vec<(u64, Option<u64>)> {

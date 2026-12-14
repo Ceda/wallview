@@ -158,6 +158,10 @@ pub fn source() -> Option<&'static str> {
     }
 }
 
+pub fn known() -> bool {
+    source().is_some() && zone().is_some()
+}
+
 pub fn apply_home_assistant(response: &GetTimeResponse, round_trip: Duration) {
     if !Path::new(NTP_SYNCED).exists() {
         match boottime().and_then(|boottime| estimate_boot_epoch(response.epoch_seconds, round_trip, boottime)) {

@@ -99,6 +99,7 @@ pub struct Pipeline {
     mode: Option<Mode>,
     guard: Option<SpeechGuard>,
     announcing: bool,
+    wake_allowed: bool,
     stopped: bool,
 }
 
@@ -122,8 +123,13 @@ impl Pipeline {
             mode: None,
             guard: None,
             announcing: false,
+            wake_allowed: true,
             stopped: false,
         }
+    }
+
+    pub fn set_wake_allowed(&mut self, allowed: bool) {
+        self.wake_allowed = allowed;
     }
 
     pub fn set_follow_up(&mut self, now: Instant, on: bool) -> Vec<Action> {
@@ -271,7 +277,7 @@ impl Pipeline {
                 self.follow_up_run = true;
                 actions
             }
-            Phase::Idle if mode == Mode::WakeWord && now >= self.next_start => self.start(now, Stage::WakeWord),
+            Phase::Idle if mode == Mode::WakeWord && self.wake_allowed && now >= self.next_start => self.start(now, Stage::WakeWord),
             Phase::Idle => Vec::new(),
             Phase::Starting { stage, since } | Phase::Confirming { stage, since } if now.duration_since(since) >= START_TIMEOUT => {
                 if stage == Stage::WakeWord {
@@ -279,16 +285,16 @@ impl Pipeline {
                 }
                 self.abort(now, stage)
             }
+            Phase::Starting { stage: Stage::WakeWord, .. } | Phase::Confirming { stage: Stage::WakeWord, .. } | Phase::Streaming { stage: Stage::WakeWord, .. }
+                if mode != Mode::WakeWord || !self.wake_allowed =>
+            {
+                self.phase = Phase::Idle;
+                vec![self.stop_run()]
+            }
             Phase::Streaming { stage: Stage::WakeWord, since } if (self.failures > 0 || self.failed_runs > 0) && now.duration_since(since) >= HEALTHY_STREAM => {
                 self.failures = 0;
                 self.failed_runs = 0;
                 Vec::new()
-            }
-            Phase::Starting { stage: Stage::WakeWord, .. } | Phase::Confirming { stage: Stage::WakeWord, .. } | Phase::Streaming { stage: Stage::WakeWord, .. }
-                if mode != Mode::WakeWord =>
-            {
-                self.phase = Phase::Idle;
-                vec![self.stop_run()]
             }
             Phase::Streaming { stage: Stage::Speech, .. } if self.guard.is_some_and(|guard| guard.deadline_passed(now)) => {
                 if let Some(guard) = &mut self.guard {
@@ -398,7 +404,8 @@ impl Pipeline {
 
     pub fn wake_word(&mut self, now: Instant, mode: Mode) -> Vec<Action> {
         self.follow_mode(now, mode);
-        if mode != Mode::PanelWakeWord || !self.ready_for_wake_word() {
+        let panel_listens = mode == Mode::PanelWakeWord || (mode == Mode::WakeWord && !self.wake_allowed);
+        if !panel_listens || !self.ready_for_wake_word() {
             return Vec::new();
         }
         self.conversation_id.clear();
@@ -726,6 +733,64 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_run_starts_and_stays_only_while_the_stream_is_allowed_and_the_mode_is_not_followed_anew() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_wake_allowed(false);
+        assert!(pipeline.tick(now, Mode::WakeWord).is_empty());
+        assert!(pipeline.ready_for_wake_word());
+        pipeline.set_wake_allowed(true);
+        assert_eq!(pipeline.tick(now, Mode::WakeWord), vec![wake_word_start()]);
+        started(&mut pipeline, now);
+        pipeline.set_wake_allowed(false);
+        assert_eq!(pipeline.tick(now, Mode::WakeWord), vec![Action::Stop]);
+        assert!(!pipeline.wants_microphone());
+    }
+
+    #[test]
+    fn a_panel_detection_is_accepted_in_the_home_assistant_mode_only_while_its_stream_is_not_allowed() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        assert!(pipeline.wake_word(now, Mode::WakeWord).is_empty());
+        pipeline.set_wake_allowed(false);
+        assert_eq!(pipeline.wake_word(now, Mode::WakeWord), vec![speech_start("")]);
+    }
+
+    #[test]
+    fn a_speech_run_and_its_follow_up_survive_the_stream_being_withdrawn() {
+        let now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.set_follow_up(now, true);
+        pipeline.tick(now, Mode::WakeWord);
+        started(&mut pipeline, now);
+        pipeline.event(now, Event::WakeWordEnd);
+        pipeline.set_wake_allowed(false);
+        assert!(pipeline.tick(now, Mode::WakeWord).is_empty());
+        assert_eq!(pipeline.streaming_stage(), Some("speech"));
+        pipeline.event(now, Event::SpeechEnd);
+        pipeline.event(now, Event::IntentEnd { conversation_id: "c".into(), continue_conversation: true });
+        pipeline.event(now, Event::RunEnd);
+        assert!(pipeline.tick(now + Duration::from_secs(1), Mode::WakeWord).iter().any(|action| *action == speech_start("c")));
+        assert!(pipeline.follow_up_run());
+    }
+
+    #[test]
+    fn a_broken_wake_word_engine_is_counted_across_withdrawn_and_restored_streams() {
+        let mut now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        for _ in 0..2 {
+            assert_eq!(pipeline.tick(now, Mode::WakeWord), vec![wake_word_start()]);
+            now += START_TIMEOUT;
+            pipeline.set_wake_allowed(false);
+            pipeline.tick(now, Mode::WakeWord);
+            now += Duration::from_secs(1);
+            pipeline.set_wake_allowed(true);
+            now += LONGEST_BACKOFF;
+        }
+        assert!(pipeline.wake_word_unavailable());
+    }
+
+    #[test]
     fn a_detection_while_a_listen_run_starts_is_dropped() {
         let now = Instant::now();
         let mut pipeline = Pipeline::new(now);
@@ -894,6 +959,20 @@ mod tests {
         assert!(pipeline.backoff() > NEXT_RUN);
         pipeline.tick(now + HEALTHY_STREAM, Mode::WakeWord);
         assert_eq!(pipeline.backoff(), NEXT_RUN);
+    }
+
+    #[test]
+    fn a_withdrawn_stream_stops_in_the_same_tick_even_when_it_has_just_proved_healthy() {
+        let mut now = Instant::now();
+        let mut pipeline = Pipeline::new(now);
+        pipeline.tick(now, Mode::WakeWord);
+        now += START_TIMEOUT;
+        pipeline.tick(now, Mode::WakeWord);
+        now += pipeline.backoff();
+        assert_eq!(pipeline.tick(now, Mode::WakeWord), vec![wake_word_start()]);
+        started(&mut pipeline, now);
+        pipeline.set_wake_allowed(false);
+        assert_eq!(pipeline.tick(now + HEALTHY_STREAM, Mode::WakeWord), vec![Action::Stop]);
     }
 
     #[test]
