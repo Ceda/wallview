@@ -702,7 +702,7 @@ impl Voice {
         (ui.confirmed(run), ui.left)
     }
 
-    pub(crate) fn wake_badge(&self) -> (Option<Instant>, Option<Instant>, u64) {
+    pub(crate) fn wake_badge(&self) -> (Option<(Instant, u64)>, Option<Instant>, u64) {
         let ui = self.shared.ui.lock().unwrap();
         (ui.wake_confirmed(), ui.connected_at(), ui.left)
     }

@@ -1,12 +1,21 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const WINDOW: Duration = Duration::from_secs(2);
+
+static NEXT_PERIOD: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Closed,
+    Late,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Inactive,
     Dark,
-    Unseen,
+    Unseen(Cause),
     Awaiting,
     Confirmed(Instant),
 }
@@ -21,17 +30,25 @@ impl Verdict {
 pub struct Observation {
     pub active: bool,
     pub lit: bool,
-    pub confirmed: Option<Instant>,
+    pub published: bool,
+    pub confirmed: Option<(Instant, u64)>,
     pub connected: Option<Instant>,
     pub left: u64,
 }
 
 #[derive(Debug)]
+struct Period {
+    id: u64,
+    started: Instant,
+    accepted: Option<Instant>,
+}
+
+#[derive(Debug)]
 struct Epoch {
-    lit_since: Instant,
     connected: Option<Instant>,
     left: u64,
-    accepted: Option<Instant>,
+    period: Option<Period>,
+    lost: Option<Cause>,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +57,10 @@ pub struct Badge {
 }
 
 impl Badge {
+    pub fn period(&self) -> Option<u64> {
+        self.epoch.as_ref().and_then(|epoch| epoch.period.as_ref()).map(|period| period.id)
+    }
+
     pub fn step(&mut self, now: Instant, observation: Observation) -> Verdict {
         if !observation.active {
             self.epoch = None;
@@ -49,26 +70,38 @@ impl Badge {
             self.epoch = None;
             return Verdict::Dark;
         }
-        let epoch = self.epoch.get_or_insert(Epoch { lit_since: now, connected: observation.connected, left: observation.left, accepted: None });
+        let epoch = self.epoch.get_or_insert(Epoch { connected: observation.connected, left: observation.left, period: None, lost: None });
         if epoch.connected != observation.connected {
             epoch.connected = observation.connected;
-            epoch.accepted = None;
+            epoch.period = None;
+            epoch.lost = None;
             if observation.connected.is_some() {
                 epoch.left = observation.left;
             }
         }
-        let deadline = epoch.lit_since.max(observation.connected.unwrap_or(epoch.lit_since)) + WINDOW;
-        if epoch.accepted.is_none() {
-            epoch.accepted = observation.confirmed.filter(|at| *at >= epoch.lit_since && *at <= deadline);
+        if observation.connected.is_none() && observation.left > epoch.left {
+            epoch.period = None;
+            epoch.lost = Some(Cause::Closed);
         }
-        if let Some(at) = epoch.accepted {
+        if let Some(cause) = epoch.lost {
+            return Verdict::Unseen(cause);
+        }
+        if !observation.published {
+            epoch.period = None;
+            return Verdict::Awaiting;
+        }
+        let period = epoch.period.get_or_insert_with(|| Period { id: NEXT_PERIOD.fetch_add(1, Ordering::SeqCst), started: now, accepted: None });
+        if period.accepted.is_none() {
+            period.accepted = observation.confirmed.filter(|(at, id)| *id == period.id && *at <= period.started + WINDOW).map(|(at, _)| at);
+        }
+        if let Some(at) = period.accepted {
             Verdict::Confirmed(at)
-        } else if observation.connected.is_none() && observation.left > epoch.left {
-            Verdict::Unseen
-        } else if now < deadline {
+        } else if now < period.started + WINDOW {
             Verdict::Awaiting
         } else {
-            Verdict::Unseen
+            epoch.period = None;
+            epoch.lost = Some(Cause::Late);
+            Verdict::Unseen(Cause::Late)
         }
     }
 }
@@ -81,96 +114,132 @@ mod tests {
         start + Duration::from_millis(millis)
     }
 
-    fn watching(confirmed: Option<Instant>, connected: Option<Instant>, left: u64) -> Observation {
-        Observation { active: true, lit: true, confirmed, connected, left }
+    fn watching(published: bool, confirmed: Option<(Instant, u64)>, connected: Option<Instant>, left: u64) -> Observation {
+        Observation { active: true, lit: true, published, confirmed, connected, left }
+    }
+
+    fn period(badge: &Badge) -> u64 {
+        badge.period().unwrap()
     }
 
     #[test]
-    fn nothing_streams_until_the_badge_is_confirmed_and_then_it_does() {
+    fn nothing_streams_for_real_until_the_period_is_confirmed_with_its_own_id() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let connected = Some(at(start, 0));
-        assert_eq!(badge.step(start, watching(None, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 1999), watching(None, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 100), watching(Some(at(start, 90)), connected, 0)), Verdict::Confirmed(at(start, 90)));
-        assert_eq!(badge.step(at(start, 5000), watching(Some(at(start, 90)), connected, 0)), Verdict::Confirmed(at(start, 90)));
+        assert_eq!(badge.step(start, watching(true, None, connected, 0)), Verdict::Awaiting);
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 1999), watching(true, None, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 100), watching(true, Some((at(start, 90), id + 1)), connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 1500), watching(true, Some((at(start, 90), id)), connected, 0)), Verdict::Confirmed(at(start, 90)));
+        assert_eq!(badge.step(at(start, 5000), watching(true, None, connected, 0)), Verdict::Confirmed(at(start, 90)));
     }
 
     #[test]
-    fn no_confirmation_within_two_seconds_means_no_stream_until_the_next_connection() {
+    fn the_window_starts_when_the_line_first_says_wake() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let connected = Some(at(start, 0));
-        badge.step(start, watching(None, connected, 0));
-        assert_eq!(badge.step(at(start, 2000), watching(None, connected, 0)), Verdict::Unseen);
-        assert_eq!(badge.step(at(start, 2500), watching(Some(at(start, 2400)), connected, 0)), Verdict::Unseen);
-        assert_eq!(badge.step(at(start, 9000), watching(None, None, 1)), Verdict::Unseen);
+        assert_eq!(badge.step(start, watching(false, None, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 9000), watching(false, None, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.period(), None);
+        assert_eq!(badge.step(at(start, 9100), watching(true, None, connected, 0)), Verdict::Awaiting);
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 11099), watching(true, None, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 11100), watching(true, None, connected, 0)), Verdict::Unseen(Cause::Late));
+        assert_eq!(badge.period(), None);
+        assert_eq!(badge.step(at(start, 11200), watching(true, Some((at(start, 11150), id)), connected, 0)), Verdict::Unseen(Cause::Late));
+    }
+
+    #[test]
+    fn a_late_confirmation_never_counts_and_the_next_connection_gets_a_new_window() {
+        let start = Instant::now();
+        let mut badge = Badge::default();
+        let connected = Some(at(start, 0));
+        badge.step(start, watching(true, None, connected, 0));
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 2000), watching(true, None, connected, 0)), Verdict::Unseen(Cause::Late));
+        assert_eq!(badge.step(at(start, 2500), watching(true, Some((at(start, 2400), id)), connected, 0)), Verdict::Unseen(Cause::Late));
+        assert_eq!(badge.step(at(start, 9000), watching(false, None, None, 1)), Verdict::Unseen(Cause::Closed));
         let next = Some(at(start, 9100));
-        assert_eq!(badge.step(at(start, 9100), watching(None, next, 1)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 9200), watching(Some(at(start, 9150)), next, 1)), Verdict::Confirmed(at(start, 9150)));
-        assert_eq!(badge.step(at(start, 11200), watching(None, next, 1)), Verdict::Confirmed(at(start, 9150)));
+        assert_eq!(badge.step(at(start, 9100), watching(true, None, next, 1)), Verdict::Awaiting);
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 9200), watching(true, Some((at(start, 9150), id)), next, 1)), Verdict::Confirmed(at(start, 9150)));
+        assert_eq!(badge.step(at(start, 11200), watching(true, None, next, 1)), Verdict::Confirmed(at(start, 9150)));
     }
 
     #[test]
-    fn a_ui_that_connects_late_gets_its_own_two_seconds() {
+    fn a_ui_that_connects_late_gets_its_own_window() {
         let start = Instant::now();
         let mut badge = Badge::default();
-        assert_eq!(badge.step(start, watching(None, None, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 2000), watching(None, None, 0)), Verdict::Unseen);
+        assert_eq!(badge.step(start, watching(true, None, None, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 2000), watching(true, None, None, 0)), Verdict::Unseen(Cause::Late));
         let connected = Some(at(start, 7000));
-        assert_eq!(badge.step(at(start, 7000), watching(None, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 8900), watching(Some(at(start, 8900)), connected, 0)), Verdict::Confirmed(at(start, 8900)));
+        assert_eq!(badge.step(at(start, 7000), watching(true, None, connected, 0)), Verdict::Awaiting);
+        let id = period(&badge);
+        assert_eq!(badge.step(at(start, 8900), watching(true, Some((at(start, 8900), id)), connected, 0)), Verdict::Confirmed(at(start, 8900)));
     }
 
     #[test]
-    fn the_close_of_the_connection_stops_the_stream_and_ends_the_wait() {
+    fn the_close_of_the_connection_stops_the_stream_and_names_its_cause() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let connected = Some(at(start, 0));
-        badge.step(start, watching(None, connected, 0));
-        assert!(badge.step(at(start, 100), watching(Some(at(start, 50)), connected, 0)).streams());
-        assert_eq!(badge.step(at(start, 200), watching(None, None, 1)), Verdict::Unseen);
-        assert_eq!(badge.step(at(start, 300), watching(None, None, 1)), Verdict::Unseen);
+        badge.step(start, watching(true, None, connected, 0));
+        let id = period(&badge);
+        assert!(badge.step(at(start, 100), watching(true, Some((at(start, 50), id)), connected, 0)).streams());
+        assert_eq!(badge.step(at(start, 200), watching(true, None, None, 1)), Verdict::Unseen(Cause::Closed));
+        assert_eq!(badge.period(), None);
+        assert_eq!(badge.step(at(start, 300), watching(false, None, None, 1)), Verdict::Unseen(Cause::Closed));
     }
 
     #[test]
-    fn a_dark_display_stops_the_stream_and_the_display_coming_on_needs_a_new_confirmation() {
+    fn a_dark_display_ends_the_period_and_a_new_one_needs_its_own_confirmation() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let connected = Some(at(start, 0));
-        badge.step(start, watching(None, connected, 0));
-        let before = Some(at(start, 50));
-        assert!(badge.step(at(start, 100), watching(before, connected, 0)).streams());
-        let dark = Observation { lit: false, ..watching(before, connected, 0) };
-        assert_eq!(badge.step(at(start, 5000), dark), Verdict::Dark);
-        assert_eq!(badge.step(at(start, 8000), watching(before, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 9000), watching(before, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 10001), watching(before, connected, 0)), Verdict::Unseen);
-        assert_eq!(badge.step(at(start, 10100), dark), Verdict::Dark);
-        assert_eq!(badge.step(at(start, 11000), watching(before, connected, 0)), Verdict::Awaiting);
-        let fresh = Some(at(start, 11100));
-        assert_eq!(badge.step(at(start, 11200), watching(fresh, connected, 0)), Verdict::Confirmed(at(start, 11100)));
+        badge.step(start, watching(true, None, connected, 0));
+        let before = period(&badge);
+        let answer = Some((at(start, 50), before));
+        assert!(badge.step(at(start, 100), watching(true, answer, connected, 0)).streams());
+        let dark = Observation { lit: false, ..watching(true, answer, connected, 0) };
+        assert_eq!(badge.step(at(start, 200), dark), Verdict::Dark);
+        assert_eq!(badge.period(), None);
+        assert_eq!(badge.step(at(start, 300), watching(true, answer, connected, 0)), Verdict::Awaiting);
+        assert_ne!(period(&badge), before);
+        assert_eq!(badge.step(at(start, 2299), watching(true, answer, connected, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 2300), watching(true, answer, connected, 0)), Verdict::Unseen(Cause::Late));
+        assert_eq!(badge.step(at(start, 2400), dark), Verdict::Dark);
+        assert_eq!(badge.step(at(start, 2500), watching(true, answer, connected, 0)), Verdict::Awaiting);
+        let fresh = Some((at(start, 2600), period(&badge)));
+        assert_eq!(badge.step(at(start, 2700), watching(true, fresh, connected, 0)), Verdict::Confirmed(at(start, 2600)));
     }
 
     #[test]
-    fn a_confirmation_from_before_the_mode_started_does_not_count() {
+    fn every_restart_of_the_stream_is_a_new_period_with_a_strictly_larger_id() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let connected = Some(at(start, 0));
-        let old = Some(at(start, 10));
-        assert_eq!(badge.step(at(start, 100), Observation { active: false, ..watching(old, connected, 0) }), Verdict::Inactive);
-        assert_eq!(badge.step(at(start, 5000), watching(old, connected, 0)), Verdict::Awaiting);
-        assert_eq!(badge.step(at(start, 7100), watching(old, connected, 0)), Verdict::Unseen);
+        let mut seen = Vec::new();
+        for round in 0..3 {
+            badge.step(at(start, round * 10), watching(true, None, connected, 0));
+            seen.push(period(&badge));
+            badge.step(at(start, round * 10 + 5), watching(false, None, connected, 0));
+            assert_eq!(badge.period(), None);
+        }
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
-    fn another_connection_forgets_the_confirmation() {
+    fn a_confirmation_of_the_old_period_does_not_count_for_the_new_one_after_a_new_connection_or_mode() {
         let start = Instant::now();
         let mut badge = Badge::default();
         let first = Some(at(start, 0));
-        badge.step(start, watching(None, first, 0));
-        assert!(badge.step(at(start, 100), watching(Some(at(start, 50)), first, 0)).streams());
+        badge.step(start, watching(true, None, first, 0));
+        let old = Some((at(start, 50), period(&badge)));
         let second = Some(at(start, 400));
-        assert_eq!(badge.step(at(start, 400), watching(None, second, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 400), watching(true, old, second, 0)), Verdict::Awaiting);
+        assert_eq!(badge.step(at(start, 410), Observation { active: false, ..watching(true, old, second, 0) }), Verdict::Inactive);
+        assert_eq!(badge.step(at(start, 500), watching(true, old, second, 0)), Verdict::Awaiting);
     }
 }
