@@ -53,11 +53,19 @@ pub struct Ui {
     speech: Option<(u64, Instant)>,
     wake: Option<(Instant, u64)>,
     connected: Option<Instant>,
+    stops: Vec<(u64, Option<u64>)>,
 }
 
+const STOPS_KEPT: usize = 8;
+
 impl Ui {
+    pub fn take_stops(&mut self) -> Vec<(u64, Option<u64>)> {
+        std::mem::take(&mut self.stops)
+    }
+
     pub fn confirmed(&self, run: u64) -> Option<Instant> {
-        self.speech.filter(|(shown, _)| *shown == run).map(|(_, at)| at)
+        let held_by_stop = self.stops.iter().any(|(_, confirmed)| *confirmed != Some(run));
+        self.speech.filter(|(shown, _)| *shown == run && !held_by_stop).map(|(_, at)| at)
     }
 
     pub fn wake_confirmed(&self) -> Option<(Instant, u64)> {
@@ -90,7 +98,13 @@ impl Ui {
                         self.screen = voice;
                         self.screens += 1;
                     }
-                    Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
+                    Command::Stop(run) => {
+                        crate::log_info!("voice: the panel UI asked to stop run {run}");
+                        if self.stops.iter().all(|(stopped, _)| *stopped != run) && self.stops.len() < STOPS_KEPT {
+                            let confirmed = self.speech.map(|(shown, _)| shown);
+                            self.stops.push((run, confirmed));
+                        }
+                    }
                 }
                 if (self.levels, self.screen, self.shown) != before {
                     crate::log_info!("voice: panel UI levels {}, voice screen {}, shown {:?}", self.levels, self.screen, self.shown);
@@ -133,6 +147,43 @@ mod tests {
         assert!(!ui.levels);
         ui.apply(Input::Closed(5));
         assert_eq!(ui.connection, None);
+    }
+
+    #[test]
+    fn stops_wait_once_per_run_until_the_voice_thread_takes_them() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(3, Command::Stop(8)));
+        assert_eq!(ui.take_stops(), vec![(7, None), (8, None)]);
+        assert!(ui.take_stops().is_empty());
+        for run in 0..20 {
+            ui.apply(Input::Command(3, Command::Stop(run)));
+        }
+        assert_eq!(ui.take_stops().len(), STOPS_KEPT);
+    }
+
+    #[test]
+    fn a_stop_remembers_which_run_the_ui_had_confirmed_when_it_arrived() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech }));
+        ui.apply(Input::Command(3, Command::Stop(6)));
+        assert!(ui.confirmed(6).is_some());
+        ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        assert!(ui.confirmed(7).is_none());
+        assert_eq!(ui.take_stops(), vec![(6, Some(6))]);
+        assert!(ui.confirmed(7).is_some());
+    }
+
+    #[test]
+    fn stops_of_a_connection_that_left_are_dropped() {
+        let mut ui = Ui::default();
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Closed(3));
+        assert!(ui.take_stops().is_empty());
+        ui.apply(Input::Command(3, Command::Stop(7)));
+        ui.apply(Input::Command(4, Command::Levels(true)));
+        assert!(ui.take_stops().is_empty());
     }
 
     #[test]
