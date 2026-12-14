@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use serde_json::Value;
 
 use super::facts::Microphone;
@@ -42,11 +44,12 @@ pub struct Ui {
     pub(super) screen: bool,
     pub(super) left: u64,
     shown: Option<(Option<u64>, Microphone)>,
+    speech: Option<(u64, Instant)>,
 }
 
 impl Ui {
-    pub fn confirmed(&self, run: u64) -> bool {
-        self.shown == Some((Some(run), Microphone::Speech))
+    pub fn confirmed(&self, run: u64) -> Option<Instant> {
+        self.speech.filter(|(shown, _)| *shown == run).map(|(_, at)| at)
     }
 
     pub fn apply(&mut self, input: Input) {
@@ -59,7 +62,12 @@ impl Ui {
                 let before = (self.levels, self.screen, self.shown);
                 match command {
                     Command::Levels(on) => self.levels = on,
-                    Command::Shown { run, microphone } => self.shown = Some((run, microphone)),
+                    Command::Shown { run, microphone } => {
+                        self.shown = Some((run, microphone));
+                        if let (Some(run), Microphone::Speech) = (run, microphone) {
+                            self.speech = Some((run, Instant::now()));
+                        }
+                    }
                     Command::Screen(voice) => self.screen = voice,
                     Command::Stop(run) => crate::log_info!("voice: the panel UI asked to stop run {run}"),
                 }
@@ -161,18 +169,18 @@ mod tests {
     #[test]
     fn a_confirmation_counts_for_its_own_run_and_speech_only_and_goes_with_its_connection() {
         let mut ui = Ui::default();
-        assert!(!ui.confirmed(7));
+        assert!(ui.confirmed(7).is_none());
+        let before = Instant::now();
         ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
-        assert!(ui.confirmed(7));
-        assert!(!ui.confirmed(8));
+        let at = ui.confirmed(7).unwrap();
+        assert!(at >= before && ui.confirmed(8).is_none());
         assert_eq!(ui.left, 0);
         ui.apply(Input::Command(4, Command::Shown { run: None, microphone: Microphone::Wake }));
-        assert!(!ui.confirmed(7));
-        ui.apply(Input::Command(4, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        assert_eq!(ui.confirmed(7), Some(at));
         ui.apply(Input::Closed(9));
-        assert!(ui.confirmed(7));
+        assert_eq!(ui.confirmed(7), Some(at));
         ui.apply(Input::Closed(4));
-        assert!(!ui.confirmed(7));
+        assert!(ui.confirmed(7).is_none());
         assert_eq!(ui.left, 1);
         ui.apply(Input::Command(6, Command::Levels(true)));
         ui.apply(Input::Closed(6));

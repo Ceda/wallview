@@ -134,8 +134,16 @@ impl Pipeline {
 
     pub fn end_follow_up_run(&mut self, now: Instant) -> Vec<Action> {
         self.continue_conversation = false;
+        if !self.follow_up_run {
+            return Vec::new();
+        }
+        self.end_listening_run(now)
+    }
+
+    pub fn end_listening_run(&mut self, now: Instant) -> Vec<Action> {
+        self.continue_conversation = false;
         let listening = matches!(self.phase, Phase::Starting { .. } | Phase::Confirming { .. } | Phase::Streaming { .. });
-        if !(self.follow_up_run && listening) {
+        if !listening {
             return Vec::new();
         }
         self.follow_up_run = false;

@@ -380,6 +380,7 @@ struct Worker {
     ended_by: Option<Finish>,
     gate: Gate,
     cue_skipped: bool,
+    cue_held: bool,
     run_signed: bool,
     display_held: bool,
 }
@@ -443,6 +444,7 @@ impl Worker {
             ended_by: None,
             gate: Gate::default(),
             cue_skipped: false,
+            cue_held: false,
             run_signed: false,
             display_held: false,
         }
@@ -475,7 +477,7 @@ impl Worker {
                 }
                 None => Vec::new(),
             };
-            self.report_facts();
+            self.report_facts(&actions);
             let mode = if muted { Mode::Off } else { self.device.voice.mode() };
             let follow_up_stopped = self.pipeline.set_follow_up(now, self.device.voice.follow_up() && !self.run_signed);
             if !follow_up_stopped.is_empty() && self.run.is_some() {
@@ -517,7 +519,7 @@ impl Worker {
                 self.ended_by.get_or_insert(finish);
             }
             actions.extend(self.pipeline.tick(now, mode));
-            self.report_facts();
+            self.report_facts(&actions);
             actions.extend(self.feed_announcement(now));
             actions.extend(self.watch_playback(now));
             self.play_due_filler(now);
@@ -528,7 +530,7 @@ impl Worker {
                 failed = true;
                 break;
             }
-            self.report_facts();
+            self.report_facts(&[]);
             self.send_out_levels(now);
             self.manage_listener(mode);
             let (_, mut actions) = self.gate_step(now);
@@ -548,7 +550,7 @@ impl Worker {
                 self.finish_run();
             }
             self.device.voice.report_session(&self.control, self.status(mode));
-            self.report_facts();
+            self.report_facts(&[]);
             self.device.sound.set_listening(self.capture.is_some() && !self.device.voice.muted());
             self.device.sound.tick(now);
             self.hold_speaker();
@@ -603,7 +605,10 @@ impl Worker {
         }
     }
 
-    fn report_facts(&self) {
+    fn report_facts(&self, pending: &[Action]) {
+        if starts_run(pending) {
+            return;
+        }
         let pipeline = &self.pipeline;
         let microphone = Microphone::of(pipeline.speech_starting(), pipeline.streaming_stage());
         let activity = Activity {
@@ -630,6 +635,7 @@ impl Worker {
         self.block_sent = false;
         self.run_signed = false;
         self.cue_skipped = false;
+        self.cue_held = false;
         let previous = std::mem::take(&mut self.filler);
         if trigger == Trigger::Continue && previous.played {
             self.filler.block();
@@ -645,14 +651,27 @@ impl Worker {
         })
     }
 
+    fn signed(&self) -> bool {
+        self.gate.signing() && self.device.backlight_sign_active()
+    }
+
     fn gate_step(&mut self, now: Instant) -> (Step, Vec<Action>) {
         let step = self.gate.step(now, self.gate_observation());
-        if step.sign_started && self.device.start_backlight_sign() {
-            self.run_signed = true;
-            crate::log_notice!("voice: no indicator confirmed within {} ms, the backlight sign is on", super::gate::FALLBACK.as_millis());
-            if std::mem::take(&mut self.cue_skipped) {
-                self.request_cue();
+        if step.sign_started {
+            if self.device.start_backlight_sign() {
+                self.gate.sign_written(Instant::now());
+                self.run_signed = true;
+                crate::log_notice!("voice: no indicator confirmed within {} ms, the backlight sign is on", super::gate::FALLBACK.as_millis());
+                if std::mem::take(&mut self.cue_skipped) {
+                    self.request_cue();
+                }
+            } else {
+                self.gate.sign_failed();
             }
+        }
+        if self.cue_held && self.gate.confirmed() {
+            self.cue_held = false;
+            self.request_cue();
         }
         if step.sign_stopped && self.device.stop_backlight_sign() {
             crate::log_info!("voice: the backlight sign is off");
@@ -661,7 +680,13 @@ impl Worker {
         if step.drop_follow_up {
             crate::log_notice!("voice: follow-up dropped, no indicator");
             self.ended_by.get_or_insert(Finish::Stopped);
+            self.cue_held = false;
             actions = self.pipeline.end_follow_up_run(now);
+        }
+        if step.give_up {
+            crate::log_warning!("voice: no indicator and no backlight sign within {} ms, the run ended", 2 * super::gate::FALLBACK.as_millis());
+            self.ended_by.get_or_insert(Finish::Stopped);
+            actions.extend(self.pipeline.end_listening_run(now));
         }
         (step, actions)
     }
@@ -872,7 +897,7 @@ impl Worker {
                 }
                 Ok(Vec::new())
             }
-            Inbound::Microphone(generation, Chunk { wake, mut stream }) => {
+            Inbound::Microphone(generation, Chunk { wake, mut stream, captured }) => {
                 if generation != self.capture_generation || self.capture.is_none() || self.device.voice.muted() {
                     return Ok(Vec::new());
                 }
@@ -882,12 +907,13 @@ impl Worker {
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
-                let (step, gate_actions) = self.gate_step(now);
+                let (_, gate_actions) = self.gate_step(now);
                 actions.extend(gate_actions);
+                let admitted = self.gate.admits(captured, self.device.backlight_sign_active());
                 if self.pipeline.streaming() {
                     let speech = self.pipeline.streaming_stage() == Some("speech");
-                    let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound(), self.gate.signing());
-                    let treatment = treat(step.pass || !speech, self.mode == Some(Mode::Button), self.playback.is_some() || cue_due, now < self.levels_held_until);
+                    let cue_due = self.pipeline.speech_starting() && cue_plays(self.pipeline.follow_up_run(), self.device.voice.wake_sound(), self.signed());
+                    let treatment = treat(admitted || !speech, self.mode == Some(Mode::Button), self.playback.is_some() || cue_due, now < self.levels_held_until);
                     if !treatment.send {
                         return Ok(actions);
                     }
@@ -1466,7 +1492,9 @@ impl Worker {
                 Ok(())
             }
             Action::Cue | Action::FollowUpCue => {
-                if cue_plays(action == Action::FollowUpCue, self.device.voice.wake_sound(), self.gate.signing()) {
+                if action == Action::FollowUpCue && !self.gate.confirmed() {
+                    self.cue_held = true;
+                } else if cue_plays(action == Action::FollowUpCue, self.device.voice.wake_sound(), self.signed()) {
                     self.request_cue();
                 } else {
                     self.cue_skipped = true;
@@ -1690,6 +1718,10 @@ fn drop_preview<T>(preview: &mut bool, playback: &mut Option<T>) -> bool {
     false
 }
 
+fn starts_run(actions: &[Action]) -> bool {
+    actions.iter().any(|action| matches!(action, Action::Start { flags, .. } if flags & FLAG_USE_WAKE_WORD == 0))
+}
+
 fn cue_plays(follow_up: bool, wake_sound: bool, sign: bool) -> bool {
     follow_up || wake_sound || sign
 }
@@ -1736,9 +1768,13 @@ mod tests {
         let mut first_kept = None;
         for block in 0..60u64 {
             let at = now + Duration::from_millis(32 * block);
-            let observation = Observation { run: 1, follow_up: false, confirmed: block >= confirmed_from_block, left: 0, display_awake: true };
+            let shown_at = now + Duration::from_millis(32 * confirmed_from_block);
+            let observation = Observation { run: 1, follow_up: false, confirmed: (block >= confirmed_from_block).then_some(shown_at), left: 0, display_awake: true };
             let step = gate.step(at, Some(observation));
-            let treatment = treat(step.pass, button_only, false, false);
+            if step.sign_started {
+                gate.sign_written(at + Duration::from_millis(1));
+            }
+            let treatment = treat(gate.admits(at, true), button_only, false, false);
             if treatment.analysed && pipeline.listening(at) {
                 first_kept.get_or_insert(at);
             }
@@ -2068,7 +2104,7 @@ mod tests {
         }
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &chunk));
         for _ in 0..MICROPHONE_QUEUE * 2 {
-            assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+            assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
         }
         inbox.post(Inbound::PlaybackFinished(1, true));
         let received: Vec<Inbound> = messages.try_iter().collect();
@@ -2079,10 +2115,10 @@ mod tests {
             inbox.taken(message);
         }
         assert!(inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+        assert!(inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
         drop(messages);
         assert!(!inbox.api(message_type::VOICE_ASSISTANT_AUDIO, &[0]));
-        assert!(!inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4] }));
+        assert!(!inbox.microphone(1, Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![0; 4], captured: Instant::now() }));
     }
 
     #[test]
@@ -2268,5 +2304,14 @@ mod tests {
         voice.end_session(&new);
         voice.report_session(&new, STATUS_DISCONNECTED);
         assert_eq!(voice.status(), STATUS_BUTTON);
+    }
+
+    #[test]
+    fn facts_wait_for_the_run_to_begin_when_a_start_is_pending() {
+        let start = |flags| Action::Start { flags, conversation_id: String::new() };
+        assert!(starts_run(&[Action::Cue, start(0)]));
+        assert!(!starts_run(&[start(FLAG_USE_WAKE_WORD)]));
+        assert!(!starts_run(&[Action::Cue]));
+        assert!(!starts_run(&[]));
     }
 }

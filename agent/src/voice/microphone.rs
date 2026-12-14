@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use super::echo::{Echo, EchoPath};
 use crate::media::{Biquad, Limiter};
 
@@ -20,10 +22,17 @@ pub type Meter = Box<dyn FnMut(f64) + Send>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct WakeChunk(pub Vec<u8>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Chunk {
     pub wake: WakeChunk,
     pub stream: Vec<u8>,
+    pub captured: Instant,
+}
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.wake == other.wake && self.stream == other.stream
+    }
 }
 
 struct Output {
@@ -168,11 +177,16 @@ impl Conditioner {
         }
         self.stream.limiter.resync();
         self.wake.limiter.resync();
+        let now = Instant::now();
+        let ready = self.stream.pending.len() / (CHUNK_SAMPLES * 2);
+        let waiting = Duration::from_secs_f64((self.stream.pending.len() % (CHUNK_SAMPLES * 2)) as f64 / 2.0 / f64::from(SAMPLE_RATE));
+        let length = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / f64::from(SAMPLE_RATE));
         let mut chunks = Vec::new();
-        while self.stream.pending.len() >= CHUNK_SAMPLES * 2 {
+        for index in 0..ready {
             let stream = self.stream.pending.drain(..CHUNK_SAMPLES * 2).collect();
             let wake = WakeChunk(self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect());
-            chunks.push(Chunk { wake, stream });
+            let later = waiting + length * (ready - index) as u32;
+            chunks.push(Chunk { wake, stream, captured: now.checked_sub(later).unwrap_or(now) });
         }
         chunks
     }
@@ -228,6 +242,22 @@ mod tests {
         let chunks = Conditioner::new().push(&capture(&tone), 0);
         let peak = chunks[chunks.len() - 10..].iter().flat_map(|chunk| mono(&chunk.stream)).map(|sample| sample.unsigned_abs()).max().unwrap();
         assert!((280..=320).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn each_chunk_is_stamped_with_the_start_of_its_capture_one_chunk_length_apart() {
+        let before = Instant::now();
+        let chunks = Conditioner::new().push(&capture(&vec![(0, 0); SAMPLE_RATE as usize]), 0);
+        let after = Instant::now();
+        let length = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / f64::from(SAMPLE_RATE));
+        assert!(chunks.len() > 3);
+        for pair in chunks.windows(2) {
+            let gap = pair[1].captured.duration_since(pair[0].captured);
+            assert!(gap.abs_diff(length) < Duration::from_micros(10), "{gap:?}");
+        }
+        let last = chunks.last().unwrap();
+        assert!(last.captured + length <= after + Duration::from_micros(10));
+        assert!(chunks[0].captured + length * chunks.len() as u32 + Duration::from_millis(32) > before);
     }
 
     #[test]

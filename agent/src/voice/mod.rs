@@ -693,7 +693,7 @@ impl Voice {
         self.event(refusal.event());
     }
 
-    pub(crate) fn indicator(&self, run: u64) -> (bool, u64) {
+    pub(crate) fn indicator(&self, run: u64) -> (Option<Instant>, u64) {
         let ui = self.shared.ui.lock().unwrap();
         (ui.confirmed(run), ui.left)
     }

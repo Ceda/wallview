@@ -38,18 +38,18 @@ pub fn treat(pass: bool, button_only: bool, silenced: bool, held: bool) -> Treat
 pub struct Observation {
     pub run: u64,
     pub follow_up: bool,
-    pub confirmed: bool,
+    pub confirmed: Option<Instant>,
     pub left: u64,
     pub display_awake: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Step {
-    pub pass: bool,
     pub sign: bool,
     pub sign_started: bool,
     pub sign_stopped: bool,
     pub drop_follow_up: bool,
+    pub give_up: bool,
 }
 
 #[derive(Debug)]
@@ -58,22 +58,43 @@ struct Current {
     since: Instant,
     left: u64,
     dropped: bool,
-    confirmed: bool,
+    confirmed: Option<Instant>,
+    sign_wanted: Option<Instant>,
+    gave_up: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Gate {
     current: Option<Current>,
     signing: bool,
+    written: Option<Instant>,
 }
 
 impl Gate {
     pub fn confirmed(&self) -> bool {
-        self.current.as_ref().is_some_and(|current| current.confirmed)
+        self.current.as_ref().is_some_and(|current| current.confirmed.is_some())
     }
 
     pub fn signing(&self) -> bool {
         self.signing
+    }
+
+    pub fn sign_written(&mut self, at: Instant) {
+        self.written = Some(at);
+    }
+
+    pub fn sign_failed(&mut self) {
+        self.signing = false;
+    }
+
+    pub fn admits(&self, captured: Instant, sign_active: bool) -> bool {
+        let Some(current) = &self.current else {
+            return false;
+        };
+        if current.confirmed.is_some_and(|at| captured >= at) {
+            return true;
+        }
+        self.written.is_some_and(|at| captured >= at) && (current.confirmed.is_some() || (self.signing && sign_active))
     }
 
     pub fn step(&mut self, now: Instant, observation: Option<Observation>) -> Step {
@@ -81,28 +102,27 @@ impl Gate {
         let Some(observation) = observation else {
             self.current = None;
             self.signing = false;
+            self.written = None;
             return Step { sign_stopped: applied, ..Step::default() };
         };
         if self.current.as_ref().is_none_or(|current| current.run != observation.run) {
-            self.current = Some(Current { run: observation.run, since: now, left: observation.left, dropped: false, confirmed: false });
+            self.current = Some(Current { run: observation.run, since: now, left: observation.left, dropped: false, confirmed: None, sign_wanted: None, gave_up: false });
             self.signing = false;
+            self.written = None;
         }
         let signed_this_run = self.signing;
+        let written = self.written.is_some();
         let Some(current) = self.current.as_mut() else {
             return Step::default();
         };
-        let decision = decide(observation.follow_up, observation.confirmed, now.saturating_duration_since(current.since), observation.left > current.left);
-        current.confirmed = decision == Decision::Confirmed;
+        let decision = decide(observation.follow_up, observation.confirmed.is_some(), now.saturating_duration_since(current.since), observation.left > current.left);
+        current.confirmed = observation.confirmed.filter(|_| decision == Decision::Confirmed);
         let sign = decision == Decision::Sign && (signed_this_run || observation.display_awake);
         let drop_follow_up = decision == Decision::Dropped && !std::mem::replace(&mut current.dropped, true);
+        let wanted = if decision == Decision::Sign { *current.sign_wanted.get_or_insert(now) } else { now };
+        let give_up = decision == Decision::Sign && !(written && signed_this_run) && now.saturating_duration_since(wanted) >= FALLBACK && !std::mem::replace(&mut current.gave_up, true);
         self.signing = sign;
-        Step {
-            pass: decision == Decision::Confirmed || (decision == Decision::Sign && signed_this_run),
-            sign,
-            sign_started: sign && !applied,
-            sign_stopped: !sign && applied,
-            drop_follow_up,
-        }
+        Step { sign, sign_started: sign && !applied, sign_stopped: !sign && applied, drop_follow_up, give_up }
     }
 }
 
@@ -110,7 +130,7 @@ impl Gate {
 mod tests {
     use super::*;
 
-    fn watching(run: u64, follow_up: bool, confirmed: bool) -> Option<Observation> {
+    fn watching(run: u64, follow_up: bool, confirmed: Option<Instant>) -> Option<Observation> {
         Some(Observation { run, follow_up, confirmed, left: 0, display_awake: true })
     }
 
@@ -118,89 +138,172 @@ mod tests {
         start + Duration::from_millis(millis)
     }
 
+    fn signed(gate: &mut Gate, start: Instant, run: u64) {
+        gate.step(start, watching(run, false, None));
+        let step = gate.step(after(start, 500), watching(run, false, None));
+        assert!(step.sign_started);
+        gate.sign_written(after(start, 501));
+    }
+
     #[test]
-    fn nothing_passes_until_the_run_is_confirmed() {
+    fn nothing_is_admitted_until_the_run_is_confirmed() {
         let start = Instant::now();
         let mut gate = Gate::default();
         for millis in [0, 32, 200, 499] {
-            assert_eq!(gate.step(after(start, millis), watching(5, false, false)), Step::default(), "{millis} ms");
+            assert_eq!(gate.step(after(start, millis), watching(5, false, None)), Step::default(), "{millis} ms");
+            assert!(!gate.admits(after(start, millis), true));
         }
         assert!(!gate.confirmed());
-        let step = gate.step(after(start, 120), watching(5, false, true));
-        assert_eq!(step, Step { pass: true, ..Step::default() });
+        let step = gate.step(after(start, 520), watching(5, false, Some(after(start, 120))));
+        assert_eq!(step, Step::default());
         assert!(gate.confirmed());
+        assert!(gate.admits(after(start, 120), false));
+        assert!(!gate.admits(after(start, 119), false));
+    }
+
+    #[test]
+    fn a_backlog_captured_before_the_confirmation_is_not_admitted_after_it() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        gate.step(start, watching(5, false, None));
+        let backlog: Vec<Instant> = (0..4).map(|block| after(start, 100 + block * 32)).collect();
+        gate.step(after(start, 400), watching(5, false, Some(after(start, 230))));
+        let admitted: Vec<bool> = backlog.iter().map(|captured| gate.admits(*captured, false)).collect();
+        assert_eq!(admitted, [false, false, false, false]);
+        assert!(gate.admits(after(start, 230), false));
+        assert!(gate.admits(after(start, 262), false));
+    }
+
+    #[test]
+    fn a_backlog_captured_before_the_sign_was_written_is_not_admitted_after_it() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        signed(&mut gate, start, 5);
+        assert!(!gate.admits(after(start, 400), true));
+        assert!(!gate.admits(after(start, 500), true));
+        assert!(gate.admits(after(start, 501), true));
+        assert!(gate.admits(after(start, 540), true));
+    }
+
+    #[test]
+    fn the_sign_admits_only_while_it_is_really_active() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        signed(&mut gate, start, 5);
+        assert!(gate.admits(after(start, 600), true));
+        assert!(!gate.admits(after(start, 600), false));
+    }
+
+    #[test]
+    fn blocks_of_the_sign_stay_admitted_after_a_late_confirmation() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        signed(&mut gate, start, 5);
+        let late = gate.step(after(start, 800), watching(5, false, Some(after(start, 790))));
+        assert_eq!(late, Step { sign_stopped: true, ..Step::default() });
+        assert!(gate.admits(after(start, 600), false));
+        assert!(gate.admits(after(start, 795), false));
     }
 
     #[test]
     fn a_confirmation_for_an_earlier_run_never_counts() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(5, false, true));
-        let step = gate.step(after(start, 40), watching(6, false, false));
-        assert!(!step.pass);
+        gate.step(start, watching(5, false, Some(start)));
+        gate.step(after(start, 40), watching(6, false, None));
         assert!(!gate.confirmed());
-        assert!(gate.step(after(start, 80), watching(6, false, true)).pass);
+        assert!(!gate.admits(after(start, 50), true));
+        gate.step(after(start, 80), watching(6, false, Some(after(start, 70))));
+        assert!(gate.admits(after(start, 70), false));
     }
 
     #[test]
-    fn a_run_a_person_started_gets_the_sign_after_500_ms_and_audio_only_after_the_sign() {
+    fn a_run_a_person_started_gets_the_sign_after_500_ms() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(5, false, false));
-        let first = gate.step(after(start, 500), watching(5, false, false));
+        gate.step(start, watching(5, false, None));
+        let first = gate.step(after(start, 500), watching(5, false, None));
         assert_eq!(first, Step { sign: true, sign_started: true, ..Step::default() });
-        let second = gate.step(after(start, 532), watching(5, false, false));
-        assert_eq!(second, Step { pass: true, sign: true, ..Step::default() });
+        gate.sign_written(after(start, 501));
+        let second = gate.step(after(start, 532), watching(5, false, None));
+        assert_eq!(second, Step { sign: true, ..Step::default() });
         assert!(gate.signing());
     }
 
     #[test]
-    fn the_sign_waits_for_a_display_that_is_lit() {
+    fn a_sign_that_cannot_be_written_is_retried_and_after_another_500_ms_the_run_gives_up_once() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        let dark = Some(Observation { display_awake: false, ..watching(5, false, false).unwrap() });
+        gate.step(start, watching(5, false, None));
+        for millis in [500, 550, 700, 999] {
+            let step = gate.step(after(start, millis), watching(5, false, None));
+            assert!(step.sign_started && !step.give_up, "{millis} ms");
+            gate.sign_failed();
+            assert!(!gate.admits(after(start, millis + 1), true));
+        }
+        let step = gate.step(after(start, 1000), watching(5, false, None));
+        assert!(step.give_up);
+        gate.sign_failed();
+        assert!(!gate.step(after(start, 1050), watching(5, false, None)).give_up);
+    }
+
+    #[test]
+    fn a_dark_display_gives_the_run_up_after_500_ms_more() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        let dark = Some(Observation { display_awake: false, ..watching(5, false, None).unwrap() });
         gate.step(start, dark);
         assert_eq!(gate.step(after(start, 600), dark), Step::default());
-        assert!(gate.step(after(start, 650), watching(5, false, false)).sign_started);
-        let dark_again = gate.step(after(start, 700), dark);
-        assert_eq!(dark_again, Step { pass: true, sign: true, ..Step::default() });
+        assert_eq!(gate.step(after(start, 999), dark), Step::default());
+        assert_eq!(gate.step(after(start, 1100), dark), Step { give_up: true, ..Step::default() });
+    }
+
+    #[test]
+    fn a_sign_in_use_keeps_going_when_the_display_goes_dark() {
+        let start = Instant::now();
+        let mut gate = Gate::default();
+        signed(&mut gate, start, 5);
+        let dark = Some(Observation { display_awake: false, ..watching(5, false, None).unwrap() });
+        assert_eq!(gate.step(after(start, 700), dark), Step { sign: true, ..Step::default() });
+        assert_eq!(gate.step(after(start, 1600), dark), Step { sign: true, ..Step::default() });
     }
 
     #[test]
     fn a_follow_up_without_its_confirmation_is_dropped_once_and_never_signs() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        assert_eq!(gate.step(start, watching(9, true, false)), Step::default());
-        let dropped = gate.step(after(start, 500), watching(9, true, false));
+        assert_eq!(gate.step(start, watching(9, true, None)), Step::default());
+        let dropped = gate.step(after(start, 500), watching(9, true, None));
         assert_eq!(dropped, Step { drop_follow_up: true, ..Step::default() });
-        assert_eq!(gate.step(after(start, 532), watching(9, true, false)), Step::default());
+        assert_eq!(gate.step(after(start, 532), watching(9, true, None)), Step::default());
         assert!(!gate.signing());
     }
 
     #[test]
-    fn a_follow_up_with_its_confirmation_passes() {
+    fn a_follow_up_with_its_confirmation_is_admitted() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(9, true, false));
-        assert_eq!(gate.step(after(start, 300), watching(9, true, true)), Step { pass: true, ..Step::default() });
+        gate.step(start, watching(9, true, None));
+        assert_eq!(gate.step(after(start, 300), watching(9, true, Some(after(start, 290)))), Step::default());
+        assert!(gate.confirmed());
+        assert!(gate.admits(after(start, 300), false));
     }
 
     #[test]
     fn the_close_of_the_ui_connection_starts_the_sign_at_once_even_after_a_confirmation() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(5, false, true));
-        let closed = Some(Observation { left: 1, ..watching(5, false, false).unwrap() });
+        gate.step(start, watching(5, false, Some(start)));
+        let closed = Some(Observation { left: 1, ..watching(5, false, None).unwrap() });
         let first = gate.step(after(start, 100), closed);
         assert_eq!(first, Step { sign: true, sign_started: true, ..Step::default() });
-        assert!(gate.step(after(start, 132), closed).pass);
     }
 
     #[test]
     fn a_connection_that_closed_before_the_run_does_not_count_for_it() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        let earlier = Some(Observation { left: 3, ..watching(5, false, false).unwrap() });
+        let earlier = Some(Observation { left: 3, ..watching(5, false, None).unwrap() });
         assert_eq!(gate.step(start, earlier), Step::default());
         assert_eq!(gate.step(after(start, 100), earlier), Step::default());
     }
@@ -209,37 +312,33 @@ mod tests {
     fn the_close_of_the_connection_ends_a_confirmed_follow_up() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(9, true, true));
-        let closed = Some(Observation { left: 1, ..watching(9, true, false).unwrap() });
+        gate.step(start, watching(9, true, Some(start)));
+        let closed = Some(Observation { left: 1, ..watching(9, true, None).unwrap() });
         assert_eq!(gate.step(after(start, 100), closed), Step { drop_follow_up: true, ..Step::default() });
     }
 
     #[test]
-    fn a_late_confirmation_ends_the_sign_and_the_end_of_the_speech_stage_ends_it_too() {
+    fn the_end_of_the_speech_stage_ends_the_sign() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(5, false, false));
-        gate.step(after(start, 500), watching(5, false, false));
-        let late = gate.step(after(start, 800), watching(5, false, true));
-        assert_eq!(late, Step { pass: true, sign_stopped: true, ..Step::default() });
-        gate.step(after(start, 900), watching(6, false, false));
-        gate.step(after(start, 1400), watching(6, false, false));
+        signed(&mut gate, start, 6);
         assert!(gate.signing());
         let over = gate.step(after(start, 1500), None);
         assert_eq!(over, Step { sign_stopped: true, ..Step::default() });
         assert!(!gate.signing() && !gate.confirmed());
+        assert!(!gate.admits(after(start, 1600), true));
     }
 
     #[test]
     fn a_new_run_starts_its_own_wait() {
         let start = Instant::now();
         let mut gate = Gate::default();
-        gate.step(start, watching(5, false, false));
-        gate.step(after(start, 500), watching(5, false, false));
-        let next = gate.step(after(start, 520), watching(6, false, false));
+        signed(&mut gate, start, 5);
+        let next = gate.step(after(start, 520), watching(6, false, None));
         assert_eq!(next, Step { sign_stopped: true, ..Step::default() });
-        assert_eq!(gate.step(after(start, 1000), watching(6, false, false)), Step::default());
-        assert!(gate.step(after(start, 1020), watching(6, false, false)).sign_started);
+        assert!(!gate.admits(after(start, 530), true));
+        assert_eq!(gate.step(after(start, 1000), watching(6, false, None)), Step::default());
+        assert!(gate.step(after(start, 1020), watching(6, false, None)).sign_started);
     }
 
     #[test]
