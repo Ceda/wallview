@@ -56,7 +56,8 @@ impl Ui {
     }
 
     pub fn confirmed(&self, run: u64) -> Option<Instant> {
-        self.speech.filter(|(shown, _)| *shown == run).map(|(_, at)| at)
+        let held_by_stop = self.stops.iter().any(|(_, confirmed)| *confirmed != Some(run));
+        self.speech.filter(|(shown, _)| *shown == run && !held_by_stop).map(|(_, at)| at)
     }
 
     pub fn apply(&mut self, input: Input) {
@@ -135,7 +136,9 @@ mod tests {
         let mut ui = Ui::default();
         ui.apply(Input::Command(3, Command::Shown { run: Some(6), microphone: Microphone::Speech }));
         ui.apply(Input::Command(3, Command::Stop(6)));
+        assert!(ui.confirmed(6).is_some());
         ui.apply(Input::Command(3, Command::Shown { run: Some(7), microphone: Microphone::Speech }));
+        assert!(ui.confirmed(7).is_none());
         assert_eq!(ui.take_stops(), vec![(6, Some(6))]);
         assert!(ui.confirmed(7).is_some());
     }

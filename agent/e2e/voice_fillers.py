@@ -90,7 +90,6 @@ STARTED = []
 class Ui:
     def __init__(self, as_ui, confirm=None, limit=None, stale=False, stop_after_outcome=None, probe=None, stop_with_confirm=False):
         self.stop_with_confirm = stop_with_confirm
-        self.last_outcome = None
         self.as_ui = as_ui
         self.probe = probe
         self.marks = []
@@ -121,11 +120,9 @@ class Ui:
                 self.ended.add(line["run"])
             if line["type"] == "voice" and line["microphone"] == "speech" and line["run"] in self.ended:
                 self.previous_ids.append(line)
-            if line["type"] == "voice_outcome":
-                self.last_outcome = line["run"]
-            if self.stop_with_confirm and line["type"] == "voice" and line["microphone"] == "speech" and line["run"] not in self.answered and self.last_outcome and line["run"] > self.last_outcome:
+            if self.stop_with_confirm and line["type"] == "voice" and line["microphone"] == "speech" and line["follow_up"] and line["run"] not in self.answered:
                 self.answered.add(line["run"])
-                self.send({"type": "voice_stop", "run": self.last_outcome})
+                self.send({"type": "voice_stop", "run": line["outcome"]["run"]})
                 self.answer(line["run"])
                 continue
             if line["type"] == "voice_outcome" and self.probe is not None:
