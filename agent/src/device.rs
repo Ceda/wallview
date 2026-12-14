@@ -350,12 +350,16 @@ impl Device {
         self.brightness_control.shown_duty(&self.backlight())
     }
 
+    fn backlight_reads_on(&self) -> bool {
+        read(Path::new(BACKLIGHT).join("bl_power")).as_deref() == Some(BL_POWER_ON)
+    }
+
     pub fn display_awake(&self) -> bool {
-        read(Path::new(BACKLIGHT).join("bl_power")).as_deref() == Some(BL_POWER_ON) && self.screensaver.sleep() == Sleep::None
+        self.backlight_reads_on() && self.screensaver.sleep() == Sleep::None
     }
 
     pub fn display_lit(&self) -> bool {
-        self.backlight_on() && self.screensaver.sleep().lit()
+        self.backlight_reads_on() && self.screensaver.sleep().lit()
     }
 
     pub fn turn_display_off(&self) {
