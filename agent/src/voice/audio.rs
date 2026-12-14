@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use super::aec::Preset;
 use super::echo::{self, EchoPath, Reference, ReferenceConditioner, SharedLoopback};
+use super::levels::{OutMeter, Tap};
 use super::measure::{self, InjectedInput};
 use super::microphone::{high_pass, Chunk, Conditioner, Meter, CAPTURE_CHANNELS, CAPTURE_SAMPLE_BYTES, SETTLE_SAMPLES};
 use super::prelude::{self, Depth, Ended, Feed, Outlet, Report, Shared, Status, Writer};
@@ -468,12 +469,14 @@ fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
 }
 
 impl Playback {
-    pub fn start(speaker: Claim, format: Format, tap: Option<File>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+    pub fn start(speaker: Claim, format: Format, tap: Option<File>, levels: Option<Tap>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { child, stdin } = spawn_player(format, false)?;
-        Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written))
+        let owner = child.id();
+        Playback::run(speaker, child, None, written, finished, move |received, output, first_written, _| write_all(stdin, received, output, format, tap, first_written, OutMeter::new(levels), owner))
     }
 
-    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_prelude(speaker: Claim, thinking: Thinking, set: &'static str, stream_tap: Option<File>, levels: Option<Tap>, written: impl Fn() + Send + 'static, finished: impl FnOnce(&AtomicBool, bool) + Send + 'static) -> io::Result<Self> {
         let Player { mut child, stdin } = spawn_player(VOICE_FORMAT, true)?;
         let shared = Arc::new(Shared::new(set));
         let watcher = match child.stderr.take().map(|stderr| prelude::count_underruns(stderr, shared.report.clone())).transpose() {
@@ -488,7 +491,7 @@ impl Playback {
         Playback::run(speaker, child, Some(shared), written, finished, move |received, output, first_written, stopping| {
             let mut status = Status::new(owner);
             let mut depth = || Depth { device: status.read(), piped: piped_samples(&stdin) };
-            let mut outlet = Outlet::new(&stdin, output, stream_tap, first_written, &writing);
+            let mut outlet = Outlet::new(&stdin, output, stream_tap, first_written, &writing, levels);
             let delivered = prelude::drive(Writer::new(thinking, Instant::now()), &received, stopping, &mut depth, &mut outlet).is_ok();
             drop(stdin);
             if let Some(watcher) = watcher {
@@ -564,7 +567,10 @@ impl Playback {
 
     pub fn play_filler(&self, text: String, key: String, samples: Arc<[i16]>) {
         if let Some(shared) = self.prelude.as_ref().filter(|shared| !shared.taken()) {
-            shared.report.lock().unwrap().filler = Some((text, key));
+            let mut report = shared.report.lock().unwrap();
+            report.filler = Some((text, key));
+            report.filler_committed = Some(Instant::now());
+            drop(report);
             self.send(Feed::Filler(samples));
         }
     }
@@ -626,14 +632,18 @@ pub(super) fn record(tap: &mut Option<File>, data: &[u8]) {
     }
 }
 
-fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker, format: Format, mut tap: Option<File>, first_written: &FirstWritten) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker, format: Format, mut tap: Option<File>, first_written: &FirstWritten, mut meter: OutMeter, owner: u32) -> bool {
     let mut tuning = Tuning::new(format.rate, format.channels, speaker.tuned());
+    let mut status = Status::new(owner);
     for feed in received {
         let Feed::Answer(data) = feed else {
             continue;
         };
         tuning.set_enabled(speaker.tuned());
         let tuned = tuning.process(&data);
+        let depth = meter.measuring().then(|| Depth { device: status.read(), piped: piped_samples(&stdin) });
+        let before = Instant::now();
         if stdin.write_all(&tuned).is_err() {
             return false;
         }
@@ -641,6 +651,7 @@ fn write_all(mut stdin: ChildStdin, received: Receiver<Feed>, speaker: &Speaker,
             first_written.set(Instant::now());
         }
         record(&mut tap, &tuned);
+        meter.record(before, depth, tuned.len() / 2, &tuned);
     }
     let tail = tuning.tail();
     if stdin.write_all(&tail).is_err() {

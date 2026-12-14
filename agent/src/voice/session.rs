@@ -23,6 +23,7 @@ use super::announce::{self, Announcement, Part, Received, Source};
 use super::audio::{self, Capture, Levels, Playback, SpeechDetector};
 use super::facts::{Activity, Finish, Microphone, Outcome, Refusal};
 use super::fillers::{FillerRun, Skip};
+use super::levels::{self, OutQueue, Tap, OUT_HORIZON};
 use super::listener::{self, Counter, Heard, Listener};
 use super::measure::{self, Injection, Run, Stage, Trigger};
 use super::microphone::{Chunk, Meter, WakeChunk, SETTLE_SAMPLES};
@@ -346,6 +347,8 @@ struct Worker {
     speech: SpeechDetector,
     levels_stage: Option<&'static str>,
     levels_held_until: Instant,
+    out_queue: Arc<OutQueue>,
+    out_run: u64,
     capture_retry: Instant,
     microphone_failed: bool,
     mode: Option<Mode>,
@@ -403,6 +406,8 @@ impl Worker {
             speech: SpeechDetector::new(),
             levels_stage: None,
             levels_held_until: now,
+            out_queue: Arc::new(OutQueue::default()),
+            out_run: 0,
             capture_retry: now,
             microphone_failed: false,
             mode: None,
@@ -515,6 +520,7 @@ impl Worker {
                 break;
             }
             self.report_facts();
+            self.send_out_levels(now);
             self.manage_listener(mode);
             let actions = self.manage_microphone(now, mode);
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
@@ -686,6 +692,9 @@ impl Worker {
                 let text = event_value(response, "text");
                 spoken = !text.trim().is_empty();
                 self.filler.stt_ended(now);
+                if spoken {
+                    self.device.voice.report_heard(run_id, &text);
+                }
                 run.set_stt_text(text);
             }
             EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),
@@ -775,7 +784,7 @@ impl Worker {
         if std::mem::take(&mut self.pending_error_tone) {
             self.play_sound(self.sound(Sound::Error), true);
         } else if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(self.sound(Sound::Chime), true);
+            self.play_chime();
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if std::mem::take(&mut self.cue_after_chime) && self.pipeline.streaming() {
@@ -825,6 +834,9 @@ impl Worker {
                         if self.pipeline.listening(now) && self.speech.add(now, &stream) {
                             self.pipeline.speech_on_the_panel(now);
                         }
+                    }
+                    if self.device.voice.levels_wanted() && Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech) {
+                        self.device.voice.report_in_level(levels::level_of(&stream));
                     }
                     let audio = VoiceAssistantAudio { data: stream, end: false, ..Default::default() };
                     self.sender.send(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec())?;
@@ -1072,7 +1084,7 @@ impl Worker {
             self.playback = None;
             self.playback_chime = false;
             self.chime_held = false;
-            self.playback = self.start_playback(format, None);
+            self.playback = self.start_playback(format, None, true);
             self.playback_announcement = self.playback.is_some();
             if !self.playback_announcement {
                 announcement.failed(part, "the speaker did not start");
@@ -1101,7 +1113,7 @@ impl Worker {
         crate::log_info!("voice: announcement {}", if success { "played" } else { "failed" });
         self.pipeline.announcement_finished(now);
         if std::mem::take(&mut self.pending_chime) {
-            self.play_sound(self.sound(Sound::Chime), true);
+            self.play_chime();
             self.playback_chime = self.playback.is_some();
             self.chime_held = self.playback_chime;
         } else if !success {
@@ -1115,7 +1127,7 @@ impl Worker {
         if self.playback_answer || self.preluding() || self.pipeline.announcing() {
             self.pending_chime = true;
         } else {
-            self.play_sound(self.sound(Sound::Chime), true);
+            self.play_chime();
             self.playback_chime = self.playback.is_some();
         }
     }
@@ -1146,14 +1158,23 @@ impl Worker {
         sounds::pcm(self.device.voice.sound_set(), sound)
     }
 
+    fn play_chime(&mut self) {
+        let chime = self.sound(Sound::Chime);
+        self.play_sound_as(chime, true, true);
+    }
+
     fn play_sound(&mut self, sound: Vec<u8>, replace: bool) {
+        self.play_sound_as(sound, replace, false);
+    }
+
+    fn play_sound_as(&mut self, sound: Vec<u8>, replace: bool, out: bool) {
         if self.pipeline.announcing() || (self.playback.is_some() && (self.playback_answer || self.preluding() || !replace)) {
             return;
         }
         self.playback = None;
         self.playback_chime = false;
         self.chime_held = false;
-        if let Some(mut playback) = self.start_playback(audio::VOICE_FORMAT, None) {
+        if let Some(mut playback) = self.start_playback(audio::VOICE_FORMAT, None, out) {
             self.playing_until = Instant::now() + audio::duration(sound.len());
             playback.write(sound);
             playback.finish();
@@ -1176,9 +1197,25 @@ impl Worker {
         test_file(&self.run.as_ref()?.answer_file()?)
     }
 
-    fn start_playback(&mut self, format: Format, tap: Option<File>) -> Option<Playback> {
+    fn start_playback(&mut self, format: Format, tap: Option<File>, out: bool) -> Option<Playback> {
+        let levels = out.then(|| self.out_tap());
         let (speaker, written, finished) = self.next_playback();
-        opened(Playback::start(speaker, format, tap, written, finished))
+        opened(Playback::start(speaker, format, tap, levels, written, finished))
+    }
+
+    fn out_tap(&mut self) -> Tap {
+        let voice = self.device.voice.clone();
+        self.out_queue = Arc::new(OutQueue::default());
+        self.out_run = voice.facts().run;
+        Tap { wanted: voice.levels_flag(), queue: self.out_queue.clone(), filler: Arc::new(move |at, until, levels| voice.report_filler(at, until, levels)) }
+    }
+
+    fn send_out_levels(&mut self, now: Instant) {
+        let facts = self.device.voice.facts();
+        let keep = self.device.voice.levels_wanted() && facts.phase.carries_out_levels() && facts.run == self.out_run;
+        for block in self.out_queue.release(keep, now + OUT_HORIZON) {
+            self.device.voice.report_out_level(block.level, block.at);
+        }
     }
 
     fn next_playback(&mut self) -> (Claim, impl Fn() + Send + 'static, impl FnOnce(&AtomicBool, bool) + Send + 'static) {
@@ -1212,8 +1249,9 @@ impl Worker {
             return;
         }
         let stream_tap = self.run.as_ref().and_then(Run::stream_file).and_then(|path| test_file(&path));
+        let levels = self.out_tap();
         let (speaker, written, finished) = self.next_playback();
-        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, written, finished));
+        self.playback = opened(Playback::start_prelude(speaker, thinking, set.as_str(), stream_tap, Some(levels), written, finished));
         self.last_answer_audio = Instant::now();
         if let (Some(run), Some(report)) = (&mut self.run, self.playback.as_ref().and_then(Playback::report)) {
             run.watch_prelude(report);
@@ -1229,7 +1267,7 @@ impl Worker {
         } else {
             self.playback = None;
             let tap = self.answer_tap();
-            self.playback = self.start_playback(audio::VOICE_FORMAT, tap);
+            self.playback = self.start_playback(audio::VOICE_FORMAT, tap, true);
         }
     }
 
@@ -1524,7 +1562,7 @@ pub fn play_aside(device: &Device, sound: Vec<u8>) {
         };
         let deadline = Instant::now() + audio::duration(sound.len()) + PLAYBACK_GRACE;
         let (done, finished) = mpsc::channel();
-        match Playback::start(claim, audio::VOICE_FORMAT, None, || {}, move |_: &AtomicBool, _: bool| {
+        match Playback::start(claim, audio::VOICE_FORMAT, None, None, || {}, move |_: &AtomicBool, _: bool| {
             let _ = done.send(());
         }) {
             Ok(mut playback) => {

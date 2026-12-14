@@ -50,6 +50,10 @@ pub enum Phase {
 }
 
 impl Phase {
+    pub fn carries_out_levels(self) -> bool {
+        matches!(self, Phase::Speaking | Phase::Announcing | Phase::Timer)
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Phase::Idle => "idle",
@@ -249,6 +253,15 @@ mod tests {
         assert_eq!(Activity { timer_chime: true, ..idle }.phase(), Phase::Timer);
         assert_eq!(Activity { announcing: true, answer_heard: true, timer_chime: true, ..hearing }.phase(), Phase::Announcing);
         assert_eq!(Activity { microphone: Some(Microphone::Wake), ..idle }.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn only_the_phases_that_play_the_panels_speech_carry_output_levels() {
+        let carrying: Vec<Phase> = [Phase::Idle, Phase::Waking, Phase::Listening, Phase::Thinking, Phase::Speaking, Phase::Announcing, Phase::Timer]
+            .into_iter()
+            .filter(|phase| phase.carries_out_levels())
+            .collect();
+        assert_eq!(carrying, [Phase::Speaking, Phase::Announcing, Phase::Timer]);
     }
 
     #[test]
