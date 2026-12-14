@@ -189,6 +189,31 @@ class FramesGate(unittest.TestCase):
         row = accept.slope_rows(ours, vendor, segments=True)[name]
         self.assertEqual((row["excess"], row["mark"], row["over"]), (20, "publish", 1))
 
+    def test_an_asynchronous_mark_is_credited_the_vendors_cost_of_the_conversions_ours_is_ahead_by(self):
+        def run(conversions, at, tick, sleep=100):
+            counts = {"exception 19": [(n, 0, 0, 0, 0) for n in conversions], "exception 17": [(tick, 0, 0, 0, 0)]}
+            return frames({"exception 19": at, "exception 17": [40], "wfi": [sleep]}, [], wfi_keys=[(1, 0, 1, 0)],
+                          counts=counts)
+        name = "flash words, data beats and vectors"
+        vendor = run((10, 30, 50), [10, 45, 70], 25)
+        ours = run((10, 28, 48), [10, 30, 60], 35)
+        row = accept.slope_rows(ours, vendor, credit=accept.work_paired_credit(ours, vendor))[name]
+        self.assertEqual(row["excess"], 0)
+        self.assertEqual([(c["k_ours"], c["k_vendor"], c["strict"], c["excess"]) for c in row["credits"]],
+                         [(2, 1, 10, -10)])
+        self.assertEqual(accept.slope_rows(ours, vendor)[name]["excess"], 10)
+        behind = run((10, 30, 50), [10, 45, 70], 20)
+        ahead = run((10, 30, 50), [10, 30, 60], 35)
+        row = accept.slope_rows(behind, ahead, credit=accept.work_paired_credit(behind, ahead))[name]
+        self.assertEqual([(c["k_ours"], c["k_vendor"], c["strict"], c["excess"]) for c in row["credits"]],
+                         [(1, 2, -15, 5)])
+        self.assertEqual(row["excess"], 5)
+        for mine, theirs in ((run((10, 28, 55), [10, 30, 60], 35), vendor),
+                             (run((10, 31, 48), [10, 30, 60], 35), vendor),
+                             (run((10, 28, 48), [10, 30, 60], 35, sleep=20), run((10, 30, 50), [10, 45, 70], 25, 20))):
+            self.assertEqual(accept.slope_rows(mine, theirs, credit=accept.work_paired_credit(mine, theirs))[name][
+                "credits"], [])
+
     def test_stall_hits_are_open_unless_both_proofs_hold(self):
         hit = {"pc": 0x2E0, "kind": "ram", "insn": "strb", "address": 0x200005BA, "event": "_expire", "same": False,
                "takeable": False}
@@ -544,6 +569,7 @@ class ExtraTick(unittest.TestCase):
         self.assertEqual([getattr(accept, switch) for switch in switches + ("GATE_CHAIN_BOUND",)], [True] * 3 + [False])
         self.assertTrue(accept.CREDIT_WORDS_FETCHED_AGAIN)
         self.assertTrue(accept.ALLOW_OTHER_ORDER)
+        self.assertTrue(accept.GATE_WORK_PAIRED)
         judged = ("ticks:", "returns:", "asynchronous_slopes:", "with every event", "flash words", "TICK read",
                   "no WFI", "none of them")
 

@@ -992,7 +992,15 @@ of the frames check, one switch each at the top of `accept.py`:
   19 and 20 and at a byte arrival: their time comes from the timer, the ADC or the host, so a mark there says how long
   an image has been awake. Instead all four slopes must hold
   - at every mark of the thread, timer reload and sleep since the last common sleep;
-  - from reset at every mark, the asynchronous ones and the timer reload included;
+  - from reset at every mark, the asynchronous ones and the timer reload included. At an asynchronous mark other than
+    exception 19 the comparison is work-paired (`GATE_WORK_PAIRED`, expert ruling of 2026-12-14 on V-t4 step0 class 3,
+    to be confirmed by the final Fable review): with k_o and k_v the number of our and the vendor's exception 19 entries
+    before the mark, the vendor's count gains its own cost from its entry k_v to its entry k_o. That cost is signed, so
+    it is negative when the vendor is ahead. A timer tick that comes after one more conversion of ours is then not read
+    as more work. The credit holds only if every exception 19 entry up to k_o and the next one, k_o + 1, pass strictly,
+    the mark is before the last common sleep in both runs, no conversion missed its replay, neither run has a lost
+    wake-up and exception 19 occurs as often as the vendor's. Every credit is listed in the report (`credits`: the mark,
+    k_o, k_v, the credit, the strict and the credited excess);
   - inside every handler, from its entry to every conversion start, reload write, INT edge, I²C data write and its
     return, against the vendor's handler of the same source event (`handler_slope_rows`). The cost of a handler leaves
     out the handlers nested in it. Without this rule a handler with one fetch word more and two cycles fewer would pass

@@ -132,6 +132,8 @@ GATE_ASYNC_SLOPES = True
 GATE_MAIN_SCAN = True
 CREDIT_WORDS_FETCHED_AGAIN = True
 ALLOW_OTHER_ORDER = True
+GATE_WORK_PAIRED = True
+WORK_PAIRED_MARK = "exception 19"
 WAIT_MARKS = ("frame_start", "publish", "cb_row return")
 INJECT_POLICIES = (("kept", 1), ("random", 1))
 INJECT_KINDS = ("watchdog", "HardFault")
@@ -2106,12 +2108,45 @@ def slope_marks(ours, vendor, segments, reloads=False):
                    tuple(x - y for x, y in zip(theirs[j], from_v)), n, after)
 
 
-def slope_rows(ours, vendor, segments=False, skip=(), reloads=False):
-    out = {name: {"excess": 1, "over": 0} for name in SLOPES}
+def work_paired_credit(ours, vendor):
+    from bisect import bisect_left
+    zero = (0,) * len(COUNT_KEYS)
+    mine, theirs = ours["counts"].get(WORK_PAIRED_MARK, []), vendor["counts"].get(WORK_PAIRED_MARK, [])
+    times = [run["events_all"].get(WORK_PAIRED_MARK, []) for run in (ours, vendor)]
+    n = min(len(mine), len(theirs), *map(len, times))
+    strict = [max(slope_excess(a, b).values()) <= 0 for a, b in zip(mine[:n], theirs[:n])]
+    both = wfi_index_pairs(ours, vendor)
+    last = [run["events_all"]["wfi"][side] for run, side in ((ours, both[-1][1]), (vendor, both[-1][2]))] if both else (
+        None, None)
+
+    def credit(kind, k, j):
+        if kind not in ASYNC_MARKS or kind == WORK_PAIRED_MARK:
+            return None
+        at = (ours["events_all"][kind][k], vendor["events_all"][kind][j])
+        k_o, k_v = (bisect_left(t[:n], a) for t, a in zip(times, at))
+        if k_o == k_v or None in last or not all(a < end for a, end in zip(at, last)):
+            return None
+        if k_o >= n or not all(strict[:k_o + 1]):
+            return None
+        units = tuple(x - y for x, y in zip(theirs[k_o - 1] if k_o else zero, theirs[k_v - 1] if k_v else zero))
+        return {"k_ours": k_o, "k_vendor": k_v, "credit": dict(zip(COUNT_KEYS, units)), "units": units}
+    return credit
+
+
+def slope_rows(ours, vendor, segments=False, skip=(), reloads=False, credit=None):
+    out = {name: {"excess": 1, "over": 0, "credits": []} for name in SLOPES}
     seen = False
-    for kind, k, _, a, b, _, _ in slope_marks(ours, vendor, segments, reloads):
+    for kind, k, j, a, b, _, _ in slope_marks(ours, vendor, segments, reloads):
         if kind in skip:
             continue
+        given = credit(kind, k, j) if credit and kind != "timer reload" else None
+        if given:
+            strict = slope_excess(a, b)
+            b = tuple(x + y for x, y in zip(b, given["units"]))
+            for name, excess in slope_excess(a, b).items():
+                out[name]["credits"].append({"mark": kind, "index": k, "k_ours": given["k_ours"],
+                                             "k_vendor": given["k_vendor"], "credit": given["credit"],
+                                             "strict": strict[name], "excess": excess})
         for name, excess in slope_excess(a, b).items():
             row = out[name]
             if not seen or excess > row["excess"]:
@@ -2248,7 +2283,10 @@ def first_frames_check(image_path, symbols):
         if corner != BASE_CORNER:
             info[name]["blocked"] = rom_items(name, ours, judged, items)
         if options["flash_ws_model"] != "uniform":
-            info[name]["slope"] = slope_rows(ours, paired, reloads=GATE_ASYNC_SLOPES)
+            credit = GATE_WORK_PAIRED and ours["misses"] == 0 and not any(rows["wfi"]["lost"]) and rows.get(
+                WORK_PAIRED_MARK, {}).get("count_ok", False)
+            info[name]["slope"] = slope_rows(ours, paired, reloads=GATE_ASYNC_SLOPES,
+                                             credit=work_paired_credit(ours, paired) if credit else None)
             info[name]["slope_segments"] = slope_rows(ours, paired, segments=True,
                                                       skip=ASYNC_MARKS if GATE_ASYNC_SLOPES else (),
                                                       reloads=GATE_ASYNC_SLOPES)
