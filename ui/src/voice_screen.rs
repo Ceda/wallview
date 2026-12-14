@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, PremultipliedColorU8,
@@ -21,6 +22,21 @@ const EYE_HEIGHT: f32 = 108.0;
 const EYE_SPACING: f32 = 60.0;
 const LINE_HEIGHT_PX: f32 = 9.0;
 const GLOW_PADDING: f32 = 96.0;
+const GLOW_VISIBLE: f32 = 0.001;
+#[cfg(any(target_os = "linux", test))]
+const POSES: [Pose; 11] = [
+    Pose::Wake,
+    Pose::Listening,
+    Pose::Thinking,
+    Pose::Speaking,
+    Pose::Announcement,
+    Pose::Timer,
+    Pose::Error,
+    Pose::Unreachable,
+    Pose::MicrophoneOff,
+    Pose::VoiceOff,
+    Pose::Busy,
+];
 const GLOW_WIDE_SIGMA: f32 = 18.0;
 const GLOW_NARROW_SIGMA: f32 = 7.0;
 const GLOW_NARROW_SHARE: f32 = 0.8;
@@ -182,8 +198,8 @@ fn eyes(canvas: &mut Canvas, eyes: &Eyes) {
         let centre = (CENTRE.0 + side * EYE_SPACING * eyes.scale, CENTRE.1 + eyes.gy);
         let angle = side * eyes.tilt;
         let glow_alpha = eyes.glow_alpha * eyes.dim;
-        if glow_alpha > 0.001 {
-            if let Some(sprite) = glow_sprite(EYE_WIDTH, height, eyes.glow, glow_alpha) {
+        if glow_alpha > GLOW_VISIBLE {
+            if let Some(sprite) = glow_sprite(height, eyes.glow, glow_alpha) {
                 add_sprite(&mut canvas.pixmap, &sprite, centre, angle);
             }
         }
@@ -251,7 +267,25 @@ fn add_sprite(pixmap: &mut Pixmap, sprite: &Pixmap, centre: (f32, f32), angle: f
     pixmap.draw_pixmap(0, 0, sprite.as_ref(), &paint, transform, None);
 }
 
-fn glow_sprite(width: f32, height: f32, color: [u8; 3], alpha: f32) -> Option<Pixmap> {
+struct Blurs {
+    columns: usize,
+    rows: usize,
+    wide: Vec<f32>,
+    narrow: Vec<f32>,
+}
+
+fn blurs(height: f32) -> Option<Arc<Blurs>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<Blurs>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().ok()?;
+    if let Some(found) = cache.get(&height.to_bits()) {
+        return Some(Arc::clone(found));
+    }
+    let made = Arc::new(blur_capsule(EYE_WIDTH, height)?);
+    cache.insert(height.to_bits(), Arc::clone(&made));
+    Some(made)
+}
+
+fn blur_capsule(width: f32, height: f32) -> Option<Blurs> {
     let columns = (width + GLOW_PADDING).ceil() as u32;
     let rows = (height + GLOW_PADDING).ceil() as u32;
     let mut shape = Pixmap::new(columns, rows)?;
@@ -266,8 +300,13 @@ fn glow_sprite(width: f32, height: f32, color: [u8; 3], alpha: f32) -> Option<Pi
     let (columns, rows) = (columns as usize, rows as usize);
     let wide = blurred(&coverage, columns, rows, GLOW_WIDE_SIGMA);
     let narrow = blurred(&coverage, columns, rows, GLOW_NARROW_SIGMA);
-    let mut sprite = Pixmap::new(columns as u32, rows as u32)?;
-    for ((pixel, wide), narrow) in sprite.pixels_mut().iter_mut().zip(wide).zip(narrow) {
+    Some(Blurs { columns, rows, wide, narrow })
+}
+
+fn glow_sprite(height: f32, color: [u8; 3], alpha: f32) -> Option<Pixmap> {
+    let blurs = blurs(height)?;
+    let mut sprite = Pixmap::new(blurs.columns as u32, blurs.rows as u32)?;
+    for ((pixel, wide), narrow) in sprite.pixels_mut().iter_mut().zip(&blurs.wide).zip(&blurs.narrow) {
         let near = narrow * alpha * GLOW_NARROW_SHARE;
         let covered = near + wide * alpha * (1.0 - near);
         let scaled = |channel: u8| (f32::from(channel) * covered).round() as u8;
@@ -278,6 +317,24 @@ fn glow_sprite(width: f32, height: f32, color: [u8; 3], alpha: f32) -> Option<Pi
     Some(sprite)
 }
 
+#[cfg(target_os = "linux")]
+pub fn prepare() {
+    background();
+    for pose in POSES {
+        let eyes = Eyes::of(pose);
+        if eyes.glow_alpha * eyes.dim > GLOW_VISIBLE {
+            for side in [-1.0_f32, 1.0] {
+                blurs(eyes.height(side));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLURS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn kernel(sigma: f32) -> Vec<f32> {
     let radius = (sigma * 3.0).ceil() as i32;
     let weights: Vec<f32> = (-radius..=radius).map(|offset| (-(offset * offset) as f32 / (2.0 * sigma * sigma)).exp()).collect();
@@ -286,6 +343,8 @@ fn kernel(sigma: f32) -> Vec<f32> {
 }
 
 fn blurred(values: &[f32], columns: usize, rows: usize, sigma: f32) -> Vec<f32> {
+    #[cfg(test)]
+    BLURS.with(|count| count.set(count.get() + 1));
     let weights = kernel(sigma);
     let radius = (weights.len() / 2) as isize;
     let mut across = vec![0.0; values.len()];
@@ -382,13 +441,17 @@ pub fn fitted_words(fonts: &Fonts, template: &str, text: &str) -> String {
         return text.to_string();
     }
     let rest = text.strip_prefix(ELLIPSIS).unwrap_or(text).trim_start();
-    let starts: Vec<usize> = rest.char_indices().filter(|(_, character)| character.is_whitespace()).map(|(index, _)| index + 1).collect();
     let candidate = |start: usize| format!("{ELLIPSIS}{}", rest[start..].trim_start());
-    if let Some(start) = starts.iter().copied().find(|start| fits(fonts, template, &candidate(*start))) {
-        return candidate(start);
+    let word_starts: Vec<usize> =
+        rest.char_indices().filter(|(_, character)| character.is_whitespace()).map(|(index, _)| index + 1).collect();
+    let character_starts: Vec<usize> = rest.char_indices().map(|(index, _)| index).collect();
+    for starts in [word_starts, character_starts] {
+        let first = starts.partition_point(|start| !fits(fonts, template, &candidate(*start)));
+        if let Some(start) = starts.get(first) {
+            return candidate(*start);
+        }
     }
-    let characters: Vec<usize> = rest.char_indices().map(|(index, _)| index).collect();
-    characters.iter().copied().find(|start| fits(fonts, template, &candidate(*start))).map_or_else(|| ELLIPSIS.to_string(), candidate)
+    ELLIPSIS.to_string()
 }
 
 fn draw_words(canvas: &mut Canvas, words: &str, strings: &'static Strings) {
@@ -477,6 +540,26 @@ mod tests {
         canvas.cover(background());
         eyes(&mut canvas, &Eyes::of(pose));
         canvas.pixmap
+    }
+
+    #[test]
+    fn a_second_draw_of_a_pose_blurs_nothing() {
+        for pose in POSES {
+            let _ = rendered(pose);
+            let before = BLURS.with(std::cell::Cell::get);
+            let _ = rendered(pose);
+            assert_eq!(BLURS.with(std::cell::Cell::get), before, "{pose:?}");
+        }
+    }
+
+    #[test]
+    fn a_cached_glow_is_as_bright_as_a_fresh_one() {
+        let first = glow_sprite(108.0, CYAN, 0.7).expect("a sprite");
+        let again = glow_sprite(108.0, CYAN, 0.7).expect("a sprite");
+        assert_eq!(first.data(), again.data());
+        let dimmer = glow_sprite(108.0, CYAN, 0.35).expect("a sprite");
+        let level = |sprite: &Pixmap| sprite.pixel(sprite.width() / 2, sprite.height() / 2).expect("inside").alpha();
+        assert!(level(&dimmer) < level(&first));
     }
 
     #[test]

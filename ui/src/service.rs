@@ -53,6 +53,7 @@ struct Agent {
     next_attempt: Instant,
     delay: Duration,
     failed_once: bool,
+    generation: u64,
 }
 
 pub fn screen_message(screen: Screen) -> String {
@@ -76,6 +77,7 @@ impl Agent {
             next_attempt: now,
             delay: RECONNECT_FIRST,
             failed_once: false,
+            generation: 0,
         }
     }
 
@@ -144,6 +146,7 @@ impl Agent {
                 self.stalled_since = None;
                 self.delay = RECONNECT_FIRST;
                 self.failed_once = false;
+                self.generation += 1;
             }
             Err(error) => {
                 if !self.failed_once {
@@ -158,6 +161,7 @@ impl Agent {
 
     fn lost(&mut self, reason: impl std::fmt::Display, now: Instant) {
         log(format!("agent connection lost: {reason}"));
+        self.generation += 1;
         self.stream = None;
         self.buffer.clear();
         self.outgoing.clear();
@@ -421,7 +425,7 @@ fn drawn(kind: Kind, facts: &Facts, minute: Option<(u32, u32, u32)>, overlay: &O
     let language_only = || Box::new(Facts { language: facts.language.clone(), ..Facts::default() });
     match kind {
         Kind::Clock { .. } => Drawn::Frame(kind, language_only(), minute, overlay.over_clock()),
-        Kind::Voice => Drawn::Frame(kind, language_only(), minute, overlay.clone()),
+        Kind::Voice => Drawn::Frame(kind, language_only(), None, overlay.clone()),
         _ => Drawn::Frame(kind, Box::new(facts.clone()), minute, Overlay::NONE),
     }
 }
@@ -480,11 +484,13 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut silent = false;
     let mut voice = Voice::default();
     let mut indicator = Indicator::default();
+    let mut seen_generation = 0;
     loop {
         let now = Instant::now();
         let clock_ms = monotonic_ms();
         agent.connect(now);
-        if agent.stream.is_none() {
+        if agent.generation != seen_generation {
+            seen_generation = agent.generation;
             voice.reset();
             indicator.reset();
         }
@@ -497,8 +503,9 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         let current = facts.clone().unwrap_or_default();
         let mut situation = facts.as_ref().map(|current| tracker.situation(current, now)).unwrap_or_default();
-        situation.voice = voice.shows(clock_ms);
         let overlay = voice.overlay(clock_ms);
+        situation.voice = voice.shows(clock_ms);
+        situation.voice_listening = overlay.listening_run.is_some();
         indicator.want(Contents { speech: overlay.listening_run, badge: overlay.badge });
         if indicator.retry(clock_ms) {
             shown = None;
@@ -539,7 +546,12 @@ pub fn run(options: Options) -> Result<(), String> {
                         Drawn::Frame(kind, _, _, drawn_overlay) => {
                             let strings = current.language(options.language).strings();
                             let view = View { kind: *kind, facts: &current, strings, time, overlay: drawn_overlay };
-                            Pending::Frame(crate::draw(&fonts, &view).0)
+                            let started = Instant::now();
+                            let pixmap = crate::draw(&fonts, &view).0;
+                            if matches!(kind, Kind::Voice) {
+                                log(format!("voice frame drawn in {} ms", started.elapsed().as_millis()));
+                            }
+                            Pending::Frame(pixmap)
                         }
                         Drawn::Black => Pending::Black,
                     });
@@ -647,7 +659,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 next if !presented => pending = Some(next),
                 Pending::Frame(pixmap) => {
                     let contents = shown.as_ref().map(|shown| contents_of(&shown.drawn)).unwrap_or_default();
-                    indicator.committed(presenter.serial(), contents, clock_ms);
+                    indicator.committed(presenter.serial(), contents, monotonic_ms());
                     frame = (screen.asleep() || hiding.is_some()).then_some(pixmap);
                     sleep_committed = screen.asleep();
                     surface_alpha = 255;
@@ -693,10 +705,11 @@ pub fn run(options: Options) -> Result<(), String> {
         if let Some(since) = agent.stalled_since {
             timeout = timeout.min((since + AGENT_STALL).saturating_duration_since(now));
         }
-        if let Some(change) = voice.next_change(clock_ms) {
+        let after_render = monotonic_ms();
+        if let Some(change) = voice.next_change(after_render) {
             timeout = timeout.min(change);
         }
-        if let Some(change) = indicator.next_change(clock_ms) {
+        if let Some(change) = indicator.next_change(after_render) {
             timeout = timeout.min(change);
         }
         let (events, agent_ready) = presenter.wait_with(timeout, agent.fd(), !agent.outgoing.is_empty())?;
@@ -709,6 +722,7 @@ pub fn run(options: Options) -> Result<(), String> {
         let asleep = screen.asleep() && presenter.mapped() && hiding.is_none();
         let mut woken = false;
         let mut confirmations = Vec::new();
+        let mut newest_callback: Option<u64> = None;
         for event in events {
             match event {
                 Event::Presented(at) => {
@@ -720,7 +734,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 Event::Discarded => committed_at = None,
                 Event::Feedback { serial, presented: true } => confirmations.extend(indicator.presented(serial)),
                 Event::Feedback { serial, presented: false } => indicator.discarded(serial, monotonic_ms()),
-                Event::Callback(serial) if !presenter.has_feedback() => confirmations.extend(indicator.presented(serial)),
+                Event::Callback(serial) if !presenter.has_feedback() => newest_callback = newest_callback.max(Some(serial)),
                 Event::Closed => log("the compositor asked to close the surface, ignored"),
                 Event::Touch(contact) => {
                     let now = Instant::now();
@@ -740,6 +754,9 @@ pub fn run(options: Options) -> Result<(), String> {
                 }
                 _ => {}
             }
+        }
+        if let Some(serial) = newest_callback {
+            confirmations.extend(indicator.presented(serial));
         }
         for line in confirmations {
             agent.send(&line, Instant::now());
@@ -1098,8 +1115,10 @@ mod tests {
         agent.connect(start);
         assert!(agent.stream.is_none());
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(agent.generation, 0);
         agent.connect(start + RECONNECT_FIRST);
         assert!(agent.stream.is_some());
+        assert_eq!(agent.generation, 1);
         let (mut server, _) = listener.accept().unwrap();
         server.write_all(b"{\"type\":\"state\"}\n").unwrap();
         drop(server);
@@ -1107,8 +1126,10 @@ mod tests {
         let lines = agent.read(start + RECONNECT_FIRST);
         assert_eq!(lines, vec!["{\"type\":\"state\"}".to_string()]);
         assert!(agent.stream.is_none());
+        assert_eq!(agent.generation, 2);
         agent.connect(start + RECONNECT_FIRST * 2);
         assert!(agent.stream.is_some());
+        assert_eq!(agent.generation, 3);
         fs::remove_dir_all(&directory).unwrap();
     }
 }

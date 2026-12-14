@@ -75,19 +75,19 @@ impl Plural {
 }
 
 macro_rules! strings {
-    (texts: [$($text:ident),* $(,)?], lists: [$($list:ident: $length:literal),* $(,)?], plurals: [$($plural:ident),* $(,)?] $(,)?) => {
-        #[allow(dead_code)]
+    (texts: [$($text:ident),* $(,)?], unread: [$($unread:ident),* $(,)?], lists: [$($list:ident: $length:literal),* $(,)?], plurals: [$($plural:ident),* $(,)?] $(,)?) => {
         pub struct Strings {
             pub other_language: &'static str,
             pub plural_rule: PluralRule,
             pub decimal_separator: &'static str,
             $(pub $text: &'static str,)*
+            $(#[allow(dead_code)] pub $unread: &'static str,)*
             $(pub $list: [&'static str; $length],)*
             $(pub $plural: Plural,)*
         }
 
         #[cfg(test)]
-        const TEXT_KEYS: &[&str] = &[$(stringify!($text)),*];
+        const TEXT_KEYS: &[&str] = &[$(stringify!($text),)* $(stringify!($unread)),*];
         #[cfg(test)]
         const LIST_KEYS: &[(&str, usize)] = &[$((stringify!($list), $length)),*];
         #[cfg(test)]
@@ -100,6 +100,7 @@ macro_rules! strings {
                 plural_rule,
                 decimal_separator: table.text("decimal_separator"),
                 $($text: table.text(stringify!($text)),)*
+                $($unread: table.text(stringify!($unread)),)*
                 $($list: table.list(stringify!($list)),)*
                 $($plural: table.plural(stringify!($plural), plural_rule),)*
             }
@@ -108,7 +109,7 @@ macro_rules! strings {
         #[cfg(test)]
         impl Strings {
             pub fn texts(&self) -> Vec<&'static str> {
-                let mut texts = vec![self.other_language, $(self.$text,)*];
+                let mut texts = vec![self.other_language, $(self.$text,)* $(self.$unread,)*];
                 $(texts.extend(self.$list);)*
                 $(texts.extend(self.$plural.0.iter().map(|(_, text)| *text));)*
                 texts
@@ -179,9 +180,9 @@ strings! {
         voice_microphone_failed,
         voice_off,
         voice_busy,
-        voice_badge,
         voice_words,
     ],
+    unread: [voice_badge],
     lists: [weekdays: 7, months: 12, step_labels: 3, step_names: 3],
     plurals: [in_range_more, in_range_count],
 }

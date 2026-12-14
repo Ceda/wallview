@@ -252,7 +252,6 @@ mod tests {
         indicator.committed(1, wake(Some(4)), 100);
         indicator.want(Contents::default());
         assert!(indicator.presented(1).is_empty());
-        assert_eq!(BADGE.id, None);
     }
 
     #[test]

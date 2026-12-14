@@ -416,7 +416,7 @@ impl Voice {
     }
 
     fn refused(&mut self, refusal: Refusal, at: u64, now: u64, awake: bool) {
-        if !awake {
+        if !awake || self.line.is_none() {
             return;
         }
         let (pose, chip, span) = refusal_look(refusal);
@@ -844,6 +844,14 @@ mod tests {
 
     fn voice_idle() -> Voice {
         voice(&[line(Phase::Idle, None, 3)])
+    }
+
+    #[test]
+    fn a_refusal_before_the_first_line_shows_nothing() {
+        let mut voice = Voice::default();
+        voice.apply(Message::Refused(Refusal::Busy, NOW), NOW, true);
+        assert!(!voice.shows(NOW));
+        assert_eq!(voice.look(NOW), None);
     }
 
     #[test]

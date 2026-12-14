@@ -131,6 +131,7 @@ pub fn draw(canvas: &mut Canvas, view: &View) {
 #[cfg(target_os = "linux")]
 pub fn prepare() {
     dashboard_background();
+    voice_screen::prepare();
 }
 
 pub(crate) fn dashboard_background() -> &'static Pixmap {

@@ -3,6 +3,7 @@ use std::time::Duration;
 pub const WIFI_GRACE: Duration = Duration::from_secs(20);
 pub const HOME_ASSISTANT_GRACE: Duration = Duration::from_secs(45);
 pub const SIGNED_OUT_HELP: Duration = Duration::from_secs(120);
+const UPDATE_DRAWS: bool = false;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -76,6 +77,7 @@ pub struct Situation {
     pub updating: bool,
     pub restarting: bool,
     pub voice: bool,
+    pub voice_listening: bool,
     pub identify: bool,
     pub info_open: bool,
     pub setup: bool,
@@ -109,11 +111,12 @@ pub fn service_screen(situation: &Situation) -> Screen {
 }
 
 pub fn choose(situation: &Situation) -> Screen {
+    let voice = situation.voice && (!situation.asleep() || (situation.sleep == Sleep::Clock && situation.voice_listening));
     let ordered = [
         (situation.prompt_due, Screen::Prompt),
-        (situation.updating && !situation.asleep(), Screen::Update),
+        (situation.updating && !situation.asleep() && (UPDATE_DRAWS || !voice), Screen::Update),
         (situation.restarting, Screen::Restart),
-        (situation.voice && !situation.asleep(), Screen::Voice),
+        (voice, Screen::Voice),
         (situation.identify, Screen::Identify),
         (situation.info_open, Screen::Info),
         (situation.setup, Screen::Setup),
@@ -150,6 +153,7 @@ mod tests {
             updating: true,
             restarting: true,
             voice: true,
+            voice_listening: false,
             identify: true,
             info_open: true,
             setup: true,
@@ -164,10 +168,10 @@ mod tests {
             page_over_setup: true,
         };
         let steps: [Step; 15] = [
-            (|s| s.prompt_due = false, Screen::Update),
-            (|s| s.updating = false, Screen::Restart),
+            (|s| s.prompt_due = false, Screen::Restart),
             (|s| s.restarting = false, Screen::Voice),
-            (|s| s.voice = false, Screen::Identify),
+            (|s| s.voice = false, Screen::Update),
+            (|s| s.updating = false, Screen::Identify),
             (|s| s.identify = false, Screen::Info),
             (|s| s.info_open = false, Screen::Setup),
             (|s| (s.setup, s.sleep) = (false, Sleep::Clock), Screen::Screensaver),
@@ -226,7 +230,13 @@ mod tests {
             ("voice over offline", Situation { voice: true, wifi_down_for: seconds(60), ..loaded() }, Screen::Voice),
             ("voice over signed out", Situation { voice: true, signed_out: true, ..loaded() }, Screen::Voice),
             ("voice over dashboard problem", Situation { voice: true, dashboard_problem: true, ..loaded() }, Screen::Voice),
-            ("update over voice", Situation { voice: true, updating: true, ..loaded() }, Screen::Update),
+            ("voice over update (no native update screen)", Situation { voice: true, updating: true, ..loaded() }, Screen::Voice),
+            ("update without voice", Situation { updating: true, ..loaded() }, Screen::Update),
+            (
+                "voice over update and the screensaver while listening",
+                Situation { voice: true, voice_listening: true, updating: true, sleep: Sleep::Clock, ..loaded() },
+                Screen::Voice,
+            ),
             ("restart over voice", Situation { voice: true, restarting: true, ..loaded() }, Screen::Restart),
             ("prompt over voice", Situation { voice: true, prompt_due: true, ..loaded() }, Screen::Prompt),
         ];
@@ -276,6 +286,11 @@ mod tests {
             assert_eq!(choose(&Situation { voice: true, sleep, ..loaded() }), asleep, "{sleep:?}");
         }
         assert_eq!(choose(&Situation { voice: true, sleep: Sleep::None, ..loaded() }), Screen::Voice);
+        let listening = Situation { voice: true, voice_listening: true, ..loaded() };
+        assert_eq!(choose(&Situation { sleep: Sleep::Clock, ..listening }), Screen::Voice);
+        assert_eq!(choose(&Situation { sleep: Sleep::Clock, voice_listening: false, ..listening }), Screen::Screensaver);
+        assert_eq!(choose(&Situation { sleep: Sleep::Black, ..listening }), Screen::DisplayOff);
+        assert_eq!(choose(&Situation { sleep: Sleep::Off, ..listening }), Screen::DisplayOff);
         assert_eq!(Screen::Voice.name(), "voice");
         assert!(!Screen::Voice.asleep());
     }
