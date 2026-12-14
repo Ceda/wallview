@@ -316,6 +316,7 @@ pub struct Voice {
     seen_outcome: Option<(u64, u64)>,
     resolved_run: Option<u64>,
     released: bool,
+    dismissed: bool,
 }
 
 fn pose_of(line: &Line) -> Option<Pose> {
@@ -397,6 +398,9 @@ impl Voice {
         let starts = appears || pose.is_some() && (new_run || before.is_some_and(|before| before.phase != line.phase));
         if new_run || appears || announced && starts {
             self.cover = None;
+        }
+        if new_run || announced && starts {
+            self.dismissed = false;
         }
         if announced && starts {
             self.words = None;
@@ -501,6 +505,9 @@ impl Voice {
         } else {
             let until = (at + span).min(now + span);
             if until > now {
+                if self.line.is_some_and(|line| pose_of(&line).is_none()) {
+                    self.dismissed = false;
+                }
                 self.hold = Some(Hold { run: self.line.map_or(0, |line| line.run), pose, chip: Some(chip), until });
             }
         }
@@ -516,8 +523,27 @@ impl Voice {
         self.words = Some(Words { text, until: now + WORDS_FOR });
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn tap(&mut self, now: u64) -> Option<u64> {
+        if self.dismissed || !self.showing(now) {
+            return None;
+        }
+        let run = self.line?.run;
+        self.dismissed = true;
+        self.released = true;
+        self.hold = None;
+        self.cover = None;
+        self.words = None;
+        Some(run)
+    }
+
+    fn hidden(&self) -> bool {
+        self.dismissed && self.line.is_some_and(|line| line.microphone != Some(Microphone::Speech))
+    }
+
     fn showing(&self, now: u64) -> bool {
-        self.line.as_ref().is_some_and(|line| pose_of(line).is_some()) || self.hold.is_some_and(|hold| now < hold.until)
+        let live = self.line.as_ref().is_some_and(|line| pose_of(line).is_some());
+        !self.hidden() && (live || self.hold.is_some_and(|hold| now < hold.until))
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -542,7 +568,7 @@ impl Voice {
     }
 
     pub fn look(&self, now: u64) -> Option<Look> {
-        let line = self.line.as_ref()?;
+        let line = self.line.as_ref().filter(|_| !self.hidden())?;
         let (pose, held_chip) = match pose_of(line) {
             Some(pose) => (pose, None),
             None => {
@@ -1094,5 +1120,61 @@ mod tests {
         voice.reset();
         assert_eq!(voice.overlay(NOW), Overlay::NONE);
         assert_eq!(voice.next_change(NOW), None);
+    }
+
+    #[test]
+    fn a_tap_leaves_at_once_and_stops_the_run_once() {
+        let mut voice = voice(&[line(Phase::Speaking, None, 7)]);
+        assert_eq!(voice.tap(NOW), Some(7));
+        assert!(!voice.shows(NOW));
+        assert_eq!(voice.look(NOW), None);
+        assert_eq!(voice.tap(NOW), None);
+        voice.apply(Message::Line(line(Phase::Speaking, None, 7)), NOW + 1, true);
+        assert!(!voice.shows(NOW + 1));
+        voice.apply(Message::Line(line(Phase::Idle, None, 7)), NOW + 2, true);
+        assert!(!voice.shows(NOW + 2));
+        voice.apply(Message::Line(line(Phase::Listening, SPEECH, 8)), NOW + 3, true);
+        assert!(voice.shows(NOW + 3));
+    }
+
+    #[test]
+    fn a_tap_while_listening_keeps_the_indicator_until_the_microphone_closes() {
+        let mut voice = voice(&[line(Phase::Listening, SPEECH, 7)]);
+        assert_eq!(voice.tap(NOW), Some(7));
+        assert_eq!(voice.overlay(NOW).listening_run, Some(7));
+        assert_eq!(voice.tap(NOW), None);
+        voice.apply(Message::Line(line(Phase::Thinking, None, 7)), NOW + 1, true);
+        assert!(!voice.shows(NOW + 1));
+        assert_eq!(voice.overlay(NOW + 1).listening_run, None);
+    }
+
+    #[test]
+    fn a_tap_dismisses_a_hold() {
+        let mut voice = voice(&[line(Phase::Speaking, None, 7), line(Phase::Idle, None, 7)]);
+        assert!(voice.shows(NOW));
+        assert_eq!(voice.tap(NOW), Some(7));
+        assert!(!voice.shows(NOW));
+        voice.apply(Message::Outcome(outcome(7, Finish::Failed, NOW)), NOW, true);
+        assert!(!voice.shows(NOW));
+        voice.apply(Message::Refused(Refusal::Muted, NOW + 1), NOW + 1, true);
+        assert!(voice.shows(NOW + 1));
+    }
+
+    #[test]
+    fn a_chime_after_a_stopped_answer_shows_and_stops_once_more() {
+        let mut voice = voice(&[line(Phase::Speaking, None, 7)]);
+        assert_eq!(voice.tap(NOW), Some(7));
+        voice.apply(Message::Line(line(Phase::Idle, None, 7)), NOW + 1, true);
+        voice.apply(Message::Line(line(Phase::Timer, None, 7)), NOW + 2, true);
+        assert!(voice.shows(NOW + 2));
+        assert_eq!(voice.tap(NOW + 3), Some(7));
+        voice.apply(Message::Line(line(Phase::Idle, None, 7)), NOW + 4, true);
+        assert!(!voice.shows(NOW + 4));
+    }
+
+    #[test]
+    fn a_tap_on_nothing_stops_nothing() {
+        assert_eq!(Voice::default().tap(NOW), None);
+        assert_eq!(voice(&[line(Phase::Idle, None, 7)]).tap(NOW), None);
     }
 }
