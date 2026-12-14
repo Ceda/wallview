@@ -176,6 +176,10 @@ impl EchoPath {
         }
     }
 
+    pub fn held_samples(&self) -> usize {
+        self.microphone.len() + if self.holding { BLOCK } else { 0 }
+    }
+
     pub fn push(&mut self, samples: &[f32]) -> Echo {
         let loopback = self.loopback.clone();
         let mut shared = loopback.lock().unwrap();

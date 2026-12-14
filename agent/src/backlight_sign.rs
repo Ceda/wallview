@@ -96,11 +96,12 @@ impl Sign {
         }
     }
 
-    pub fn write_level(&self, level: u32, max_brightness: u32, now: Instant, write: impl FnOnce(u32)) {
+    pub fn write_level(&self, level: u32, max_brightness: u32, now: Instant, write: impl FnOnce(u32), remember: impl FnOnce(u32)) {
         let level = level.clamp(1, max_brightness.max(1));
         match self.lock().as_mut() {
             Some(active) => {
                 active.level = level;
+                remember(level);
                 active.written = duty_at(level, max_brightness, now.saturating_duration_since(active.started));
                 write(active.written);
             }
@@ -282,10 +283,13 @@ mod tests {
         let now = Instant::now();
         let written = Cell::new(0);
         sign.start(MAX, now, || 833, |_| {}, |duty| { written.set(duty); true });
-        sign.write_level(200, MAX, now, |duty| written.set(duty));
+        let remembered = Cell::new(0);
+        sign.write_level(200, MAX, now, |duty| written.set(duty), |level| remembered.set(level));
+        assert_eq!(remembered.get(), 200);
         assert_eq!(written.get(), 80);
         assert_eq!(sign.read_level(|| 80), 200);
-        sign.write_level(1, MAX, now, |duty| written.set(duty));
+        sign.write_level(1, MAX, now, |duty| written.set(duty), |level| remembered.set(level));
+        assert_eq!(remembered.get(), 1);
         assert_eq!(written.get(), 3);
         sign.stop(|duty| written.set(duty), || {});
         assert_eq!(written.get(), 1);
@@ -295,7 +299,7 @@ mod tests {
     fn without_a_sign_a_level_is_written_as_it_is_and_a_frame_writes_nothing() {
         let sign = Sign::default();
         let written = Cell::new(0);
-        sign.write_level(700, MAX, Instant::now(), |duty| written.set(duty));
+        sign.write_level(700, MAX, Instant::now(), |duty| written.set(duty), |_| panic!("no sign, nothing to remember"));
         assert_eq!(written.get(), 700);
         sign.frame(MAX, Instant::now(), |_| panic!("no sign, no frame"));
     }

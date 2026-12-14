@@ -533,7 +533,7 @@ impl Worker {
             self.report_facts(&[]);
             self.send_out_levels(now);
             self.manage_listener(mode);
-            let (_, mut actions) = self.gate_step(now);
+            let (_, mut actions) = self.gate_step(now, &[]);
             self.hold_display();
             actions.extend(self.manage_microphone(now, mode));
             if actions.into_iter().any(|action| self.apply(action).is_err()) {
@@ -643,11 +643,14 @@ impl Worker {
         self.run = Some(Run::start(trigger, origin, measure::test_directory()));
     }
 
-    fn gate_observation(&self) -> Option<Observation> {
+    fn gate_observation(&self, pending: &[Action]) -> Option<Observation> {
+        if starts_run(pending) {
+            return None;
+        }
         let run = self.run.as_ref()?.id();
         (Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech)).then(|| {
             let (confirmed, left) = self.device.voice.indicator(run);
-            Observation { run, follow_up: self.pipeline.follow_up_run(), confirmed, left, display_awake: self.device.display_awake() }
+            Observation { run, follow_up: self.pipeline.follow_up_run(), confirmed, left, display_awake: self.device.display_awake(), streaming: self.pipeline.streaming() }
         })
     }
 
@@ -655,8 +658,8 @@ impl Worker {
         self.gate.signing() && self.device.backlight_sign_active()
     }
 
-    fn gate_step(&mut self, now: Instant) -> (Step, Vec<Action>) {
-        let step = self.gate.step(now, self.gate_observation());
+    fn gate_step(&mut self, now: Instant, pending: &[Action]) -> (Step, Vec<Action>) {
+        let step = self.gate.step(now, self.gate_observation(pending));
         if step.sign_started {
             if self.device.start_backlight_sign() {
                 self.gate.sign_written(Instant::now());
@@ -685,7 +688,10 @@ impl Worker {
         }
         if step.give_up {
             crate::log_warning!("voice: no indicator and no backlight sign within {} ms, the run ended", 2 * super::gate::FALLBACK.as_millis());
-            self.ended_by.get_or_insert(Finish::Stopped);
+            self.fail_run("no-indicator");
+            if !self.end_prelude_with_error() {
+                self.error_tone();
+            }
             actions.extend(self.pipeline.end_listening_run(now));
         }
         (step, actions)
@@ -907,7 +913,7 @@ impl Worker {
                 if std::mem::take(&mut self.pending_cue) {
                     self.cue();
                 }
-                let (_, gate_actions) = self.gate_step(now);
+                let (_, gate_actions) = self.gate_step(now, &actions);
                 actions.extend(gate_actions);
                 let admitted = self.gate.admits(captured, self.device.backlight_sign_active());
                 if self.pipeline.streaming() {
@@ -1769,7 +1775,7 @@ mod tests {
         for block in 0..60u64 {
             let at = now + Duration::from_millis(32 * block);
             let shown_at = now + Duration::from_millis(32 * confirmed_from_block);
-            let observation = Observation { run: 1, follow_up: false, confirmed: (block >= confirmed_from_block).then_some(shown_at), left: 0, display_awake: true };
+            let observation = Observation { run: 1, follow_up: false, confirmed: (block >= confirmed_from_block).then_some(shown_at), left: 0, display_awake: true, streaming: true };
             let step = gate.step(at, Some(observation));
             if step.sign_started {
                 gate.sign_written(at + Duration::from_millis(1));
@@ -1787,7 +1793,7 @@ mod tests {
         for button_only in [true, false] {
             let (now, first_kept, mut pipeline) = blocks_until_the_deadline(5, button_only);
             let first_kept = first_kept.unwrap();
-            assert_eq!(first_kept, now + Duration::from_millis(160));
+            assert_eq!(first_kept, now + Duration::from_millis(192));
             assert!(pipeline.tick(now + OPEN_MICROPHONE, Mode::Button).is_empty());
             assert!(pipeline.tick(first_kept + OPEN_MICROPHONE - Duration::from_millis(1), Mode::Button).is_empty());
             assert_eq!(pipeline.tick(first_kept + OPEN_MICROPHONE, Mode::Button), vec![Action::CheckSpeech]);
@@ -1797,7 +1803,7 @@ mod tests {
     #[test]
     fn with_the_sign_the_window_starts_at_the_first_block_after_the_sign_began() {
         let (now, first_kept, _) = blocks_until_the_deadline(1000, true);
-        assert_eq!(first_kept, Some(now + Duration::from_millis(32 * 17)));
+        assert_eq!(first_kept, Some(now + Duration::from_millis(32 * 18)));
     }
 
     fn turn(pipeline: &mut Pipeline, now: Instant, voice: &Voice, seen: &mut u64, mode: Mode) -> (Vec<Action>, bool) {

@@ -137,6 +137,12 @@ fn write_duty(duty: u32) -> bool {
     fs::write(Path::new(BACKLIGHT).join("brightness"), duty.to_string()).is_ok()
 }
 
+fn remember_sign_level(level: u32) {
+    if let Err(error) = remember_level(Path::new(LEVEL_FILE), level) {
+        crate::log_notice!("voice: cannot keep the backlight level in {LEVEL_FILE}: {error}");
+    }
+}
+
 fn set_duty(duty: u32) {
     write_duty(duty);
 }
@@ -359,17 +365,12 @@ impl Device {
 
     pub fn write_brightness(&self, value: u32) {
         let max_brightness = self.max_brightness().max(1);
-        self.backlight_sign.write_level(value, max_brightness, Instant::now(), set_duty);
+        self.backlight_sign.write_level(value, max_brightness, Instant::now(), set_duty, remember_sign_level);
     }
 
     pub fn start_backlight_sign(&self) -> bool {
         let read = || read_number(Path::new(BACKLIGHT).join("brightness")).unwrap_or(0.0) as u32;
-        let remember = |level| {
-            if let Err(error) = remember_level(Path::new(LEVEL_FILE), level) {
-                crate::log_notice!("voice: cannot keep the backlight level in {LEVEL_FILE}: {error}");
-            }
-        };
-        let started = self.backlight_sign.start(self.max_brightness().max(1), Instant::now(), read, remember, write_duty);
+        let started = self.backlight_sign.start(self.max_brightness().max(1), Instant::now(), read, remember_sign_level, write_duty);
         if !started && !self.backlight_sign.active() {
             forget_level(Path::new(LEVEL_FILE));
         }

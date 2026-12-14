@@ -227,6 +227,7 @@ fn spawn_reader(
     mut source: impl Read + Send + 'static,
     mut conditioner: Conditioner,
     gain: impl Fn() -> i32 + Send + 'static,
+    backlog: impl Fn() -> usize + Send + 'static,
     deliver: impl Fn(Chunk) -> bool + Send + 'static,
     ended: impl FnOnce(&AtomicBool) + Send + 'static,
     stopping: Arc<AtomicBool>,
@@ -237,7 +238,7 @@ fn spawn_reader(
             match source.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(length) => {
-                    for chunk in conditioner.push(&buffer[..length], gain()) {
+                    for chunk in conditioner.push_with_backlog(&buffer[..length], gain(), backlog()) {
                         if !deliver(chunk) {
                             return;
                         }
@@ -281,7 +282,7 @@ impl Capture {
             let stopping = Arc::new(AtomicBool::new(false));
             let feeding = Arc::new(AtomicBool::new(injection == measure::Injection::WakeWord));
             let input = InjectedInput::new(file, feeding.clone(), stopping.clone());
-            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, deliver, ended, stopping.clone())?;
+            let reader = spawn_reader(input, Conditioner::new().metered(meter), gain, || 0, deliver, ended, stopping.clone())?;
             return Ok(Capture { child: None, reader: Some(reader), stopping, reference: None, watcher: None, test_input: Some(feeding) });
         }
         let (rate, channels) = (SAMPLE_RATE.to_string(), CAPTURE_CHANNELS.to_string());
@@ -319,7 +320,8 @@ impl Capture {
             }
         }
         let stopping = Arc::new(AtomicBool::new(false));
-        match spawn_reader(stdout, conditioner.metered(meter), gain, deliver, ended, stopping.clone()) {
+        let descriptor = stdout.as_raw_fd();
+        match spawn_reader(stdout, conditioner.metered(meter), gain, move || piped_bytes(descriptor), deliver, ended, stopping.clone()) {
             Ok(reader) => Ok(Capture { child: Some(child), reader: Some(reader), stopping, reference, watcher, test_input: None }),
             Err(error) => {
                 stop(&mut child);
@@ -462,10 +464,18 @@ fn spawn_player(format: Format, prelude: bool) -> io::Result<Player> {
     Ok(Player { child, stdin })
 }
 
-fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
+fn piped_bytes_of(descriptor: std::os::fd::RawFd) -> Option<usize> {
     let mut bytes: libc::c_int = 0;
-    let read = unsafe { libc::ioctl(stdin.as_raw_fd(), libc::FIONREAD as _, &mut bytes) };
-    (read == 0).then(|| usize::try_from(bytes).unwrap_or(0) / 2)
+    let read = unsafe { libc::ioctl(descriptor, libc::FIONREAD as _, &mut bytes) };
+    (read == 0).then(|| usize::try_from(bytes).unwrap_or(0))
+}
+
+fn piped_bytes(descriptor: std::os::fd::RawFd) -> usize {
+    piped_bytes_of(descriptor).unwrap_or(0)
+}
+
+fn piped_samples(stdin: &impl AsRawFd) -> Option<usize> {
+    piped_bytes_of(stdin.as_raw_fd()).map(|bytes| bytes / 2)
 }
 
 impl Playback {

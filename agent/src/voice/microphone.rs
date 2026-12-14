@@ -52,6 +52,15 @@ impl Output {
     }
 }
 
+pub fn queued_samples(backlog_bytes: usize, echo_samples: usize, lookahead: usize, pending_samples: usize) -> usize {
+    backlog_bytes / (CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES) + echo_samples + lookahead + pending_samples
+}
+
+pub fn capture_start(now: Instant, queued_samples: usize, chunks_from_the_end: usize) -> Instant {
+    let samples = queued_samples + CHUNK_SAMPLES * chunks_from_the_end;
+    now.checked_sub(Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE))).unwrap_or(now)
+}
+
 pub struct Conditioner {
     settle: usize,
     high_pass: Biquad,
@@ -141,6 +150,10 @@ impl Conditioner {
     }
 
     pub fn push(&mut self, interleaved: &[u8], gain_db: i32) -> Vec<Chunk> {
+        self.push_with_backlog(interleaved, gain_db, 0)
+    }
+
+    pub fn push_with_backlog(&mut self, interleaved: &[u8], gain_db: i32, backlog_bytes: usize) -> Vec<Chunk> {
         let (stream_factor, wake_factor) = (factor(gain_db), factor(WAKE_GAIN_DB));
         let frame_bytes = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
         self.partial.extend_from_slice(interleaved);
@@ -179,14 +192,12 @@ impl Conditioner {
         self.wake.limiter.resync();
         let now = Instant::now();
         let ready = self.stream.pending.len() / (CHUNK_SAMPLES * 2);
-        let waiting = Duration::from_secs_f64((self.stream.pending.len() % (CHUNK_SAMPLES * 2)) as f64 / 2.0 / f64::from(SAMPLE_RATE));
-        let length = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / f64::from(SAMPLE_RATE));
+        let queued = queued_samples(backlog_bytes, self.echo.as_ref().map_or(0, EchoPath::held_samples), self.stream.limiter.lookahead(), self.stream.pending.len() % (CHUNK_SAMPLES * 2) / 2);
         let mut chunks = Vec::new();
         for index in 0..ready {
             let stream = self.stream.pending.drain(..CHUNK_SAMPLES * 2).collect();
             let wake = WakeChunk(self.wake.pending.drain(..CHUNK_SAMPLES * 2).collect());
-            let later = waiting + length * (ready - index) as u32;
-            chunks.push(Chunk { wake, stream, captured: now.checked_sub(later).unwrap_or(now) });
+            chunks.push(Chunk { wake, stream, captured: capture_start(now, queued, ready - index) });
         }
         chunks
     }
@@ -258,6 +269,35 @@ mod tests {
         let last = chunks.last().unwrap();
         assert!(last.captured + length <= after + Duration::from_micros(10));
         assert!(chunks[0].captured + length * chunks.len() as u32 + Duration::from_millis(32) > before);
+    }
+
+    #[test]
+    fn the_queued_latency_adds_the_pipe_the_echo_fifo_the_look_ahead_and_the_partial_block() {
+        let frame = CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES;
+        assert_eq!(queued_samples(0, 0, 0, 0), 0);
+        assert_eq!(queued_samples(512 * frame, 0, 0, 0), 512);
+        assert_eq!(queued_samples(512 * frame + frame - 1, 0, 0, 0), 512);
+        assert_eq!(queued_samples(512 * frame, 300, 80, 100), 992);
+    }
+
+    #[test]
+    fn a_chunk_starts_its_own_length_plus_everything_queued_behind_it_before_now() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let at = |samples: usize, chunks: usize| now.duration_since(capture_start(now, samples, chunks));
+        assert_eq!(at(0, 1), Duration::from_millis(32));
+        assert_eq!(at(0, 3), Duration::from_millis(96));
+        assert_eq!(at(1600, 1), Duration::from_millis(132));
+        assert_eq!(at(160, 2), Duration::from_millis(74));
+    }
+
+    #[test]
+    fn a_backlog_in_the_pipe_moves_every_stamp_earlier() {
+        let data = capture(&vec![(0, 0); SAMPLE_RATE as usize]);
+        let plain = Conditioner::new().push(&data, 0);
+        let behind = Conditioner::new().push_with_backlog(&data, 0, 8000 * CAPTURE_CHANNELS * CAPTURE_SAMPLE_BYTES);
+        assert_eq!(plain.len(), behind.len());
+        let shift = plain[3].captured.duration_since(behind[3].captured);
+        assert!(shift.abs_diff(Duration::from_millis(500)) < Duration::from_millis(50), "{shift:?}");
     }
 
     #[test]
