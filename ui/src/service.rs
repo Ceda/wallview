@@ -67,7 +67,7 @@ fn picture_of(wanted: Option<&Drawn>, mut render: impl FnMut(Kind, &Overlay) -> 
     match wanted? {
         Drawn::Frame(kind, _, _, overlay) => {
             let mut bytes = vec![0; BUFFER_BYTES];
-            copy_pixmap(&render(*kind, &Overlay { badge: None, ..overlay.clone() }), 255, &mut bytes);
+            copy_pixmap(&render(*kind, overlay), 255, &mut bytes);
             Some(bytes)
         }
         Drawn::Black => Some([0, 0, 0, 255].repeat(BUFFER_BYTES / 4)),
@@ -572,8 +572,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 let under = picture_of(wanted.as_ref(), |kind, overlay| {
                     crate::draw(&fonts, &View { kind, facts: &current, strings, time, overlay }).0
                 });
-                let badged = wanted.as_ref().is_some_and(|drawn| contents_of(drawn).badge.is_some());
-                active.leave(under, badged, clock_ms);
+                active.leave(under, clock_ms);
                 left_for = Some(wanted.clone());
             }
             _ => {}

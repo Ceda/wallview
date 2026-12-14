@@ -190,7 +190,7 @@ fn glows(figure: &Figure) -> Vec<Sprite> {
         return sprites;
     }
     for (side, eye) in figure.eyes.iter().enumerate() {
-        let open = ((eye.height - LINE_HEIGHT) / (EYE_HEIGHT * ERROR_SQUINT - LINE_HEIGHT)).clamp(0.0, 1.0);
+        let open = ((eye.height - LINE_HEIGHT) / (0.7 * EYE_HEIGHT * ERROR_SQUINT - LINE_HEIGHT)).clamp(0.0, 1.0);
         let tilted = figure.glow_alpha * figure.tilted * open;
         let upright = figure.glow_alpha - tilted;
         if upright > VISIBLE {

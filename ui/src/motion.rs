@@ -1643,6 +1643,30 @@ mod tests {
     }
 
     #[test]
+    fn a_filler_word_cut_short_keeps_the_eyes_where_they_are() {
+        for cut in [30, 90, 400, 1_000] {
+            for leaves in [true, false] {
+                let mut motion = Motion::new(Pose::Thinking, 1, START);
+                motion.blink_at = u64::MAX;
+                run(&mut motion, START, START + 1_984);
+                motion.filler(START + 2_050, START + 2_900, vec![220; 26], START + 2_000);
+                let mut frames = every_millisecond(&mut motion, START + 1_985, START + 2_000 + cut);
+                if leaves {
+                    motion.leave(START + 2_000 + cut);
+                    frames.extend(every_millisecond(&mut motion, START + 2_001 + cut, START + 2_100 + cut));
+                    motion.show(Pose::Listening, START + 2_100 + cut);
+                    frames.extend(every_millisecond(&mut motion, START + 2_101 + cut, START + 2_600 + cut));
+                } else {
+                    motion.show(Pose::Speaking, START + 2_000 + cut);
+                    frames.extend(every_millisecond(&mut motion, START + 2_001 + cut, START + 2_600 + cut));
+                }
+                motion.blink_at = u64::MAX;
+                assert_continuous(&frames, &format!("cut after {cut}, leaves {leaves}"));
+            }
+        }
+    }
+
+    #[test]
     fn a_still_pose_is_the_same_every_time() {
         for pose in POSES {
             assert_eq!(Motion::still(pose), Motion::still(pose), "{pose:?}");

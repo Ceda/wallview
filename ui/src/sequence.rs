@@ -210,7 +210,7 @@ impl<'a> Player<'a> {
                 }
                 Event::Leave => {
                     if let Some(stage) = &mut self.stage {
-                        stage.leave(self.under.clone(), false, now);
+                        stage.leave(self.under.clone(), now);
                     }
                 }
             }

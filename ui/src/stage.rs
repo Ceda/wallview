@@ -17,7 +17,6 @@ pub struct Stage {
     overlay: Overlay,
     label: Option<Label>,
     badge: Option<Label>,
-    badge_below: bool,
     solid: bool,
     worded: Look,
     pending: Option<(u64, Option<Label>)>,
@@ -49,7 +48,6 @@ impl Stage {
             overlay,
             label,
             badge: None,
-            badge_below: false,
             worded: look,
             pending: None,
             under,
@@ -134,10 +132,9 @@ impl Stage {
         self.motion.leaving()
     }
 
-    pub fn leave(&mut self, under: Option<Vec<u8>>, badge_below: bool, now: u64) {
+    pub fn leave(&mut self, under: Option<Vec<u8>>, now: u64) {
         if self.motion.leaving() {
-            if self.under != under || self.badge_below != badge_below {
-                self.badge_below = badge_below;
+            if self.under != under {
                 self.solid = under.as_deref().is_some_and(solid);
                 self.under = under;
                 self.filled = [false; BUFFERS];
@@ -145,7 +142,6 @@ impl Stage {
             return;
         }
         self.motion.leave(now);
-        self.badge_below = badge_below;
         self.pending = None;
         if self.overlay.look.as_ref().and_then(|look| look.chip).is_some_and(|chip| chip.listens()) {
             self.label = None;
@@ -216,7 +212,7 @@ impl Stage {
         let repaint = if full { Area::WHOLE } else { content.union(self.drawn[index]) };
         voice_render::paint(&figure, label, self.under.as_deref(), repaint, target);
         if let Some(badge) = &self.badge {
-            let alpha = if self.motion.leaving() && !self.badge_below { figure.backdrop } else { 1.0 };
+            let alpha = if self.motion.leaving() { figure.backdrop } else { 1.0 };
             voice_render::stamp(badge, alpha, repaint, target);
         }
         self.filled[index] = figure.backdrop >= 1.0;
@@ -325,7 +321,7 @@ mod tests {
     fn a_chip_that_comes_back_after_the_eyes_left_fades_in() {
         let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
         whole(&mut stage, 3_000);
-        stage.leave(None, false, 3_000);
+        stage.leave(None, 3_000);
         whole(&mut stage, 3_320);
         stage.show(showing(Some(Chip::Busy), None), text(), 3_320);
         assert_eq!(label_at(&mut stage, 3_320), 0.0);
@@ -353,27 +349,16 @@ mod tests {
         stage.set_badge(text().as_ref());
         whole(&mut stage, 3_000);
         assert_eq!(stage.confirms(badge), badge);
-        stage.leave(None, false, 3_000);
+        stage.leave(None, 3_000);
         assert_eq!(stage.confirms(badge), None);
         assert_eq!(whole(&mut stage, 3_500)[..4], [0; 4]);
-    }
-
-    #[test]
-    fn a_badge_that_the_screen_below_has_too_stays_steady_while_leaving() {
-        let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
-        stage.set_badge(text().as_ref());
-        whole(&mut stage, 3_000);
-        stage.leave(Some([0, 0, 0, 255].repeat(BUFFER_BYTES / 4)), true, 3_000);
-        for now in [3_100, 3_300, 3_600] {
-            assert_eq!(whole(&mut stage, now)[..4], [255; 4], "{now}");
-        }
     }
 
     #[test]
     fn another_chip_on_an_early_reopen_waits_for_the_old_one_to_fade() {
         let mut stage = Stage::enter(showing(Some(Chip::Busy), None), text(), None, 1, 1_000).expect("a look");
         whole(&mut stage, 3_000);
-        stage.leave(None, false, 3_000);
+        stage.leave(None, 3_000);
         whole(&mut stage, 3_016);
         stage.show(showing(Some(Chip::Timer), None), text(), 3_032);
         assert!(stage.pending.is_some() && label_at(&mut stage, 3_040) > 0.5);
@@ -393,7 +378,7 @@ mod tests {
         whole(&mut stage, 3_000);
         assert!(stage.opaque(3_000));
         let clock = [1, 2, 3, 255].repeat(BUFFER_BYTES / 4);
-        stage.leave(Some(clock.clone()), false, 3_000);
+        stage.leave(Some(clock.clone()), 3_000);
         assert!(stage.leaving() && stage.opaque(3_100) && !stage.gone(3_100));
         assert!(stage.gone(3_600));
         assert!(whole(&mut stage, 3_600) == clock);
