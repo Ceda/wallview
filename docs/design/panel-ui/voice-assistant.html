@@ -246,7 +246,7 @@ const NIGHT = { eyes: 0.4, glow: 0.3 };
 const TAP_GUARD = 150, WORDS_MS = 3000, WORDS_OUT = 300;
 const LEVEL = { wire: [-70, -10], in: [-54, -12], out: [-46, -10], shape: 1.35, lead: 50 };
 const EYE_SPRING = { w: 28, z: 0.85 };
-const SACCADE = { first: 250, dart: 190, holds: [1100, 1450, 950, 1600], targets: [21, -18, 10.5, -21], lag: 8, gap: 4.5, dip: 3.75 };
+const SACCADE = { first: 450, resume: 250, dart: 190, holds: [1100, 1450, 950, 1600], targets: [21, -18, 10.5, -21], lag: 8, gap: 4.5, dip: 3.75 };
 const BREATH = { amount: 0.03, period: 3200 };
 const RISE = { y: -21, dur: 260 };
 const EXIT = { close: 120, fadeAt: 70, fade: 80, backdropAt: 120, backdrop: 150 };
@@ -310,7 +310,8 @@ backdrop.height = 480;
 })();
 
 const params = {};
-function param(name, v) { params[name] = { base: v, segs: [] }; }
+const DEFAULTS = {};
+function param(name, v) { params[name] = { base: v, segs: [] }; DEFAULTS[name] = v; }
 function jump(name, v) { params[name].base = v; params[name].segs = []; }
 function target(name) { const p = params[name]; return p.segs.length ? p.segs[p.segs.length - 1].to : p.base; }
 [["backdrop", 0], ["eyes", 0], ["open", CLOSED], ["scale", 1], ["gx", 0], ["gy", 0], ["squint", 1], ["tilt", 0], ["raise", 1],
@@ -470,7 +471,7 @@ function hear(key) {
 }
 
 const OPENING = { wake: "listen", listening: "listen", followup: "listen", thinking: "cut", speaking: "cut", announcing: "sound", timer: "sound", error: "cut", unreachable: "cut", micoff: "cut", voiceoff: "cut", busy: "cut" };
-function showOverlay(opening) {
+function showOverlay(opening, glowAlpha) {
 	if (state !== "hidden" && state !== "leaving") return null;
 	clearTimeout(leaveTimer);
 	clearTimeout(darkTimer);
@@ -503,8 +504,10 @@ function showOverlay(opening) {
 	const delay = fromLeave ? 0 : 30;
 	set("eyes", 1, 100, "enter", delay);
 	set("open", 1, 320, "spring", delay);
-	setGlow(opening === "sound" ? COLOR.violet : COLOR.cyan, 0.7, 320, delay);
-	set("glowA", 0.7, 260, "enter", delay);
+	const c = opening === "sound" ? COLOR.violet : COLOR.cyan;
+	if (fromLeave) ["gr", "gg", "gb"].forEach((n, i) => set(n, c[i], 300));
+	else ["gr", "gg", "gb"].forEach((n, i) => jump(n, c[i]));
+	set("glowA", glowAlpha, 260, "enter", delay);
 	return opening;
 }
 function freezeGaze(now) {
@@ -559,7 +562,8 @@ const OUTCOME = {
 function enter(next) {
 	const prev = state;
 	let opening = null;
-	if (next !== "hidden" && next !== "exit") opening = showOverlay(OPENING[next]);
+	if (next !== "hidden" && next !== "exit") opening = showOverlay(OPENING[next], next === "announcing" ? 0.75 : 0.7);
+	const opened = opening === "listen" || opening === "sound";
 	const fillerCut = filler !== null && performance.now() < filler.end;
 	const thoughtFor = performance.now() - thinkingAt;
 	state = next;
@@ -592,7 +596,7 @@ function enter(next) {
 		speaker = "–";
 		since.listening = performance.now();
 		resetPose(true);
-		setGlow(COLOR.cyan, 0.7, 300);
+		if (!opened) setGlow(COLOR.cyan, 0.7, 300);
 		set("scale", 1.06, 200);
 		set("band", BAND.listening, 300);
 		set("haloIn", 1, 200, "enter");
@@ -609,7 +613,7 @@ function enter(next) {
 		const riseAt = dip ? dip.t0 + dip.dur - now : 0;
 		if (dip) params.gy.segs = [dip];
 		set("gy", RISE.y, RISE.dur, "move", riseAt);
-		since.thinking = now + riseAt + span(RISE.dur);
+		since.thinking = now + riseAt + span(RISE.dur) + SACCADE.first;
 		if (prev !== "thinking") { thinkingAt = now; sacDir = 1; }
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
@@ -625,7 +629,7 @@ function enter(next) {
 		speaker = next === "announcing" ? "announcement chime, then the message" : prev !== "thinking" ? "answer" : thoughtFor > 10000 ? "answer, in its own aplay stream: the thinking sound had faded out" : fillerCut ? "answer; the filler word and the thinking sound fade out under it in 25 ms" : "answer; the thinking sound fades out under it in 25 ms";
 		level.outQ = [];
 		resetPose(true);
-		setGlow(COLOR.violet, 0.75, 400);
+		if (!opened) setGlow(COLOR.violet, 0.75, 400);
 		set("band", BAND.speaking, 300);
 		set("haloOut", 1, 240, "enter");
 		set("bob", 1, 240);
@@ -638,7 +642,7 @@ function enter(next) {
 		speaker = "timer chime, three times";
 		since.timer = performance.now();
 		resetPose(true);
-		setGlow(COLOR.violet, 0.7, 400);
+		if (!opened) setGlow(COLOR.violet, 0.7, 400);
 		set("haloFixed", 1, 300, "enter");
 		since.sway = since.timer + (opening ? SWAY.at : 0);
 		set("sway", 1, 300, "move", since.sway - since.timer);
@@ -681,11 +685,12 @@ function enter(next) {
 	if (next !== "micoff" && next !== "voiceoff" && target("open") !== 1) set("open", 1, 200, "enter");
 	if (opening === "cut") settle();
 	if (next === "busy") {
-		const d = opening === "cut" ? span(80) : 0;
 		if (motionMode() === "full") {
+			const d = opening === "cut" ? 80 : 0;
 			set("squint", 0.72, 100, "enter", d);
-			set("squint", 0.76, 140, "move", d + span(100));
-		} else set("squint", 0.76, 140, "move", d);
+			set("squint", 0.76, 140, "move", d + 100);
+		} else if (opening === "cut") jump("squint", 0.76);
+		else set("squint", 0.76, 150);
 	}
 	markButtons();
 }
@@ -740,9 +745,7 @@ function hideNow() {
 	clearTimeout(leaveTimer);
 	state = "hidden";
 	screenEl.classList.add("hidden-overlay");
-	Object.keys(params).forEach(n => jump(n, target(n)));
-	["backdrop", "eyes", "glowA", "haloIn", "haloOut", "haloFixed", "hold"].forEach(n => jump(n, 0));
-	jump("open", CLOSED);
+	Object.keys(params).forEach(n => jump(n, DEFAULTS[n]));
 	frozenX = [0, 0];
 	frozenY = 0;
 	wordsEl.classList.remove("leaving");
@@ -830,7 +833,7 @@ function fillerWord(dur) {
 	if (state !== "thinking") return;
 	if (fillerBlocked) { note("No filler word: this follow-up comes after a run that played one."); return; }
 	const now = performance.now();
-	const el = now - since.thinking - SACCADE.first;
+	const el = now - since.thinking;
 	freezeGaze(now);
 	if (el > 0) sacDir = -Math.sign(saccadeTarget(el)) * sacDir;
 	filler = { start: now + FILLER.event, end: now + FILLER.event + dur };
@@ -850,7 +853,7 @@ function fillerWord(dur) {
 		set("squint", 0.74, 300);
 		set("asym", 0.06, 300);
 		set("fillerBob", 0, 200);
-		since.thinking = performance.now() + span(300);
+		since.thinking = performance.now() + span(300) + SACCADE.resume;
 		jump("glance", 1);
 	}, FILLER.event + dur + FILLER.quiet));
 	note("Filler word " + FILLER.at + " ms after STT_END: the eyes centre and nod along with it, then go back to thinking.");
@@ -948,7 +951,7 @@ const RUNS = {
 	timer() {
 		newRun();
 		later(0, () => enter("timer"));
-		later(3000, () => outcome("ok", 2000));
+		later(3100, () => outcome("ok", 2000));
 	},
 	listentimer() {
 		newRun();
@@ -970,7 +973,7 @@ const RUNS = {
 		newRun();
 		later(0, () => enter("timer"));
 		later(1200, () => { facts.muted = true; refuse("refused:muted", 2500); });
-		later(3000, () => outcome("ok", 2000));
+		later(3100, () => outcome("ok", 2000));
 	},
 	unreachable() { later(0, () => refuse("refused:no-session", 3000)); },
 	muted() { later(0, () => { facts.muted = true; setMicrophone(idleMicrophone()); refuse("refused:muted", 2500); }); },
@@ -1245,13 +1248,13 @@ function saccade(t) {
 	return s.from + (s.to - s.from) * EASE.enter(s.p);
 }
 function saccadeDip(now) {
-	const t = now - since.thinking - SACCADE.first;
+	const t = now - since.thinking;
 	if (t <= 0) return 0;
 	const p = saccadeStep(t).p;
-	return p < 1 ? SACCADE.dip * Math.sin(Math.PI * p) : 0;
+	return p < 1 ? SACCADE.dip * Math.sin(Math.PI * EASE.enter(p)) : 0;
 }
 function gazeX(now, side) {
-	const t = now - since.thinking - SACCADE.first;
+	const t = now - since.thinking;
 	const lead = sacDir * saccade(t);
 	const trail = sacDir * saccade(t - SACCADE.lag);
 	const split = Math.max(-SACCADE.gap, Math.min(SACCADE.gap, lead - trail));
