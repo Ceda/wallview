@@ -26,7 +26,7 @@
   "issues": {
     "kiosk_account": {
       "title": "Vérifiez le compte du kiosque WallView",
-      "description": "La connexion du kiosque est suspendue. Dans Paramètres → Personnes → Utilisateurs, vérifiez que WallView est un utilisateur standard actif nommé WallView, limité au réseau local et réservé aux panneaux. Si le changement était volontaire, laissez la connexion désactivée. Pour reprendre, rétablissez le compte dédié et appuyez sur « Sign in again » sur chaque appareil ESPHome. Si le compte a été supprimé ou réaffecté, supprimez toutes les entrées WallView et approuvez de nouveau les panneaux."
+      "description": "Les nouvelles connexions du kiosque sont suspendues. Dans Paramètres → Personnes → Utilisateurs, vérifiez la propriété `{property}` du compte WallView. Ce compte standard doit être actif, nommé WallView, limité au réseau local et réservé aux panneaux. Si le changement était volontaire, laissez les connexions suspendues. Après correction, utilisez « Sign in again » uniquement sur les panneaux concernés. Un compte supprimé peut être recréé à la connexion si son nom est disponible."
     },
     "esphome_missing": {
       "title": "Ajoutez {name} dans ESPHome",
