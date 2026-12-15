@@ -284,7 +284,7 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   }
 
   private holdClaim(target: HTMLElement): HoldClaim | undefined {
-    if (!this.answers(target)) return undefined;
+    if (!this.answers(target) || !this.hold.matches(this.stateObj)) return undefined;
     const action = target.dataset.action ?? "";
     return { key: `${this.config.entity}|${action}|${this.stateObj?.state}`, action, ms: Number(target.dataset.hold) || HOLD_MS };
   }
@@ -300,7 +300,7 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   }
 
   protected updated(): void {
-    this.hold.verify();
+    this.hold.rendered(this.stateObj);
   }
 
   protected willUpdate(changed: PropertyValues): void {

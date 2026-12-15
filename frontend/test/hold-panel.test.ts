@@ -101,6 +101,23 @@ describe("a hold while the display is off", () => {
     return next;
   };
 
+  it.each([true, false])("blocks holds after remount and accepts a fresh wake touch (off before removal: %s)", async (before) => {
+    const { hass, calls } = home();
+    const panel = await mount(hass);
+    if (!before) panel.remove();
+    const off = set(panel, hass, "light.display", "off");
+    if (before) panel.remove();
+    document.body.append(panel);
+    await settle();
+    press(sceneNode(panel));
+    await settle(1200);
+    expect(calls).toEqual([]);
+    set(panel, off, "light.display", "on");
+    press(sceneNode(panel));
+    await settle(1200);
+    expect(calls).toEqual(["scene.turn_on"]);
+  });
+
   it("does not start a hold on a panel whose display is already off", async () => {
     const { hass, calls } = home();
     const panel = await mount(hass);

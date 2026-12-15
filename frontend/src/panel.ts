@@ -2,7 +2,7 @@ import { html, render } from "lit";
 import type { WallViewCard } from "./cards/base";
 import { hasDetails } from "./cards/tile";
 import { loadDetails } from "./lazy";
-import { blockHolds, GESTURE_RESET } from "./press";
+import { GESTURE_RESET } from "./press";
 import { formatTime, numberFormat, useHomeTimeZone } from "./fmt";
 import { domainOf, type HomeAssistant, type PanelInfo } from "./hass";
 import { t } from "./i18n";
@@ -281,6 +281,7 @@ export class WallViewPanel extends HTMLElement {
       if (this.wanted) this.tryWanted();
       return;
     }
+    this.display?.receive(this._hass);
     this.connection(this._hass.connected);
     const urlPath = this.dashboardPath();
     if (urlPath && !this.unsubscribe) this.subscribe(urlPath).catch(() => undefined);
@@ -292,7 +293,6 @@ export class WallViewPanel extends HTMLElement {
   }
 
   disconnectedCallback(): void {
-    blockHolds(false);
     useHomeTimeZone(false);
     window.removeEventListener("pointerdown", this.windowDown, { capture: true });
     window.removeEventListener("pointerup", this.windowUp, { capture: true });
@@ -929,7 +929,7 @@ export class WallViewPanel extends HTMLElement {
         const off = h.states[id]?.state === "off";
         if (off === this.displayOff) return;
         this.displayOff = off;
-        blockHolds(off);
+        this.toggleAttribute("data-display-off", off);
         window.dispatchEvent(new Event(GESTURE_RESET));
         this.stack.at(-1)?.element.setActive(!off);
         if (off) for (const card of this.latestCards) card.paused = true;
