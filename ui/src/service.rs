@@ -807,6 +807,7 @@ pub fn run(options: Options) -> Result<(), String> {
             }
         }
         let mut sweeping = false;
+        let mut minute_rolled = false;
         if let Some(sweeper) = sweep.as_mut() {
             let steady = stage.is_none()
                 && showing.is_none()
@@ -817,6 +818,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 && shown.as_ref().is_some_and(|shown| sweeps(&shown.drawn));
             let (minute, second) = minute_clock();
             sweeping = steady && sweeper.minute() == minute;
+            minute_rolled = steady && sweeper.minute() != minute;
             if sweeping && now >= sweep_at {
                 let presented = presenter.present_part(
                     |index, target| {
@@ -877,6 +879,9 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         if sweeping {
             timeout = timeout.min(sweep_at.saturating_duration_since(now));
+        }
+        if minute_rolled {
+            timeout = timeout.min(SWEEP_EVERY);
         }
         if let Some(change) = hiding.and_then(|current| current.next_change(now)) {
             timeout = timeout.min(change);

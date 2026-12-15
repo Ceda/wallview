@@ -50,6 +50,7 @@ class Ui:
             try:
                 line = self.reader.readline()
             except OSError:
+                self.reader = self.client.makefile("rb")
                 return False
             if not line:
                 return False
