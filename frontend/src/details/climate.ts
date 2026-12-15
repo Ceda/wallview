@@ -11,6 +11,11 @@ const MODE_ICONS: Record<string, IconName> = { off: "power", heat: "flame", cool
 
 export const orderedModes = (modes: string[]): string[] => [...modes].sort((a, b) => (MODE_ORDER.indexOf(a) + 100) % 100 - (MODE_ORDER.indexOf(b) + 100) % 100);
 
+const targetOf = (s: HassEntity): number | undefined => {
+  const value = s.attributes.temperature;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+};
+
 const decimals = (step: number): number => (String(step).split(".")[1] ?? "").length;
 
 export const stepTarget = (value: number, step: number, direction: 1 | -1, min: number, max: number): number =>
@@ -64,8 +69,8 @@ export class WallViewClimateDetail extends WallViewDetail {
     }
     if (!s || !hass || this.disconnected) return;
     if (action === "minus" || action === "plus") {
-      const current = this.target ?? Number(s.attributes.temperature);
-      if (!Number.isFinite(current)) return;
+      const current = this.target ?? targetOf(s);
+      if (current === undefined) return;
       const { step, min, max } = this.limits(s);
       this.target = stepTarget(current, step, action === "plus" ? 1 : -1, min, max);
       this.unsent = true;
@@ -99,6 +104,10 @@ export class WallViewClimateDetail extends WallViewDetail {
       return;
     }
     if (!s || !this.hass || target === undefined) return;
+    if (targetOf(s) === undefined) {
+      this.target = undefined;
+      return;
+    }
     const id = s.entity_id;
     const { step } = this.limits(s);
     this.expect.set("target", (h) => sameTarget(h.states[id]?.attributes.temperature, target, step));
@@ -120,6 +129,10 @@ export class WallViewClimateDetail extends WallViewDetail {
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
+    if (this.stateObj && targetOf(this.stateObj) === undefined) {
+      window.clearTimeout(this.sendTimer);
+      this.unsent = false;
+    }
     if (!this.unsent && !this.expect.has("target")) this.target = undefined;
     if (!this.expect.has("mode")) this.pendingMode = undefined;
   }
@@ -141,9 +154,8 @@ export class WallViewClimateDetail extends WallViewDetail {
         <div class="bar"><button class="back" data-press="modes-back" data-nav aria-label="back">${icon("back")}</button><div class="t2"><span class="title">${t(lang, "modes")}</span></div></div>
         <div class="list">${modes.map((m) => html`<div class="row${m === current ? " on" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 20)}<span>${this.modeLabel(hass, s, m)}</span></div>`)}</div>`;
     }
-    const temp = Number(s.attributes.temperature);
-    const shown = this.target ?? temp;
-    const hasTarget = Number.isFinite(shown);
+    const shown = this.target ?? targetOf(s);
+    const hasTarget = shown !== undefined;
     const action = s.attributes.hvac_action;
     const actionText = action !== undefined && hass.formatEntityAttributeValue ? hass.formatEntityAttributeValue(s, "hvac_action") : "";
     const visible = modes.length > 4 ? [...modes.slice(0, 3)] : modes;
@@ -155,7 +167,7 @@ export class WallViewClimateDetail extends WallViewDetail {
         ? html`<button class="round minus" data-press="minus" ?disabled=${unavailable} aria-label="−">${icon("minus", 26)}</button>
             <button class="round plus" data-press="plus" ?disabled=${unavailable} aria-label="+">${icon("plus", 26)}</button>
             <div class="target"><div class="label">${t(lang, "target")}</div><div class="num${this.target !== undefined ? " pending" : ""}">${degrees(hass, shown, 1)}</div><div class="action${this.expect.failed ? " warn" : ""}">${this.expect.failed ? html`${icon("alert", 14)}${t(lang, "not_responding")}` : action === "heating" ? html`${icon("flame", 14)}${actionText}` : html`<span style="color:var(--wv-text-2)">${actionText}</span>`}</div></div>`
-        : html`<div class="target"><div class="label">${t(lang, "now")}</div><div class="num">${degrees(hass, Number(s.attributes.current_temperature), 1)}</div></div>`}
+        : html`<div class="target"><div class="label">${t(lang, "now")}</div><div class="num">${typeof s.attributes.current_temperature === "number" ? degrees(hass, s.attributes.current_temperature, 1) : "—"}</div></div>`}
       <div class="vals">
         ${typeof s.attributes.current_temperature === "number" && hasTarget ? html`<div class="v">${icon("thermo", 18)}<span>${t(lang, "now")} ${degrees(hass, s.attributes.current_temperature, 1)}</span></div>` : nothing}
         ${typeof s.attributes.current_humidity === "number" ? html`<div class="v">${icon("drop", 18)}<span>${numberFormat(lang, { maximumFractionDigits: 0 }).format(s.attributes.current_humidity)}\u00a0%</span></div>` : nothing}
