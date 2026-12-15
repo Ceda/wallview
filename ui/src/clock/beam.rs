@@ -112,12 +112,18 @@ const WIDTH: usize = SIDE + PAD * 2;
 fn angles() -> &'static [u16] {
     static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut bins = Vec::with_capacity(WIDTH * WIDTH);
-        let mid = (WIDTH - 1) as f32 / 2.0;
-        for y in 0..WIDTH {
-            for x in 0..WIDTH {
-                let angle = (x as f32 - mid).atan2(mid - y as f32);
-                bins.push((angle * STEPS as f32 / TAU).floor().rem_euclid(STEPS as f32) as u16);
+        let mut bins = vec![0; WIDTH * WIDTH];
+        let half = WIDTH / 2;
+        for y in 0..half {
+            for x in 0..half {
+                let angle = (x as f32 + 0.5).atan2(y as f32 + 0.5);
+                let bin = (angle * STEPS as f32 / TAU) as u16;
+                let top = (half - 1 - y) * WIDTH;
+                let bottom = (half + y) * WIDTH;
+                bins[top + half + x] = bin;
+                bins[top + half - 1 - x] = STEPS as u16 - 1 - bin;
+                bins[bottom + half + x] = STEPS as u16 / 2 - 1 - bin;
+                bins[bottom + half - 1 - x] = STEPS as u16 / 2 + bin;
             }
         }
         bins
@@ -177,6 +183,17 @@ pub(super) fn light(live: &mut Pixmap, centre: Centre, step: usize, damage: &Dam
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_quadrant_tracks_the_clockwise_angle_from_twelve() {
+        let mid = WIDTH as f64 / 2.0;
+        for (i, bin) in angles().iter().enumerate() {
+            let dx = (i % WIDTH) as f64 + 0.5 - mid;
+            let dy = mid - (i / WIDTH) as f64 - 0.5;
+            let phase = dx.atan2(dy).rem_euclid(std::f64::consts::TAU) * STEPS as f64 / std::f64::consts::TAU;
+            assert!((phase - (*bin as f64 + 0.5)).abs() <= 0.5001);
+        }
+    }
 
     #[test]
     fn scale_follows_a_square_with_rounded_corners() {

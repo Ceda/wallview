@@ -406,21 +406,21 @@ fn clock_bench(fonts: &Fonts, style: ClockStyle, frames: usize) {
     let mut sweeper = style.start(base.expect("a rendered frame"), time, 0, 0.0);
     println!("{name} first sweep setup: {:.3} ms", thread_time().saturating_sub(started) as f64 / 1000.0);
     let mut buffers: [Vec<u8>; BUFFERS] = std::array::from_fn(|_| vec![0; BUFFER_BYTES]);
-    let mut times = Vec::new();
+    for (index, buffer) in buffers.iter_mut().enumerate() {
+        sweeper.paint(index, buffer, 0.0);
+    }
+    let mut times = Vec::with_capacity(frames);
     let mut painted = 0usize;
     let mut largest = 0;
-    for frame in 0..frames + BUFFERS {
-        let second = (frame % frames) as f32 * 60.0 / frames as f32;
+    for frame in 1..frames {
+        let second = frame as f32 * 60.0 / frames as f32;
         let index = frame % BUFFERS;
         let started = thread_time();
         let area = sweeper.paint(index, &mut buffers[index], second);
-        let spent = thread_time().saturating_sub(started);
-        if frame >= BUFFERS {
-            times.push(spent);
-            let pixels = area.areas().map(|rect| rect.width() * rect.height()).sum::<usize>();
-            largest = largest.max(pixels);
-            painted += pixels;
-        }
+        times.push(thread_time().saturating_sub(started));
+        let pixels = area.areas().map(|rect| rect.width() * rect.height()).sum::<usize>();
+        largest = largest.max(pixels);
+        painted += pixels;
     }
     times.sort_unstable();
     report(&format!("{name} sweep frame"), &times);

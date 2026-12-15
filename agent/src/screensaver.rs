@@ -104,7 +104,8 @@ pub enum ClockStyle {
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 6] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split, ClockStyle::Trace, ClockStyle::Ripple];
+    pub const ALL: [ClockStyle; 6] =
+        [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split, ClockStyle::Trace, ClockStyle::Ripple];
 
     pub fn label(self) -> &'static str {
         match self {

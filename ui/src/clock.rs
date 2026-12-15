@@ -16,6 +16,7 @@ use crate::analog;
 use crate::paint::{rgb, Canvas};
 use crate::screens::{pixel_shift, LocalTime, View};
 use crate::text::Style;
+use crate::voice_render::{Area, SIDE};
 use crate::{svgpath, voice_screen};
 
 pub const ANALOG_STEP: Duration = Duration::from_millis(50);
@@ -75,17 +76,26 @@ impl ClockStyle {
         }
     }
 
-    pub fn next_step(self, now: Instant, previous: Option<Instant>) -> Instant {
+    fn wall_step_ms(self) -> Option<u64> {
         match self {
-            Self::Analog => next_sweep(now, previous),
-            Self::Beam => aligned(beam::STEP_MS),
-            Self::Trace | Self::Ripple => aligned(1000),
-            Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
+            Self::Beam => Some(beam::STEP_MS),
+            Self::Trace | Self::Ripple => Some(1000),
+            Self::Analog | Self::Digits | Self::Split => None,
         }
     }
 
+    pub fn next_step(self, now: Instant, previous: Option<Instant>) -> Instant {
+        if self == Self::Analog {
+            return (previous.unwrap_or(now) + ANALOG_STEP).max(now);
+        }
+        let period = self.wall_step_ms().expect("only moving faces have a timer");
+        let anchor = Instant::now();
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        anchor + until_step(elapsed, period)
+    }
+
     pub fn sweeps(self, night: bool) -> bool {
-        !night && matches!(self, Self::Analog | Self::Beam | Self::Trace | Self::Ripple)
+        !night && (self == Self::Analog || self.wall_step_ms().is_some())
     }
 }
 
@@ -148,7 +158,7 @@ fn hand(pixmap: &mut Pixmap, centre: Centre, degrees: f32, data: &str, color: u3
     pixmap.fill_path(&path, &solid(color), FillRule::Winding, transform, None);
 }
 
-fn capsule(pixmap: &mut Pixmap, area: crate::voice_render::Area, a: (f32, f32), b: (f32, f32), radius: f32, color: u32) {
+fn capsule(pixmap: &mut Pixmap, area: Area, a: (f32, f32), b: (f32, f32), radius: f32, color: u32) {
     let (u, v) = (b.0 - a.0, b.1 - a.1);
     let inverse = 1.0 / (u * u + v * v);
     let ink = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
@@ -159,22 +169,12 @@ fn capsule(pixmap: &mut Pixmap, area: crate::voice_render::Area, a: (f32, f32), 
             let t = ((dx * u + dy * v) * inverse).clamp(0.0, 1.0);
             let distance = ((dx - u * t).powi(2) + (dy - v * t).powi(2)).sqrt();
             let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
-            let pixel = &mut pixels[y * crate::voice_render::SIDE + x];
+            let pixel = &mut pixels[y * SIDE + x];
             for (out, channel) in pixel.iter_mut().zip(ink) {
                 *out = (*out as f32 + coverage * (channel as f32 - *out as f32) + 0.5) as u8;
             }
         }
     }
-}
-
-fn next_sweep(now: Instant, previous: Option<Instant>) -> Instant {
-    (previous.unwrap_or(now) + ANALOG_STEP).max(now)
-}
-
-fn aligned(period_ms: u64) -> Instant {
-    let now = Instant::now();
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    now + until_step(elapsed, period_ms)
 }
 
 fn until_step(elapsed: Duration, period_ms: u64) -> Duration {
@@ -193,6 +193,9 @@ mod tests {
         assert_eq!(ClockStyle::Analog.next_step(start, None), start + ms(50));
         assert_eq!(ClockStyle::Analog.next_step(start + ms(8), Some(start)), start + ms(50));
         assert_eq!(ClockStyle::Analog.next_step(start + ms(68), Some(start)), start + ms(68));
+        assert_eq!(ClockStyle::Trace.wall_step_ms(), Some(1000));
+        assert_eq!(ClockStyle::Ripple.wall_step_ms(), Some(1000));
+        assert_eq!(ClockStyle::Beam.wall_step_ms(), Some(80));
         assert_eq!(until_step(ms(59_999), 1000), ms(1));
         assert_eq!(until_step(ms(60_000) - Duration::from_nanos(1), 1000), Duration::from_nanos(1));
         assert_eq!(until_step(ms(60_000), 1000), ms(1000));

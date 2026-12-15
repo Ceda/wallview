@@ -49,7 +49,7 @@ pub(super) fn dial(pixmap: &mut Pixmap, time: LocalTime, centre: Centre, night: 
     let angles = hand_angles(time.hour, time.minute);
     hand(pixmap, centre, angles.1, MINUTE, minute, None);
     hand(pixmap, centre, angles.0, HOUR, hour, Some((field, 6.0)));
-    for (r, color) in [(25.0, field), (21.0, hour), (12.0, if night { field } else { hour })] {
+    for (r, color) in [(25.0, field), (21.0, hour)].into_iter().chain(night.then_some((12.0, field))) {
         let circle = PathBuilder::from_circle(0.0, 0.0, r).unwrap();
         pixmap.fill_path(&circle, &solid(color), FillRule::Winding, transform, None);
     }
