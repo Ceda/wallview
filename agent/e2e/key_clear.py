@@ -4,6 +4,7 @@ import os
 import sys
 
 from aioesphomeapi import APIClient
+from aioesphomeapi.core import APIConnectionError
 
 from pairing import ZERO, refused_during_setup
 
@@ -26,13 +27,27 @@ async def session(psk):
     return client
 
 
+async def inventory(client, logs, paired, results):
+    lines = []
+    if logs:
+        client.subscribe_logs(lines.append, dump_config=True)
+    info, entities, services = await client.device_info_and_list_entities()
+    capabilities = await client.device_capabilities_compat(info)
+    if paired:
+        results.append(("keyed reconnect refreshes voice controls", bool(capabilities.voice_assistant.feature_flags) and any(entity.object_id == "listen" for entity in entities)))
+    else:
+        results.append(("setup inventory is empty", not entities and not services))
+        results.append(("setup omits voice and Bluetooth", not capabilities.voice_assistant.feature_flags and not capabilities.bluetooth_proxy.feature_flags and not info.bluetooth_mac_address))
+        results.append(("setup offers encryption", info.api_encryption_provisionable))
+    return lines
+
+
 async def main():
     results = []
     new_key = base64.b64encode(os.urandom(32))
 
     for label, psk in (("plaintext", None), ("bootstrap Noise", ZERO)):
         for name, command in (
-            ("entity listing", lambda api: api.list_entities_services()),
             ("mode", lambda api: api.select_command(23, "Button only")),
             ("mute", lambda api: api.switch_command(57, True)),
             ("Listen", lambda api: api.button_command(25)),
@@ -50,6 +65,8 @@ async def main():
         sys.exit("FAIL plaintext setup must leave the panel ready for Noise provisioning")
     results.append(("initial key provisioning requires Noise", True))
 
+    discovery = await session(None)
+    lines = await inventory(discovery, True, False, results)
     client = await session(ZERO)
     refused = await client.noise_encryption_set_key(b"")
     results.append(("empty key refused on a zero-psk session", refused is False))
@@ -58,10 +75,19 @@ async def main():
     client.force_disconnect()
     await asyncio.sleep(1)
 
+    events = []
+    try:
+        discovery.subscribe_home_assistant_states_and_services(events.append, events.append, lambda *args: events.append(args))
+        await discovery.device_info()
+    except APIConnectionError:
+        pass
+    finally:
+        discovery.force_disconnect()
+    results.append(("setup delivers no logs, states or services during transition", not lines and not events))
+
     before = sign_in_generation()
     client = await session(new_key.decode())
-    info = await client.device_info()
-    results.append(("encrypted session with the stored key", bool(info.name)))
+    await inventory(client, True, True, results)
     rotated = base64.b64encode(os.urandom(32))
     results.append(("a keyed session rotates the key", await client.noise_encryption_set_key(rotated)))
     client.force_disconnect()
@@ -78,13 +104,17 @@ async def main():
     client = APIClient(HOST, 6053, None)
     await client.connect(login=True)
     info = await client.device_info()
-    results.append(("plaintext session works again", bool(info.name)))
+    await inventory(client, False, False, results)
     await client.disconnect()
 
     client = await session(ZERO)
     again = await client.noise_encryption_set_key(new_key)
     results.append(("can be provisioned again", again is True))
     client.force_disconnect()
+
+    client = await session(new_key.decode())
+    await inventory(client, False, True, results)
+    await client.disconnect()
 
     for name, ok in results:
         print(("PASS " if ok else "FAIL ") + name)

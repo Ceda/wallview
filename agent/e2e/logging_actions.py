@@ -9,7 +9,7 @@ import time
 
 from aioesphomeapi import APIClient, Event, LogLevel, SupportsResponseType, TextSensorState, UserService
 
-from pairing import ZERO, refused_during_setup
+from pairing import ZERO, refused_during_setup, setup
 
 DATA = "/data/wallview"
 SPOOL = "/run/wallview/events"
@@ -308,7 +308,13 @@ async def keyed():
 
 
 async def refused(psk, label):
-    check(f"live logs end setup {label}", await refused_during_setup(lambda api: api.subscribe_logs(lambda line: None), psk))
+    client = await setup(psk)
+    lines = []
+    client.subscribe_logs(lines.append, log_level=LogLevel.LOG_LEVEL_DEBUG, dump_config=True)
+    await client.device_info_and_list_entities()
+    await asyncio.sleep(0.5)
+    check(f"setup sends no logs {label}", not lines)
+    await client.disconnect()
     for name, key in (("diagnostics", 41), ("replay", 42)):
         check(f"{name} ends setup {label}", await refused_during_setup(lambda api: api.execute_service(UserService(key=key), {}), psk))
     check(f"no time from Home Assistant {label}", not os.path.exists(TIME_HA))

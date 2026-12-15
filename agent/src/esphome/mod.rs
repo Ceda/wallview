@@ -225,6 +225,16 @@ enum KeyChange {
     Reject,
 }
 
+fn finish_key_change(change: KeyChange, success: bool, reply: io::Result<()>, advertise: impl FnOnce(), restart: impl FnOnce()) -> io::Result<()> {
+    if success {
+        advertise();
+        if change == KeyChange::Clear {
+            restart();
+        }
+    }
+    reply
+}
+
 fn key_change(key: &[u8], keyed_session: bool) -> KeyChange {
     if key.is_empty() {
         return if keyed_session { KeyChange::Clear } else { KeyChange::Reject };
@@ -879,7 +889,7 @@ fn execute_service(context: &ClientContext, data: &[u8], subscriptions: &mut Sub
 
 fn setup_message(message_type: u16, encrypted: bool) -> bool {
     use message_type::*;
-    matches!(message_type, HELLO_REQUEST | DEVICE_INFO_REQUEST | PING_REQUEST | PING_RESPONSE | DISCONNECT_REQUEST | DISCONNECT_RESPONSE)
+    matches!(message_type, HELLO_REQUEST | DEVICE_INFO_REQUEST | LIST_ENTITIES_REQUEST | SUBSCRIBE_LOGS_REQUEST | PING_REQUEST | PING_RESPONSE | DISCONNECT_REQUEST | DISCONNECT_RESPONSE)
         || (encrypted && message_type == NOISE_ENCRYPTION_SET_KEY_REQUEST)
 }
 
@@ -945,15 +955,17 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 project_version: crate::os_release::version_or_unknown().into(),
                 api_encryption_supported: true,
                 api_encryption_provisionable: keys.current().is_none(),
-                bluetooth_proxy_feature_flags: proxy_feature_flags(device.bluetooth.proxy_enabled()),
-                bluetooth_mac_address: device.bluetooth.address().unwrap_or_default(),
-                voice_assistant_feature_flags: voice::FEATURES,
+                bluetooth_proxy_feature_flags: proxy_feature_flags(sender.keyed() && device.bluetooth.proxy_enabled()),
+                bluetooth_mac_address: if sender.keyed() { device.bluetooth.address().unwrap_or_default() } else { String::new() },
+                voice_assistant_feature_flags: if sender.keyed() { voice::FEATURES } else { 0 },
                 ..Default::default()
             },
         )?,
         LIST_ENTITIES_REQUEST => {
-            for (entity_type, entity) in entities::list(device) {
-                sender.send(entity_type, &entity)?;
+            if sender.keyed() {
+                for (entity_type, entity) in entities::list(device) {
+                    sender.send(entity_type, &entity)?;
+                }
             }
             send_message(sender, LIST_ENTITIES_DONE, ListEntitiesDoneResponse::default())?;
         }
@@ -1037,7 +1049,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
             }
         }
         EXECUTE_SERVICE_REQUEST => execute_service(context, data, subscriptions, session)?,
-        SUBSCRIBE_LOGS_REQUEST => subscribe_logs(context, data, subscriptions),
+        SUBSCRIBE_LOGS_REQUEST if sender.keyed() => subscribe_logs(context, data, subscriptions),
         TEXT_COMMAND_REQUEST => {
             if let Some((state_type, state)) = entities::handle_text(device, data) {
                 sender.send(state_type, &state)?;
@@ -1060,17 +1072,13 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 }
                 KeyChange::Reject => false,
             };
-            send_message(sender, NOISE_ENCRYPTION_SET_KEY_RESPONSE, NoiseEncryptionSetKeyResponse { success })?;
-            if success {
+            let reply = send_message(sender, NOISE_ENCRYPTION_SET_KEY_RESPONSE, NoiseEncryptionSetKeyResponse { success });
+            finish_key_change(change, success, reply, || {
                 let mut advertisement = advertisement.lock().unwrap();
                 let keyed = keys.current().is_some();
                 *advertisement = None;
                 *advertisement = mdns::Advertisement::start(device, keyed);
-                drop(advertisement);
-                if change == KeyChange::Clear {
-                    device.restart_kiosk_signed_out();
-                }
-            }
+            }, || device.restart_kiosk_signed_out())?;
         }
         _ => {}
     }
@@ -1111,9 +1119,22 @@ mod tests {
     }
 
     #[test]
+    fn losing_the_reply_does_not_skip_discovery_or_sign_out() {
+        for (change, success) in [(KeyChange::Clear, true), (KeyChange::Store([7; 32]), true), (KeyChange::Clear, false)] {
+            let mut advertised = false;
+            let mut restarted = false;
+            let reply = Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            let result = finish_key_change(change, success, reply, || advertised = true, || restarted = true);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(advertised, success);
+            assert_eq!(restarted, success && change == KeyChange::Clear);
+        }
+    }
+
+    #[test]
     fn setup_allows_discovery_and_connection_control_and_only_noise_can_set_a_key() {
         use message_type::*;
-        let common = [HELLO_REQUEST, DEVICE_INFO_REQUEST, PING_REQUEST, PING_RESPONSE, DISCONNECT_REQUEST, DISCONNECT_RESPONSE];
+        let common = [HELLO_REQUEST, DEVICE_INFO_REQUEST, LIST_ENTITIES_REQUEST, SUBSCRIBE_LOGS_REQUEST, PING_REQUEST, PING_RESPONSE, DISCONNECT_REQUEST, DISCONNECT_RESPONSE];
         for id in 0..=u16::MAX {
             assert_eq!(setup_message(id, false), common.contains(&id), "plaintext {id}");
             assert_eq!(setup_message(id, true), common.contains(&id) || id == NOISE_ENCRYPTION_SET_KEY_REQUEST, "Noise {id}");
