@@ -894,6 +894,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
         return Ok(data.is_empty());
     }
     if !sender.keyed() && !setup_message(message_type, sender.encrypted()) {
+        crate::log_notice!("closing ESPHome setup connection on message type {message_type}");
         return Ok(false);
     }
     match message_type {
