@@ -293,6 +293,8 @@ async def async_remove_kiosk_credentials(
         user = await hass.auth.async_get_user(user_id)
         if user is not None and _unused_kiosk(user):
             await hass.auth.async_remove_user(user)
+    if remaining and pairings is not None:
+        await pairings.async_check_account()
 
 
 class Pairings:
@@ -455,6 +457,22 @@ class Pairings:
             if (user_id := entry.data.get(CONF_USER_ID))
         }
 
+    def _replace_stale_ids(self, ids: set[str], user: User) -> None:
+        """Repoint deleted identities without attributing their tokens to another user."""
+        stale = ids - {user.id}
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.data.get(CONF_USER_ID) in stale:
+                data = {**entry.data, CONF_USER_ID: user.id}
+                data.pop(CONF_REFRESH_TOKEN_ID, None)
+                self.hass.config_entries.async_update_entry(entry, data=data)
+
+    def _live_accounts(self, ids: set[str], users: list[User]) -> list[User]:
+        """Resolve the recorded accounts and reconcile only an unambiguous match."""
+        live = [user for user in users if user.id in ids]
+        if len(live) == 1:
+            self._replace_stale_ids(ids, live[0])
+        return live
+
     def _check_account(self, user: User | None, new_token: str | None = None) -> bool:
         """Pause sign-in and request a review if the account has changed."""
         entries = self.hass.config_entries.async_entries(DOMAIN, include_ignore=False)
@@ -508,9 +526,13 @@ class Pairings:
         """Check the shared account at startup and when its administrator changes it."""
         async with self.account_lock:
             ids = self._user_ids()
-            for user_id in ids:
-                if event is None or event.data.get("user_id") == user_id:
-                    self._check_account(await self.hass.auth.async_get_user(user_id))
+            if not ids or (event is not None and event.data.get("user_id") not in ids):
+                return
+            live = self._live_accounts(ids, await self.hass.auth.async_get_users())
+            if not live:
+                self._check_account(None)
+            for user in live:
+                self._check_account(user)
 
     async def async_issue_tokens(
         self, secret: str, client_id: str, remote_ip: str | None
@@ -520,21 +542,18 @@ class Pairings:
             if (entry := self.pending_entry(secret)) is None:
                 return None
             ids = self._user_ids()
-            user = None
-            if ids:
-                user = await self.hass.auth.async_get_user(next(iter(ids)))
-                if self.pending_entry(secret) is not entry:
+            users = await self.hass.auth.async_get_users() if ids else []
+            if self.pending_entry(secret) is not entry:
+                return None
+            live = self._live_accounts(ids, users)
+            created = not live
+            if live:
+                user = live[0]
+            else:
+                if any(other.name == USER_NAME for other in users):
+                    self._check_account(None)
+                    del self._pending[secret]
                     return None
-            created = user is None
-            if created:
-                if ids:
-                    users = await self.hass.auth.async_get_users()
-                    if self.pending_entry(secret) is not entry:
-                        return None
-                    if len(ids) != 1 or any(other.name == USER_NAME for other in users):
-                        self._check_account(None)
-                        del self._pending[secret]
-                        return None
                 user = await self.hass.auth.async_create_user(
                     USER_NAME, group_ids=[GROUP_ID_USER], local_only=True
                 )
@@ -542,13 +561,8 @@ class Pairings:
                     if _unused_kiosk(user):
                         await self.hass.auth.async_remove_user(user)
                     return None
-                if ids:
-                    for other in self.hass.config_entries.async_entries(DOMAIN):
-                        if other.data.get(CONF_USER_ID) in ids:
-                            self.hass.config_entries.async_update_entry(
-                                other, data={**other.data, CONF_USER_ID: user.id}
-                            )
-            if not self._check_account(user) or user is None:
+                self._replace_stale_ids(ids, user)
+            if not self._check_account(user):
                 del self._pending[secret]
                 return None
 
