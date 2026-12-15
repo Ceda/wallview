@@ -221,7 +221,7 @@ class Probe:
             return []
 
     def count(self, event, start=0):
-        return self.events()[start:].count(event)
+        return sum(1 for line in self.events()[start:] if line == event or line.startswith(event + " "))
 
     def send(self, command):
         self.process.stdin.write(f"{command}\n".encode())
