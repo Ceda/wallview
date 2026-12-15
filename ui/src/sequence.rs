@@ -4,6 +4,7 @@ use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 use crate::analog::Sweeper;
 use crate::clock::ClockStyle;
+use crate::motion::expression::{Cue, Direction, Emotion, Evidence, Strength};
 use crate::motion::Source;
 use crate::paint::{rgb, Canvas, SIZE};
 use crate::screens::{Kind, LocalTime, View};
@@ -32,6 +33,7 @@ enum Event {
     Show(Pose, Option<Chip>, Option<&'static str>),
     Filler,
     Question,
+    Direction(Direction<'static>),
     Hold,
     Leave,
 }
@@ -51,6 +53,21 @@ fn held(name: &'static str, pose: Pose, chip: Option<Chip>, length: u64) -> Scen
         over_clock: false,
         events: vec![(0, Event::Show(pose, chip, None)), (length, Event::Leave)],
         sound: Vec::new(),
+    }
+}
+
+fn delivery(name: &'static str, evidence: Evidence<'static>, author: Option<Cue>, length: u64) -> Scenario {
+    Scenario {
+        name,
+        length: length + 1000,
+        over_clock: false,
+        events: vec![
+            (0, Event::Show(Pose::Speaking, None, None)),
+            (480, Event::Direction(Direction { evidence, author })),
+            (length, Event::Hold),
+            (length + 500, Event::Leave),
+        ],
+        sound: vec![(Source::Speech, 480, length)],
     }
 }
 
@@ -76,6 +93,16 @@ fn scenarios() -> Vec<Scenario> {
     vec![
         conversation("conversation", false),
         conversation("conversation-over-clock", true),
+        delivery(
+            "pleased",
+            Evidence::Action { domain: "light", successes: 1, failures: 0, complete: true, harmless: true, covers_reply: true },
+            None,
+            2200,
+        ),
+        delivery("delighted", Evidence::CertifiedCelebration, Some(Cue { emotion: Emotion::Pleased, strength: Strength::Strong }), 2200),
+        delivery("amazed", Evidence::CertifiedCelebration, Some(Cue { emotion: Emotion::Amazed, strength: Strength::Strong }), 2400),
+        delivery("sorry", Evidence::Failed, None, 4500),
+        delivery("hushed", Evidence::CertifiedDelivery, Some(Cue { emotion: Emotion::Hushed, strength: Strength::Strong }), 3900),
         Scenario {
             name: "follow-up",
             length: 6_000,
@@ -205,6 +232,12 @@ impl<'a> Player<'a> {
                     match &mut self.stage {
                         Some(stage) => stage.show(overlay, label, now),
                         None => self.stage = Stage::enter(overlay, label, self.under.clone(), SEED, now),
+                    }
+                }
+                Event::Direction(direction) => {
+                    if let Some(stage) = &mut self.stage {
+                        stage.playback(Playback { run: 1, ..Playback::default() }, now);
+                        stage.direct(1, now, direction);
                     }
                 }
                 Event::Question | Event::Hold => {

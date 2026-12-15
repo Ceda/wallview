@@ -1,5 +1,9 @@
+mod expressions;
+
+use super::expression::{Cue, Emotion};
 use super::{age, hit, mix, ramp, rhythm::Rhythm, Eye, Pose, CENTRE, EYE_HEIGHT, EYE_SPACING, EYE_WIDTH, LINE_HEIGHT};
 use crate::voice::Chip;
+use expressions::Performance;
 
 const THOUGHTS: [[f32; 6]; 6] = [
     [18.0, -23.0, 76.0, 17.0, -8.0, 0.56],
@@ -233,7 +237,8 @@ pub(super) struct Actor {
     aloud: Option<(u64, u64)>,
     facing: f32,
     follow_up: bool,
-    question: Option<u64>,
+    performance: Option<Performance>,
+    dim: f32,
     error: Option<Chip>,
     nod: bool,
     pub blink_at: u64,
@@ -272,7 +277,8 @@ impl Actor {
             aloud: None,
             facing: 1.0,
             follow_up: false,
-            question: None,
+            performance: None,
+            dim: 0.0,
             error: None,
             nod: false,
             blink_at,
@@ -314,7 +320,7 @@ impl Actor {
         self.hold = None;
         self.error = None;
         self.follow_up = false;
-        self.question = None;
+        self.performance = None;
         self.sound = Rhythm::default();
         self.glance_since = None;
         self.glance_at = now + 820 + u64::from(self.choices.next(740));
@@ -336,17 +342,29 @@ impl Actor {
     }
 
     pub fn new_run(&mut self) {
+        self.aloud = None;
         self.sound = Rhythm::default();
-        self.question = None;
+        self.performance = None;
     }
 
-    pub fn question(&mut self, now: u64) {
-        self.question = Some(now);
-        self.blink_at = self.blink_at.max(now + 1280);
+    pub fn perform(&mut self, now: u64, cue: Cue) {
+        let joined = self.performance.is_some_and(|p| p.cue.emotion == Emotion::Hushed && now - p.since < 3550);
+        self.performance = Some(Performance { cue, since: now, joined });
+        self.blink_at = self.blink_at.max(now + cue.protect());
+    }
+
+    pub fn cancel_performance(&mut self) {
+        self.performance = None;
     }
 
     pub fn cancel_question(&mut self) {
-        self.question = None;
+        if self.performance.is_some_and(|p| p.cue.emotion == Emotion::Curious) {
+            self.performance = None;
+        }
+    }
+
+    pub fn dim(&self) -> f32 {
+        self.dim
     }
 
     pub fn describe(&mut self, chip: Option<Chip>) {
@@ -365,6 +383,7 @@ impl Actor {
     pub fn hold(&mut self, held: bool, now: u64) {
         if held && self.hold.is_none() && matches!(self.pose, Pose::Speaking | Pose::Timer | Pose::Announcement) {
             self.hold = Some(now);
+            self.performance = None;
             self.sound = Rhythm::default();
         } else if !held && self.hold.is_some() {
             self.show(self.pose, now, false);
@@ -380,6 +399,7 @@ impl Actor {
         self.fixation = self.glance(now);
         self.target = self.fixation;
         self.leaving = Some((now, self.motors.map(|m| m.eye)));
+        self.performance = None;
         self.aloud = None;
     }
 
@@ -564,8 +584,8 @@ impl Actor {
                         p.y -= 7.0 + 6.0 * hit(a, 130.0, 300.0, 300.0, 677.0);
                         p.gaze = 0.3;
                         p.cap = 0.13;
-                    } else if let Some(at) = self.question {
-                        p.curious((now - at) as f32, dir, beat);
+                    } else if let Some(clip) = self.performance {
+                        clip.play(&mut p, now, beat, tail, level);
                     }
                 }
                 Pose::Timer => {
@@ -721,6 +741,13 @@ impl Actor {
             self.ring = Some(now);
             self.swing *= -1.0;
             self.chime = self.choices.pick(Family::Chime, &[5, 3, 2]);
+        }
+        let dim = self.performance.map_or(0.0, |p| p.dim(now));
+        if dim != self.dim {
+            self.dim = mix(dim, self.dim, (-dt / 65.0).exp());
+            if self.dim < 0.0001 {
+                self.dim = 0.0;
+            }
         }
         self.idle(now);
         let p = self.pair(now);

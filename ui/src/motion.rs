@@ -37,10 +37,12 @@ const LEVEL_SHAPE: f32 = 1.35;
 const MAX_LEVELS: usize = 128;
 
 mod acting;
+pub mod expression;
 mod light;
 mod rhythm;
 
 use acting::Actor;
+use expression::{Delivery, Direction};
 use light::{Fade, Light};
 use rhythm::Envelope;
 
@@ -141,8 +143,7 @@ pub struct Motion {
     speech: VecDeque<(u64, u8)>,
     envelope: Envelope,
     run: u64,
-    answered: bool,
-    reply_requested: bool,
+    delivery: Delivery,
     filler: Option<Filler>,
 }
 
@@ -162,8 +163,7 @@ impl Motion {
             speech: VecDeque::with_capacity(MAX_LEVELS),
             envelope: Envelope::default(),
             run: 0,
-            answered: false,
-            reply_requested: false,
+            delivery: Delivery::default(),
             filler: None,
         };
         m.open(now, true);
@@ -215,6 +215,7 @@ impl Motion {
         if matches!(self.pose, Pose::Speaking | Pose::Announcement | Pose::Timer) {
             self.speech.clear();
         }
+        self.delivery.stop();
         self.pose = pose;
         if self.leaving.take().is_some() {
             self.open(now, fresh);
@@ -239,19 +240,28 @@ impl Motion {
             self.microphone.clear();
             self.speech.clear();
             self.envelope = Envelope::default();
+            self.filler = None;
             self.actor.new_run();
             self.run = run;
-            self.answered = false;
-            self.reply_requested = false;
+            self.delivery = Delivery::default();
         }
     }
 
     pub fn playback(&mut self, state: Playback, now: u64) {
         self.for_run(state.run);
         self.hold(state.held, now);
-        self.reply_requested = state.reply_requested && !state.held && !self.leaving();
-        if !self.reply_requested {
+        self.delivery.requested = state.reply_requested && !state.held && !self.leaving();
+        if !self.delivery.requested {
             self.actor.cancel_question();
+        }
+    }
+
+    pub fn direct(&mut self, run: u64, at: u64, direction: Direction<'_>) {
+        if run == self.run && run != 0 && self.pose == Pose::Speaking && !self.leaving() && !self.actor.holding() {
+            if !self.delivery.failed && direction.failed() {
+                self.actor.cancel_performance();
+            }
+            self.delivery.schedule(self.last, at, direction);
         }
     }
 
@@ -263,6 +273,7 @@ impl Motion {
         self.actor.hold(held, now);
         self.envelope = Envelope::default();
         if held {
+            self.delivery.stop();
             self.speech.clear();
         }
     }
@@ -273,7 +284,7 @@ impl Motion {
         }
         self.advance(now);
         self.actor.leave(now);
-        self.reply_requested = false;
+        self.delivery.stop();
         self.leaving = Some(now);
         self.filler = None;
         self.light.change(None, now);
@@ -367,10 +378,9 @@ impl Motion {
             let mic =
                 if self.pose == Pose::Listening { heard_at(&self.microphone, t).map_or(0.0, |x| wire_to_level(x, LEVEL_IN)) } else { 0.0 };
             let present = if output { heard_at(&self.speech, t).map_or(0.0, |x| wire_to_level(x, LEVEL_OUT)) } else { 0.0 };
-            if self.pose == Pose::Speaking && !self.answered && !self.leaving() && !self.actor.holding() && present > 0.01 {
-                self.answered = true;
-                if self.reply_requested {
-                    self.actor.question(t);
+            if self.pose == Pose::Speaking && !self.leaving() && !self.actor.holding() {
+                if let Some(cue) = self.delivery.present(t, present > 0.01) {
+                    self.actor.perform(t, cue);
                 }
             }
             let value = match self.pose {
@@ -401,6 +411,7 @@ impl Motion {
             ..Figure::default()
         };
         self.light.apply(&mut figure, now, false);
+        figure.glow_alpha *= 1.0 - self.actor.dim();
         figure
     }
 }
@@ -445,9 +456,9 @@ mod tests {
         m.level(Source::Speech, 0, START + 128);
         m.level(Source::Speech, 191, START + 180);
         m.figure(START + 179);
-        assert!(!m.answered);
+        assert!(!m.delivery.started);
         m.figure(START + 180);
-        assert!(m.answered);
+        assert!(m.delivery.started);
         let pair = m.figure(START + 720).eyes;
         assert!((pair[0].height - pair[1].height).abs() > 38.0);
         let cancel = Playback { reply_requested: false, ..question };
@@ -466,13 +477,41 @@ mod tests {
         m.level(Source::Speech, 164, START + 600);
         m.for_run(5);
         m.figure(START + 611);
-        assert!(!m.answered);
+        assert!(!m.delivery.started);
         m.level(Source::Speech, 180, START + 640);
         m.figure(START + 660);
-        assert!(m.answered);
+        assert!(m.delivery.started);
         m.playback(Playback { run: 5, held: false, reply_requested: true }, START + 700);
         let pair = m.figure(START + 1240).eyes;
         assert!((pair[0].height - pair[1].height).abs() < 25.0);
+    }
+
+    #[test]
+    fn expressive_clips_require_live_speech_and_the_right_run_and_dim_without_flicker() {
+        use expression::{Cue, Emotion, Evidence, Strength};
+        let cue =
+            Direction { author: Some(Cue { emotion: Emotion::Hushed, strength: Strength::Strong }), evidence: Evidence::CertifiedDelivery };
+        let mut m = Motion::new(Pose::Speaking, 7, START);
+        m.for_run(11);
+        m.direct(10, START + 32, cue);
+        m.level(Source::Speech, 192, START + 32);
+        run(&mut m, START, START + 1000);
+        assert_eq!(m.actor.dim(), 0.0);
+        m.direct(11, START + 1130, cue);
+        run(&mut m, START + 1000, START + 1600);
+        assert_eq!(m.actor.dim(), 0.0);
+        m.direct(11, START + 1800, cue);
+        m.level(Source::Speech, 188, START + 1800);
+        run(&mut m, START + 1600, START + 2550);
+        assert!(m.actor.dim() > 0.31);
+        let before = m.figure(START + 2550);
+        m.leave(START + 2550);
+        assert_eq!(m.figure(START + 2550).glow_alpha, before.glow_alpha);
+        assert_eq!(m.figure(START + 2550).eyes, before.eyes);
+        m.show(Pose::Speaking, START + 2600);
+        m.for_run(12);
+        run(&mut m, START + 2600, START + 3200);
+        assert!(m.actor.dim() < 0.001);
     }
 
     fn stillest(frames: &[Figure]) -> f32 {

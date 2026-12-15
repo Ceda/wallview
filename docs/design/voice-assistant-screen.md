@@ -40,6 +40,22 @@ Each eye follows position, dimensions, tilt, curvature, lid and lean with critic
 
 Body coverage and light use fixed scratch space. The face reuses the transcript and cached label between changes. See [the benchmark and panel gate](voice-face-measurement.md).
 
+### Direction during speech
+
+Only a light questioning look has a live semantic source. It follows `reply_requested` at the first audible block of the current answer. All voices keep the same adaptive speech motion without a direction. The microphone chip, follow-up permission, text and synthesis stay independent.
+
+The renderer also accepts one pending direction with a run ID and a timestamp in the playback clock. Only the frame generator, benchmark and tests supply these richer directions. Submit the next one when its presentation time is known. A newer direction replaces a pending one. Drop repeats, a different run, a cue over 100 ms late, or a cue without audible speech within that interval. Stop on a hold, exit or change of pose. The direction sets motor targets, so replacement preserves position and velocity. No synthesis request, word matching or external label decoder is part of the renderer.
+
+| Gesture | Key drawing and timing | Limit |
+|---|---|---|
+| Pleased | Lift 8 px into a 65 × 35 px arch with 13.5 px bow by 260 ms, relax by 780 ms | A complete, independently confirmed harmless action covering the entire reply can smile lightly. Require successes and no failures. Limit to light, media player, cover and scene domains with verified safe effects. |
+| Curious | Lean 6 px with a 23 px height offset per eye, then ease back towards centre | A real request for a reply, always light |
+| Amazed | Gather for 115 ms, open to 76–78 px wide per eye and hold until 613 ms | Surprise and strong delight both require a certified celebration and the matching author direction. An unverified answer gets neither. |
+| Sorry | Lower the eyes to 39 px with an 18 px slope, retaining a moving 49 px pose with 12.5 px slope during the explanation | A failure cancels current positive acting and vetoes later positive and questioning cues for that run. |
+| Hushed | Move inward and breathe under nearly level tops. Soften glow by up to a third | Requires an explicit direction. Quiet audio alone carries no such meaning. |
+
+Routine actions are capped at light before any voice styling. A statement by the answer writer cannot certify its own result. Unknown or mixed safety scope never grants a smile. The bench scenes are synthetic and grant no permission to connect a source.
+
 ## Motion vocabulary
 
 | Name | Curve | Used for |
