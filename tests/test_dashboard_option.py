@@ -4,11 +4,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from custom_components.wallview import dashboard
-from custom_components.wallview.const import (
-    CONF_GENERATE_FILLERS,
-    CONF_PREVIOUS_URL,
-    CONF_SHOW_DASHBOARD,
-)
+from custom_components.wallview.const import CONF_PREVIOUS_URL, CONF_SHOW_DASHBOARD
 from custom_components.wallview.incidents import DATA_INCIDENTS
 from custom_components.wallview.issues import DATA_ISSUES
 import pytest
@@ -146,7 +142,6 @@ async def test_show_and_restore(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert panel.calls == [{"entity_id": TEXT, "value": kiosk}]
     assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
         CONF_SHOW_DASHBOARD: True,
         CONF_PREVIOUS_URL: CURRENT,
     }
@@ -162,10 +157,7 @@ async def test_show_and_restore(
     result = await _submit(hass, wallview_entry, False)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert panel.values == [kiosk, CURRENT]
-    assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
-        CONF_SHOW_DASHBOARD: False,
-    }
+    assert wallview_entry.options == {CONF_SHOW_DASHBOARD: False}
 
 
 async def test_restore_keeps_the_current_origin(
@@ -203,10 +195,7 @@ async def test_show_again_keeps_a_chosen_dashboard(
     assert panel.values == [
         f"http://ha.example:8123/wallview/dashboard-x?lang=cs&debug=&panel={panel_device}"
     ]
-    assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
-        CONF_SHOW_DASHBOARD: True,
-    }
+    assert wallview_entry.options == {CONF_SHOW_DASHBOARD: True}
 
 
 async def test_off_without_on_changes_nothing(
@@ -219,10 +208,7 @@ async def test_off_without_on_changes_nothing(
     result = await _submit(hass, wallview_entry, False)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert not panel.calls
-    assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
-        CONF_SHOW_DASHBOARD: False,
-    }
+    assert wallview_entry.options == {CONF_SHOW_DASHBOARD: False}
 
 
 async def test_off_keeps_a_url_changed_by_hand(
@@ -239,10 +225,7 @@ async def test_off_keeps_a_url_changed_by_hand(
     result = await _submit(hass, wallview_entry, False)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert len(panel.calls) == 1
-    assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
-        CONF_SHOW_DASHBOARD: False,
-    }
+    assert wallview_entry.options == {CONF_SHOW_DASHBOARD: False}
 
 
 async def test_off_without_a_stored_url(
@@ -432,10 +415,7 @@ async def test_off_after_the_panel_left_esphome(
     assert _default(form) is True
     result = await _submit(hass, wallview_entry, False)
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert wallview_entry.options == {
-        CONF_GENERATE_FILLERS: True,
-        CONF_SHOW_DASHBOARD: False,
-    }
+    assert wallview_entry.options == {CONF_SHOW_DASHBOARD: False}
     assert not panel.calls
     assert f"set its Dashboard URL to {CURRENT}" in caplog.text
 

@@ -21,7 +21,7 @@ from .dashboard import (
     form_placeholders,
     shows_dashboard,
 )
-from .voice_fillers import generates_fillers
+from .voice_fillers import filler_consent
 
 
 class WallViewConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -90,7 +90,8 @@ class WallViewOptionsFlow(OptionsFlow):
         """Offer the current dashboard and voice settings."""
         errors: dict[str, str] = {}
         show = shows_dashboard(self.hass, self.config_entry)
-        generate = generates_fillers(self.config_entry)
+        consent = filler_consent(self.config_entry)
+        generate = consent is True
         if user_input is not None:
             consent_only = (
                 user_input[CONF_SHOW_DASHBOARD] == show
@@ -108,7 +109,8 @@ class WallViewOptionsFlow(OptionsFlow):
             except DashboardUrlError as err:
                 errors["base"] = err.reason
             else:
-                options[CONF_GENERATE_FILLERS] = generate
+                if generate or consent is not None:
+                    options[CONF_GENERATE_FILLERS] = generate
                 return self.async_create_entry(data=options)
         schema = probatio.Schema(
             {

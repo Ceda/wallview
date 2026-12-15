@@ -72,7 +72,7 @@
         },
         "data_description": {
           "show_dashboard": "Nasměruje Dashboard URL panelu na kioskovou stránku WallView, nebo zpět na stránku, kterou zobrazoval předtím.",
-          "generate_fillers": "Vybraná služba převodu textu na řeč může účtovat poplatek za každou sadu krátkých frází, i po změně hlasu. Fráze se generují, i když je přehrávání vypnuté."
+          "generate_fillers": "Vybraná služba převodu textu na řeč může účtovat poplatek za každou sadu krátkých frází, i po změně hlasu. Fráze se generují, i když je přehrávání vypnuté. U starších položek lze bez souhlasu přehrávat pouze již uložené sady. Vypnutím po udělení souhlasu se zastaví i jejich přehrávání."
         }
       }
     },
@@ -90,7 +90,7 @@
   "services": {
     "regenerate_voice_fillers": {
       "name": "Znovu vygenerovat výplňová slova",
-      "description": "Znovu vygeneruje výplňová slova pro panely, u kterých je generování povolené. Služba převodu textu na řeč může být placená. Akci může spustit jen správce, a to jednou za pět minut pro všechny panely dohromady.",
+      "description": "Znovu vygeneruje výplňová slova pro panely se souhlasem. Převod textu na řeč může být placený. Akci může spustit správce nebo systém bez uživatelského kontextu. Všechny panely sdílejí limit jedné žádosti za pět minut.",
       "fields": {
         "device_id": {
           "name": "Panel",

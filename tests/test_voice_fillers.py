@@ -247,6 +247,17 @@ async def _no_conversion(
         yield chunk
 
 
+@pytest.fixture
+def wallview_entry(
+    hass: HomeAssistant, wallview_entry: MockConfigEntry
+) -> MockConfigEntry:
+    """Opt the test panel into synthesis unless testing another choice."""
+    hass.config_entries.async_update_entry(
+        wallview_entry, data={"generate_fillers": True}
+    )
+    return wallview_entry
+
+
 @pytest.fixture(autouse=True)
 def protocol(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Fail a test whose integration broke the protocol of any panel."""
@@ -353,7 +364,11 @@ def _add_second_panel(
     fake = FakePanel(hass, "wallview_bbcc01_voice_fillers_")
     fake.register()
     entry = MockConfigEntry(
-        domain=DOMAIN, unique_id=SECOND_MAC, title=f"{TITLE} 2", version=2
+        domain=DOMAIN,
+        unique_id=SECOND_MAC,
+        title=f"{TITLE} 2",
+        version=2,
+        data={"generate_fillers": True},
     )
     entry.add_to_hass(hass)
     return fake, entry, device
@@ -1358,6 +1373,10 @@ async def test_generation_consent(
     assert bool(speech.spoken) is consent
     assert bool(panel.uses[-1]["key"]) is consent
     assert bool(panel.uses[-1]["key_2"]) is consent
+    assert await hass.config_entries.async_reload(wallview_entry.entry_id)
+    await _settle(hass)
+    assert bool(panel.uses[-1]["key"]) is consent
+    assert bool(panel.uses[-1]["key_2"]) is consent
     hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
     if consent:
         await hass.services.async_call(
@@ -1370,6 +1389,56 @@ async def test_generation_consent(
     assert bool(speech.spoken) is consent
 
 
+@pytest.mark.parametrize("held", [True, False])
+async def test_upgrade_playback_without_consent(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    panel_device: dr.DeviceEntry,
+    wallview_entry: MockConfigEntry,
+    held: bool,
+) -> None:
+    """Legacy panels select existing audio but never pay for a missing set."""
+    hass.config_entries.async_update_entry(wallview_entry, data={})
+    await _setup(hass, wallview_entry)
+    first = panel.uses[-1]["key"]
+    assert first and panel.uses[-1]["key_2"] == first
+    assert not speech.spoken
+    if held:
+        panel.held.append(first)
+    form = await hass.config_entries.options.async_init(wallview_entry.entry_id)
+    values = form["data_schema"]({})
+    assert values["generate_fillers"] is False
+    await hass.config_entries.options.async_configure(form["flow_id"], values)
+    assert "generate_fillers" not in wallview_entry.options
+    assert await hass.config_entries.async_reload(wallview_entry.entry_id)
+    await _settle(hass)
+    assert panel.uses[-1]["key"] == panel.uses[-1]["key_2"] == first
+    assert _state(hass, wallview_entry)["held"] == panel.held
+    await _assert_no_voice(hass)
+    with pytest.raises(ServiceValidationError) as error:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_REGENERATE_VOICE_FILLERS,
+            {"device_id": panel_device.id},
+            blocking=True,
+        )
+    assert error.value.translation_key == "no_eligible_voice"
+    await _update_pipeline(hass, tts_voice="antonin")
+    await _settle(hass)
+    second = panel.uses[-1]["key"]
+    await _update_pipeline(hass, tts_language="en-US")
+    await _settle(hass)
+    third = panel.uses[-1]["key"]
+    assert first and second and third and len({first, second, third}) == 3
+    await _assert_no_voice(hass)
+    hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
+    await _settle(hass)
+    assert not speech.spoken
+    assert not panel.puts
+    assert not panel.commits
+
+
 @pytest.mark.parametrize("initial", [None, False, True])
 async def test_change_generation_consent(
     hass: HomeAssistant,
@@ -1379,14 +1448,13 @@ async def test_change_generation_consent(
     initial: bool | None,
 ) -> None:
     """Apply changes to loaded panels even when the dashboard is unavailable."""
-    if initial is not None:
-        hass.config_entries.async_update_entry(
-            wallview_entry, data={"generate_fillers": initial}
-        )
+    hass.config_entries.async_update_entry(
+        wallview_entry, data={} if initial is None else {"generate_fillers": initial}
+    )
     dashboard = {"show_dashboard": True, "previous_url": "saved"}
     hass.config_entries.async_update_entry(wallview_entry, options=dashboard)
     await _setup(hass, wallview_entry)
-    enabled = initial is not False
+    enabled = initial is True
     for new in (not enabled, enabled):
         form = await hass.config_entries.options.async_init(wallview_entry.entry_id)
         values = form["data_schema"]({})
@@ -1398,6 +1466,7 @@ async def test_change_generation_consent(
         assert bool(panel.uses[-1]["key"]) is new
         assert bool(panel.uses[-1]["key_2"]) is new
         if new:
+            assert speech.spoken
             await hass.services.async_call(
                 DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
             )
@@ -1406,6 +1475,10 @@ async def test_change_generation_consent(
         else:
             await _assert_no_voice(hass)
         enabled = new
+    assert await hass.config_entries.async_reload(wallview_entry.entry_id)
+    await _settle(hass)
+    assert bool(panel.uses[-1]["key"]) is enabled
+    assert bool(panel.uses[-1]["key_2"]) is enabled
 
 
 async def test_regeneration_permissions(

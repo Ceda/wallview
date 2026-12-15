@@ -333,7 +333,7 @@ Way back on the panel: `echo 0 > /sys/class/rfkill/rfkillN/soft` (the Bluetooth 
 
 ## Filler words
 
-When an answer is slow, a panel can say one short phrase ("Moment.") over its thinking sound in the voice of its answers. When adding a panel, select **Generate filler words with Assist** to allow WallView to send short phrases to the selected text-to-speech provider. This is off by default for new entries. Older entries start with generation enabled. Use **Configure** on the WallView entry to change this choice at any time, even while the panel is offline.
+When an answer is slow, a panel can say one short phrase ("Moment.") over its thinking sound in the voice of its answers. When adding a panel, select **Generate filler words with Assist** to allow WallView to send short phrases to the selected text-to-speech provider. This is off by default for new entries. Older entries can still play matching sets already on the panel. Until you opt in, WallView never synthesizes missing sets, even after a restart, a voice or language change, or a regeneration request. Explicitly turning generation off also deselects both playback keys without erasing the sets. Use **Configure** on the WallView entry to change this choice at any time, even while the panel is offline.
 
 The panel needs the `voice_fillers_use`, `voice_fillers_put` and `voice_fillers_commit` actions. Its **Filler words** and **Thinking sound** switches control [playback](voice-assistant.md). Turning playback off still allows generation. For both new and existing entries, WallView uses the preferred Assist pipeline only when **Assistant** explicitly selects it. A missing, unavailable, unknown or ambiguous selection produces no audio.
 

@@ -72,7 +72,7 @@
         },
         "data_description": {
           "show_dashboard": "Points the panel's Dashboard URL at the WallView kiosk page, or back to the page it showed before.",
-          "generate_fillers": "The selected text-to-speech provider may charge for each set of short phrases, including after a voice change. Generation can run even when playback is off."
+          "generate_fillers": "The selected text-to-speech provider may charge for each set of short phrases, including after a voice change. Generation can run even when playback is off. Older entries without consent can play sets already on the panel. Withdrawing consent also stops playback."
         }
       }
     },
@@ -90,7 +90,7 @@
   "services": {
     "regenerate_voice_fillers": {
       "name": "Regenerate filler words",
-      "description": "Regenerates filler words for panels with generation enabled. The text-to-speech provider may charge for this. Administrators can run this action once every five minutes across all panels.",
+      "description": "Regenerates filler words for panels with consent. The text-to-speech provider may charge for this. Calls with a user require administrator rights. System calls without a user are allowed. All panels share one request per five minutes.",
       "fields": {
         "device_id": {
           "name": "Panel",

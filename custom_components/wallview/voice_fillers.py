@@ -244,10 +244,11 @@ def _key(
     return hashlib.sha256(content.encode()).hexdigest()[:16]
 
 
-def generates_fillers(entry: ConfigEntry) -> bool:
-    """Use the latest choice, keeping generation enabled for older entries."""
-    initial = entry.data.get(CONF_GENERATE_FILLERS, True)
-    return entry.options.get(CONF_GENERATE_FILLERS, initial) is True
+def filler_consent(entry: ConfigEntry) -> bool | None:
+    """Return explicit consent, or None for an entry with playback only."""
+    initial = entry.data.get(CONF_GENERATE_FILLERS)
+    choice = entry.options.get(CONF_GENERATE_FILLERS, initial)
+    return None if choice is None else choice is True
 
 
 class VoiceFillers:
@@ -291,8 +292,13 @@ class VoiceFillers:
             ) == action_name(self.hass, entry, ACTION_VOICE_FILLERS_USE):
                 self._async_request(panel, reconnected=True)
 
+        consent = filler_consent(entry)
+
         async def updated(hass: HomeAssistant, updated_entry: ConfigEntry) -> None:
-            self._async_request(panel)
+            nonlocal consent
+            if (choice := filler_consent(updated_entry)) is not consent:
+                consent = choice
+                self._async_request(panel, reconnected=True)
 
         entry.async_on_unload(entry.add_update_listener(updated))
         unsubscribe = self.hass.bus.async_listen(EVENT_SERVICE_REGISTERED, registered)
@@ -554,10 +560,11 @@ class VoiceFillers:
 
     @callback
     def _async_current(self, panel: Panel) -> tuple[Use, Voice | None]:
-        """Return what the panel should be told, and the voice of its first key."""
+        """Select playback keys and return a synthesis voice only with consent."""
         states = self._async_select_states(panel)
         voice = second = None
-        if generates_fillers(panel.entry):
+        consent = filler_consent(panel.entry)
+        if consent is not False:
             voice = self._async_voice(self._async_pipeline(states.get("pipeline")))
             second = self._async_voice(self._async_pipeline(states.get("pipeline_2")))
 
@@ -573,7 +580,7 @@ class VoiceFillers:
             wake_word=wake_word("wake_word"),
             wake_word_2=wake_word("wake_word_2"),
         )
-        return use, voice
+        return use, voice if consent is True else None
 
     async def _async_call(
         self,

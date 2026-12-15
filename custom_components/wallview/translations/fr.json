@@ -72,7 +72,7 @@
         },
         "data_description": {
           "show_dashboard": "Dirige l'URL du tableau de bord du panneau vers la page kiosque WallView, ou vers la page qu'il affichait avant.",
-          "generate_fillers": "Le service de synthèse vocale choisi peut facturer chaque série de phrases courtes, y compris après un changement de voix. Les phrases peuvent être générées même si la lecture est désactivée."
+          "generate_fillers": "Le service de synthèse vocale choisi peut facturer chaque série de phrases courtes, y compris après un changement de voix. Les phrases peuvent être générées même si la lecture est désactivée. Pour les anciennes entrées sans consentement, seules les phrases déjà enregistrées restent disponibles. Retirer le consentement désactive aussi leur lecture."
         }
       }
     },
@@ -90,7 +90,7 @@
   "services": {
     "regenerate_voice_fillers": {
       "name": "Régénérer les mots de remplissage",
-      "description": "Régénère les mots de remplissage des panneaux pour lesquels la génération est activée. Le service de synthèse vocale peut facturer cette opération. Seuls les administrateurs peuvent lancer cette action, une fois toutes les cinq minutes pour l’ensemble des panneaux.",
+      "description": "Régénère les mots de remplissage des panneaux avec consentement. La synthèse vocale peut être facturée. Les appels avec un utilisateur exigent les droits d’administration. Les appels système sans utilisateur sont autorisés. Tous les panneaux partagent une limite d’une demande toutes les cinq minutes.",
       "fields": {
         "device_id": {
           "name": "Panneau",
