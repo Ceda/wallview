@@ -21,6 +21,7 @@ from .dashboard import (
     form_placeholders,
     shows_dashboard,
 )
+from .voice_fillers import generates_fillers
 
 
 class WallViewConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -81,29 +82,39 @@ class WallViewConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class WallViewOptionsFlow(OptionsFlow):
-    """Show the WallView dashboard on a panel, or restore its previous page."""
+    """Configure the dashboard and filler word generation."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask whether the panel shows the WallView dashboard."""
+        """Offer the current dashboard and voice settings."""
         errors: dict[str, str] = {}
+        show = shows_dashboard(self.hass, self.config_entry)
+        generate = generates_fillers(self.config_entry)
         if user_input is not None:
+            consent_only = (
+                user_input[CONF_SHOW_DASHBOARD] == show
+                and user_input[CONF_GENERATE_FILLERS] != generate
+            )
+            show = user_input[CONF_SHOW_DASHBOARD]
+            generate = user_input[CONF_GENERATE_FILLERS]
             try:
-                options = await async_apply_dashboard_option(
-                    self.hass, self.config_entry, user_input[CONF_SHOW_DASHBOARD]
-                )
+                if consent_only:
+                    options = dict(self.config_entry.options)
+                else:
+                    options = await async_apply_dashboard_option(
+                        self.hass, self.config_entry, show
+                    )
             except DashboardUrlError as err:
                 errors["base"] = err.reason
             else:
+                options[CONF_GENERATE_FILLERS] = generate
                 return self.async_create_entry(data=options)
-        show = (
-            user_input[CONF_SHOW_DASHBOARD]
-            if user_input is not None
-            else shows_dashboard(self.hass, self.config_entry)
-        )
         schema = probatio.Schema(
-            {probatio.Required(CONF_SHOW_DASHBOARD, default=show): bool}
+            {
+                probatio.Required(CONF_SHOW_DASHBOARD, default=show): bool,
+                probatio.Required(CONF_GENERATE_FILLERS, default=generate): bool,
+            }
         )
         return self.async_show_form(
             step_id="init",

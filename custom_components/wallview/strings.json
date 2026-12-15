@@ -30,6 +30,9 @@
     },
     "regeneration_rate_limit": {
       "message": "Wait five minutes after the last regeneration request before trying again. All panels share this limit."
+    },
+    "no_eligible_voice": {
+      "message": "No selected panel has an eligible voice. Enable filler word generation and select an assistant with a supported text-to-speech voice."
     }
   },
   "issues": {
@@ -61,13 +64,15 @@
   "options": {
     "step": {
       "init": {
-        "title": "WallView dashboard on {name}",
-        "description": "Turning this on changes the panel's Dashboard URL from {current} to {target} (same scheme, host and port) and stores the previous URL; the panel's browser restarts and shows the WallView dashboard. Turning it off restores {previous} if the panel still shows the WallView dashboard. The Dashboard URL can also be set by hand on the panel's ESPHome device.",
+        "title": "Settings for {name}",
+        "description": "Enabling the WallView dashboard changes the panel's Dashboard URL from {current} to {target} (same scheme, host and port) and stores the previous URL; the panel's browser restarts and shows the WallView dashboard. Turning it off restores {previous} if the panel still shows the WallView dashboard. The Dashboard URL can also be set by hand on the panel's ESPHome device.",
         "data": {
-          "show_dashboard": "Show the WallView dashboard"
+          "show_dashboard": "Show the WallView dashboard",
+          "generate_fillers": "Generate filler words with Assist"
         },
         "data_description": {
-          "show_dashboard": "Points the panel's Dashboard URL at the WallView kiosk page, or back to the page it showed before."
+          "show_dashboard": "Points the panel's Dashboard URL at the WallView kiosk page, or back to the page it showed before.",
+          "generate_fillers": "The selected text-to-speech provider may charge for each set of short phrases, including after a voice change. Generation can run even when playback is off."
         }
       }
     },

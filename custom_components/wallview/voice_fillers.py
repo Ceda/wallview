@@ -244,6 +244,12 @@ def _key(
     return hashlib.sha256(content.encode()).hexdigest()[:16]
 
 
+def generates_fillers(entry: ConfigEntry) -> bool:
+    """Use the latest choice, keeping generation enabled for older entries."""
+    initial = entry.data.get(CONF_GENERATE_FILLERS, True)
+    return entry.options.get(CONF_GENERATE_FILLERS, initial) is True
+
+
 class VoiceFillers:
     """Keep every panel's filler words in the voice of its Assist pipeline."""
 
@@ -285,6 +291,10 @@ class VoiceFillers:
             ) == action_name(self.hass, entry, ACTION_VOICE_FILLERS_USE):
                 self._async_request(panel, reconnected=True)
 
+        async def updated(hass: HomeAssistant, updated_entry: ConfigEntry) -> None:
+            self._async_request(panel)
+
+        entry.async_on_unload(entry.add_update_listener(updated))
         unsubscribe = self.hass.bus.async_listen(EVENT_SERVICE_REGISTERED, registered)
         self._async_request(panel)
 
@@ -307,7 +317,9 @@ class VoiceFillers:
             and (voice := self._async_current(panel)[1]) is not None
         ]
         if not targets:
-            return
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_eligible_voice"
+            )
         now = time.monotonic()
         if now < self._regenerate_after:
             raise ServiceValidationError(
@@ -545,7 +557,7 @@ class VoiceFillers:
         """Return what the panel should be told, and the voice of its first key."""
         states = self._async_select_states(panel)
         voice = second = None
-        if panel.entry.data.get(CONF_GENERATE_FILLERS, True) is True:
+        if generates_fillers(panel.entry):
             voice = self._async_voice(self._async_pipeline(states.get("pipeline")))
             second = self._async_voice(self._async_pipeline(states.get("pipeline_2")))
 

@@ -30,6 +30,9 @@
     },
     "regeneration_rate_limit": {
       "message": "Od poslední žádosti o nové vygenerování počkej pět minut. Limit platí pro všechny panely dohromady."
+    },
+    "no_eligible_voice": {
+      "message": "Žádný vybraný panel nemá vhodný hlas. Povolte generování výplňových slov a vyberte asistenta s podporovaným hlasem pro převod textu na řeč."
     }
   },
   "issues": {
@@ -61,13 +64,15 @@
   "options": {
     "step": {
       "init": {
-        "title": "Dashboard WallView na panelu {name}",
-        "description": "Zapnutí změní Dashboard URL panelu z {current} na {target} (stejné schéma, hostitel a port) a předchozí URL si zapamatuje; prohlížeč panelu se restartuje a zobrazí dashboard WallView. Vypnutí vrátí {previous}, pokud panel ještě zobrazuje dashboard WallView. Dashboard URL jde nastavit i ručně na zařízení panelu v ESPHome.",
+        "title": "Nastavení panelu {name}",
+        "description": "Zapnutí dashboardu WallView změní Dashboard URL panelu z {current} na {target} (stejné schéma, hostitel a port) a předchozí URL si zapamatuje; prohlížeč panelu se restartuje a zobrazí dashboard WallView. Vypnutí vrátí {previous}, pokud panel ještě zobrazuje dashboard WallView. Dashboard URL jde nastavit i ručně na zařízení panelu v ESPHome.",
         "data": {
-          "show_dashboard": "Zobrazovat dashboard WallView"
+          "show_dashboard": "Zobrazovat dashboard WallView",
+          "generate_fillers": "Generovat výplňová slova pomocí Assist"
         },
         "data_description": {
-          "show_dashboard": "Nasměruje Dashboard URL panelu na kioskovou stránku WallView, nebo zpět na stránku, kterou zobrazoval předtím."
+          "show_dashboard": "Nasměruje Dashboard URL panelu na kioskovou stránku WallView, nebo zpět na stránku, kterou zobrazoval předtím.",
+          "generate_fillers": "Vybraná služba převodu textu na řeč může účtovat poplatek za každou sadu krátkých frází, i po změně hlasu. Fráze se generují, i když je přehrávání vypnuté."
         }
       }
     },

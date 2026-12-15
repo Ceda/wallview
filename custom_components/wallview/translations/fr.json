@@ -30,6 +30,9 @@
     },
     "regeneration_rate_limit": {
       "message": "Attendez cinq minutes après la dernière demande de régénération. Cette limite est commune à tous les panneaux."
+    },
+    "no_eligible_voice": {
+      "message": "Aucun panneau sélectionné ne dispose d’une voix compatible. Activez la génération de mots de remplissage et sélectionnez un assistant avec une voix de synthèse compatible."
     }
   },
   "issues": {
@@ -61,13 +64,15 @@
   "options": {
     "step": {
       "init": {
-        "title": "Tableau de bord WallView sur {name}",
-        "description": "Activer cette option change l'URL du tableau de bord du panneau de {current} en {target} (même protocole, hôte et port) et conserve l'URL précédente ; le navigateur du panneau redémarre et affiche le tableau de bord WallView. La désactiver rétablit {previous} si le panneau affiche toujours le tableau de bord WallView. L'URL du tableau de bord peut aussi être réglée à la main sur l'appareil ESPHome du panneau.",
+        "title": "Paramètres de {name}",
+        "description": "Activer le tableau de bord WallView change l'URL du tableau de bord du panneau de {current} en {target} (même protocole, hôte et port) et conserve l'URL précédente ; le navigateur du panneau redémarre et affiche le tableau de bord WallView. La désactiver rétablit {previous} si le panneau affiche toujours le tableau de bord WallView. L'URL du tableau de bord peut aussi être réglée à la main sur l'appareil ESPHome du panneau.",
         "data": {
-          "show_dashboard": "Afficher le tableau de bord WallView"
+          "show_dashboard": "Afficher le tableau de bord WallView",
+          "generate_fillers": "Générer les mots de remplissage avec Assist"
         },
         "data_description": {
-          "show_dashboard": "Dirige l'URL du tableau de bord du panneau vers la page kiosque WallView, ou vers la page qu'il affichait avant."
+          "show_dashboard": "Dirige l'URL du tableau de bord du panneau vers la page kiosque WallView, ou vers la page qu'il affichait avant.",
+          "generate_fillers": "Le service de synthèse vocale choisi peut facturer chaque série de phrases courtes, y compris après un changement de voix. Les phrases peuvent être générées même si la lecture est désactivée."
         }
       }
     },
