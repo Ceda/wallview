@@ -635,6 +635,9 @@ async def test_shared_kiosk_account(
         await _redeem(client, pair_calls[0].data["secret"])
     ).status == HTTPStatus.FORBIDDEN
     assert issue_registry.async_get_issue(DOMAIN, "kiosk_account") is not None
+    await hass.config_entries.async_remove(other.entry_id)
+    assert issue_registry.async_get_issue(DOMAIN, "kiosk_account") is not None
+    assert wallview_entry.data[CONF_USER_ID] == user.id
     await hass.auth.async_update_user(user, is_active=True)
     await hass.data[DATA_PAIRINGS].async_send(wallview_entry)
     assert (
@@ -667,4 +670,33 @@ async def test_account_removed_during_sign_in(
     with patch.object(hass.auth, "async_create_refresh_token", side_effect=remove):
         response = await _redeem(client, pair_calls[-1].data["secret"])
     assert response.status == HTTPStatus.FORBIDDEN
+    assert issue_registry.async_get_issue(DOMAIN, "kiosk_account") is not None
+
+
+@pytest.mark.usefixtures("esphome_entry")
+async def test_account_changed_before_first_sign_in(
+    hass: HomeAssistant,
+    wallview_entry: MockConfigEntry,
+    pair_calls: list[ServiceCall],
+    hass_client_no_auth: ClientFactory,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """A first sign-in interrupted by deactivation keeps the account identity."""
+    await _setup(hass, wallview_entry)
+    client = await hass_client_no_auth()
+    create = hass.auth.async_create_user
+
+    async def deactivate(*args: Any, **kwargs: Any) -> Any:
+        user = await create(*args, **kwargs)
+        await hass.auth.async_update_user(user, is_active=False)
+        return user
+
+    with patch.object(hass.auth, "async_create_user", side_effect=deactivate):
+        response = await _redeem(client, pair_calls[0].data["secret"])
+    assert response.status == HTTPStatus.FORBIDDEN
+    users = await hass.auth.async_get_users()
+    await hass.data[DATA_PAIRINGS].async_send(wallview_entry)
+    response = await _redeem(client, pair_calls[-1].data["secret"])
+    assert response.status == HTTPStatus.FORBIDDEN
+    assert await hass.auth.async_get_users() == users
     assert issue_registry.async_get_issue(DOMAIN, "kiosk_account") is not None

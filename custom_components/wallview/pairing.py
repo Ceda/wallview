@@ -453,7 +453,8 @@ class Pairings:
 
     def _check_account(self, user: User | None, new_token: str | None = None) -> bool:
         """Pause sign-in and request a review if the account has changed."""
-        entries = self.hass.config_entries.async_entries(DOMAIN)
+        entries = self.hass.config_entries.async_entries(DOMAIN, include_ignore=False)
+        ids = self._user_ids()
         known = {
             token_id
             for entry in entries
@@ -466,13 +467,19 @@ class Pairings:
         if (
             user is not None
             and (new_token is None or new_token in user.refresh_tokens)
-            and self._user_ids() <= {user.id}
+            and ids <= {user.id}
             and _dedicated(user, known)
         ):
             ir.async_delete_issue(self.hass, DOMAIN, ACCOUNT_ISSUE)
             return True
+        if user is not None:
+            ids.add(user.id)
         for entry in entries:
             async_revoke(self.hass, entry)
+            if len(ids) == 1 and CONF_USER_ID not in entry.data:
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_USER_ID: next(iter(ids))}
+                )
         ir.async_create_issue(
             self.hass,
             DOMAIN,
