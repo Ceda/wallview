@@ -98,7 +98,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   #running = 0;
   #hold = new HoldController(this, {
     claim: (target) => this.#holdClaim(target),
-    done: () => this.#run(),
+    done: (_, claim) => this.#run(claim.action),
     released: () => this.#showHint(),
   });
 
@@ -220,7 +220,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
 
   #holdClaim(target: HTMLElement): HoldClaim | undefined {
     const stateObj = this.stateObj;
-    if (!this.#holds || !stateObj || this.disconnected || this.#running || stateObj.state === "unavailable" || !target.dataset.hold) return undefined;
+    if (!this.#holds || !stateObj || this.disconnected || this.#running || stateObj.state === "unavailable" || target.dataset.hold !== stateObj.entity_id || !this.#hold.matches(stateObj)) return undefined;
     return { key: `${stateObj.entity_id}|${stateObj.state}`, action: stateObj.entity_id, ms: SCENE_HOLD_MS };
   }
 
@@ -230,10 +230,10 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     this.#expireIn(DONE_SHOWN_MS);
   }
 
-  #run(): void {
+  #run(expected?: string): void {
     const hass = this.hass;
     const stateObj = this.stateObj;
-    if (!hass || !stateObj || this.disconnected || this.#running) return;
+    if (!hass || !stateObj || (expected && expected !== stateObj.entity_id) || this.disconnected || this.#running) return;
     const id = stateObj.entity_id;
     const domain = domainOf(id);
     const finish = (ok: boolean) => {
@@ -319,7 +319,8 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   updated(): void {
-    this.#hold.verify();
+    if (!this.stateObj) this.#forget();
+    this.#hold.rendered(this.stateObj);
     this.toggleAttribute("compact", this.compact);
   }
 

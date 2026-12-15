@@ -12,12 +12,6 @@ const listen = (node: EventTarget, on: boolean, events: Record<string, Listener>
 
 export const GESTURE_RESET = "wallview-gesture-reset";
 
-let blocked = false;
-
-export const blockHolds = (on: boolean): void => {
-  blocked = on;
-};
-
 export interface PressHandlers {
   tap(target: HTMLElement): void;
   longPress?(target: HTMLElement): void;
@@ -162,6 +156,17 @@ export class HoldController {
     this.#pointerId = -1;
   };
 
+  #rendered?: string;
+
+  rendered(state?: { entity_id: string; state: string }): void {
+    this.#rendered = state && state.entity_id + "|" + state.state;
+    this.verify();
+  }
+
+  matches(state?: { entity_id: string; state: string }): boolean {
+    return !!state && this.#rendered === state.entity_id + "|" + state.state;
+  }
+
   verify(): void {
     if (this.#target && !this.#valid()) this.cancel();
   }
@@ -179,13 +184,16 @@ export class HoldController {
   };
 
   #visible(): boolean {
+    for (let node = this.#host; node; node = (node.getRootNode() as ShadowRoot).host as HTMLElement) {
+      if (node.hasAttribute("data-display-off")) return false;
+    }
     return this.#host.checkVisibility?.() !== false;
   }
 
   #valid(): boolean {
     const target = this.#target;
     const claimed = this.#claimed;
-    if (!target || !claimed || blocked || !this.#host.isConnected || !target.isConnected || !this.#visible()) return false;
+    if (!target || !claimed || !this.#host.isConnected || !target.isConnected || !this.#visible()) return false;
     if (target.hasAttribute("disabled") || !target.matches(this.#selector)) return false;
     return this.#handlers.claim(target)?.key === claimed.key;
   }
@@ -200,7 +208,7 @@ export class HoldController {
   }
 
   #down = (event: PointerEvent): void => {
-    if (event === this.#rejected || this.#target || !event.isPrimary || event.button > 0 || blocked || !this.#visible()) return;
+    if (event === this.#rejected || this.#target || !event.isPrimary || event.button > 0 || !this.#visible()) return;
     const target = event.composedPath().find((node) => node instanceof HTMLElement && node.matches(this.#selector)) as HTMLElement | undefined;
     if (!target || target.hasAttribute("disabled")) return;
     const claim = this.#handlers.claim(target);

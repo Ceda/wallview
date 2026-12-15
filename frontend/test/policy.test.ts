@@ -456,6 +456,59 @@ describe("feedback of a tile and of Home follows the run it belongs to", () => {
   const home = (hass: HomeAssistant, extra: Record<string, unknown> = {}) => mount("wallview-home", { scenes: ["scene.evening", "scene.movie"], ...extra }, hass);
   const scene = (card: Card, id = "scene.evening") => card.shadowRoot!.querySelector<HTMLElement>(`[data-press="scene:${id}"]`)!;
 
+  it("rejects a held tile retargeted before render", async () => {
+    const { hass, calls } = make();
+    const card = await mount("wallview-tile", { entity: "scene.movie", hold: true }, hass);
+    card.setConfig({ type: "custom:wallview-tile", entity: "scene.evening", hold: true });
+    tileOf(card).dispatchEvent(pointer("pointerdown"));
+    await card.updateComplete;
+    vi.advanceTimersByTime(1200);
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["scene.movie", "script.night"])("keeps a pending scene when the other entry is %s", async (other) => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const card = await home(hass);
+    tap(scene(card));
+    card.setConfig({ type: "custom:wallview-home", scenes: ["scene.evening", other] });
+    await card.updateComplete;
+    tap(scene(card));
+    expect(replies).toHaveLength(1);
+    replies[0].resolve();
+    await flush();
+    expect(scene(card).classList.contains("done")).toBe(true);
+  });
+
+  it.each(["home", "tile"])("discards a late reply when the entity disappears on %s", async (kind) => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const card = kind === "home" ? await home(hass) : await mount("wallview-tile", { entity: "scene.evening" }, hass);
+    tap(kind === "home" ? scene(card) : tileOf(card));
+    const states = { ...hass.states };
+    delete states["scene.evening"];
+    card.hass = { ...hass, states };
+    await card.updateComplete;
+    card.hass = hass;
+    await card.updateComplete;
+    replies[0].resolve();
+    await flush();
+    expect(card.shadowRoot!.querySelector(".done")).toBeNull();
+    expect(card.shadowRoot!.textContent).not.toContain("Done");
+  });
+
+  it("clears completed Home feedback on remount", async () => {
+    const { hass } = make();
+    const card = await home(hass);
+    tap(scene(card));
+    await flush();
+    expect(scene(card).classList.contains("done")).toBe(true);
+    card.remove();
+    document.body.append(card);
+    await card.updateComplete;
+    expect(scene(card).classList.contains("done")).toBe(false);
+  });
+
   it("ignores the reply of a Home run after the card was removed and put back", async () => {
     const { hass } = make();
     const replies = deferred(hass);
