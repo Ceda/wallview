@@ -280,6 +280,9 @@ fn switched(status: &Status, booted: Slot, running: &str) -> Finished {
 }
 
 pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_switch: Option<Slot>, running: &str, writing: bool) -> Resolution {
+    if let Some(record) = pending.filter(|_| writing) {
+        return Resolution::Unknown(format!("the update to {} has not finished writing slot {}", record.version, record.slot.letter()));
+    }
     let unreadable = |reason: &str| if pending.is_some() { Resolution::Unknown(reason.into()) } else { Resolution::Nothing };
     let Some(status) = status.filter(|status| status.valid) else {
         return unreadable("the A/B state record cannot be read");
@@ -315,9 +318,6 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
         return Resolution::Waiting(version);
     }
     if target.status == "installing" {
-        if writing {
-            return Resolution::Unknown(format!("the update to {version} has not finished writing slot {letter}"));
-        }
         return finish(Phase::Failed, format!("the update to {version} was interrupted while slot {letter} was written"), None);
     }
     match (target.status.as_str(), target.reason.as_str()) {
@@ -445,6 +445,20 @@ mod tests {
         assert!(result.reason.contains("copy interrupted"));
         let empty = status("A", "A", ("good", "none", "2026.12.0"), ("empty", "none", ""), false);
         assert_eq!(finished(resolve(Some(&empty), Some(&pending(Kind::Install, "2026.12.1", "2026.12.0", Slot::B)), None, "2026.12.0", false)).result, Phase::Failed);
+    }
+
+    #[test]
+    fn a_live_install_defers_every_old_slot_record_until_rauc_is_idle() {
+        let record = pending(Kind::Install, "2026.12.1", "2026.12.0", Slot::B);
+        for (state, reason) in [("good", "none"), ("bad", "copy-interrupted"), ("bad", "trial-failed"), ("installing", "none")] {
+            let old = status("A", "A", ("good", "none", "2026.12.0"), (state, reason, "2026.11.0"), false);
+            assert!(matches!(resolve(Some(&old), Some(&record), None, "2026.12.0", true), Resolution::Unknown(_)), "{state} {reason}");
+        }
+        let written = status("A", "B", ("good", "none", "2026.12.0"), ("trial", "none", "2026.12.1"), false);
+        assert_eq!(resolve(Some(&written), Some(&record), None, "2026.12.0", false), Resolution::Waiting(record.version.clone()));
+        let good = status("B", "B", ("good", "none", "2026.12.0"), ("good", "none", "2026.12.1"), false);
+        let result = finished(resolve(Some(&good), Some(&record), None, "2026.12.1", false));
+        assert_eq!((result.result, result.id), (Phase::Good, Some(record.id)));
     }
 
     #[test]

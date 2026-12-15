@@ -190,9 +190,8 @@ fn new_pending(kind: Kind, version: &str, from: &str, slot: Slot) -> Pending {
     }
 }
 
-fn still_writing(pending: &Pending) -> bool {
-    let same_boot = !pending.boot.is_empty() && clock::boot_id().as_deref() == Some(pending.boot.as_str());
-    same_boot && install::rauc_busy().unwrap_or(true)
+fn current_install(pending: &Pending) -> bool {
+    pending.kind == Kind::Install && !pending.boot.is_empty() && clock::boot_id().as_deref() == Some(pending.boot.as_str())
 }
 
 fn reported_switch() -> Option<Slot> {
@@ -579,7 +578,7 @@ impl Update {
             Err(failure) if failure.uncertain => {
                 crate::log_warning!("update: the install of {version} has an uncertain ending: {}", failure.reason);
                 self.show(Live::new(Phase::Unknown, &version, format!("{}; waiting for RAUC", outcome::one_line(&failure.reason)), None));
-                self.follow(&pending);
+                self.follow();
             }
             Err(failure) => {
                 if failure.written {
@@ -722,8 +721,8 @@ impl Update {
         }
     }
 
-    fn settle(&self, following: bool) -> Option<Duration> {
-        if !following {
+    fn settle(&self, following: bool, hold: &mut Option<Instant>) -> Option<Duration> {
+        if !following && hold.is_none() {
             let mut state = self.shared.state.lock().unwrap();
             if state.busy {
                 return Some(WAIT_INTERVAL);
@@ -731,32 +730,54 @@ impl Update {
             state.busy = true;
         }
         let (pending, stored) = self.recovery_records();
-        if let Some(outcome) = stored {
-            match &pending {
-                Some(record) if record.id == outcome.id => {
-                    self.save_result(outcome, true);
-                    return None;
-                }
-                None => {
-                    let mut state = self.shared.state.lock().unwrap();
-                    if state.outcome.is_none() {
-                        state.outcome = Some(outcome);
-                        drop(state);
-                        self.changed();
-                    }
-                }
-                _ => {}
+        let install = pending.as_ref().filter(|record| current_install(record));
+        let writing = install.is_some() && install::rauc_busy() != Some(false);
+        let mut poll = WAIT_INTERVAL;
+        let status = if writing {
+            let elapsed = hold.get_or_insert_with(Instant::now).elapsed();
+            if elapsed < RENEW_LIMIT && !command::run(BOOT_TOOL, &["hold", REBOOT_HOLD_SECONDS], TOOL_LIMIT) {
+                crate::log_warning!("update: cannot renew the reboot hold while waiting for RAUC");
             }
-        }
-        let status = read_status();
-        forget_switch(status.as_ref());
-        let writing = pending.as_ref().is_some_and(still_writing);
+            if elapsed < WAIT_INTERVAL {
+                poll = START_POLL;
+            }
+            None
+        } else {
+            let refusal = install.and_then(|_| install::refusal());
+            if hold.take().is_some() || refusal.is_some() {
+                release_reboots();
+            }
+            if let Some(outcome) = stored {
+                match &pending {
+                    Some(record) if record.id == outcome.id => {
+                        self.save_result(outcome, true);
+                        return None;
+                    }
+                    None => {
+                        let mut state = self.shared.state.lock().unwrap();
+                        if state.outcome.is_none() {
+                            state.outcome = Some(outcome);
+                            drop(state);
+                            self.changed();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(record), Some(reason)) = (install, refusal) {
+                self.conclude(Finished { id: Some(record.id.clone()), ..refused(&record.version, reason) });
+                return None;
+            }
+            let status = read_status();
+            forget_switch(status.as_ref());
+            status
+        };
         let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported_switch(), os_release::version_or_unknown(), writing);
         let (live, interval) = match resolution {
             Resolution::Nothing => (None, None),
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
             Resolution::Waiting(version) => (Some(Live::new(Phase::Installing, &version, format!("{version} starts at the next restart"), None)), Some(WAIT_INTERVAL)),
-            Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(WAIT_INTERVAL)),
+            Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(poll)),
             Resolution::Finished(finished) => {
                 self.conclude(finished);
                 return None;
@@ -766,43 +787,20 @@ impl Update {
             Some(live) => self.show(live),
             None => self.hide(),
         }
-        if !following || interval.is_none() {
+        if (!following && !writing) || interval.is_none() {
             self.shared.state.lock().unwrap().busy = false;
         }
         interval
     }
 
-    fn follow(&self, pending: &Pending) {
+    fn follow(&self) {
         let started = Instant::now();
         while install::rauc_busy() != Some(true) && started.elapsed() < START_GRACE {
             thread::sleep(START_POLL);
         }
-        let mut held = true;
-        loop {
-            match install::rauc_busy() {
-                Some(true) if held && started.elapsed() < RENEW_LIMIT => {
-                    if !command::run(BOOT_TOOL, &["hold", REBOOT_HOLD_SECONDS], TOOL_LIMIT) {
-                        crate::log_warning!("update: cannot renew the reboot hold while RAUC writes");
-                    }
-                }
-                Some(false) if held => {
-                    release_reboots();
-                    held = false;
-                    if let Some(reason) = install::refusal() {
-                        let finished = Finished { id: Some(pending.id.clone()), ..refused(&pending.version, reason) };
-                        self.conclude(finished);
-                        return;
-                    }
-                }
-                _ => {}
-            }
-            match self.settle(true) {
-                Some(interval) => thread::sleep(interval),
-                None => break,
-            }
-        }
-        if held {
-            release_reboots();
+        let mut hold = Some(started);
+        while let Some(interval) = self.settle(true, &mut hold) {
+            thread::sleep(interval);
         }
     }
 
@@ -892,7 +890,8 @@ pub fn run(update: Update) {
 pub fn watch(update: Update) {
     install::unmount();
     storage::wait_until_ready("the update result");
-    while let Some(interval) = update.settle(false) {
+    let mut hold = None;
+    while let Some(interval) = update.settle(false, &mut hold) {
         thread::sleep(interval);
     }
 }

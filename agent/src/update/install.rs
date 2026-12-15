@@ -382,12 +382,12 @@ pub fn run(url: &str, offer: &Offer, progress: &dyn Fn(Phase, f32), before_write
     if inspected.version != offer.version {
         return Err(Failure::failed(format!("the signed version {} differs from the channel file's {}", inspected.version, offer.version)));
     }
-    before_write().map_err(Failure::failed)?;
     if let Err(error) = fs::remove_file(REFUSAL_FILE) {
         if error.kind() != io::ErrorKind::NotFound {
             return Err(Failure::failed(format!("cannot remove {REFUSAL_FILE}: {error}")));
         }
     }
+    before_write().map_err(Failure::failed)?;
     progress(Phase::Installing, DOWNLOAD_SHARE);
     rauc.install(&file, &inspected.manifest_hash, progress).map_err(|failure| match refusal() {
         Some(reason) => Failure { result: Phase::Refused, reason, ..failure },

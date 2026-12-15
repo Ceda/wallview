@@ -206,7 +206,7 @@ class Panel:
         self.client.update_command(key=update.key, command=UpdateCommand.CHECK)
         await asyncio.sleep(2)
         self.client.update_command(key=update.key, command=UpdateCommand.INSTALL)
-        if phase == "installing":
+        if phase in ("installing", "unknown"):
             return await self.last_update(phase, timeout)
         await self.wait(lambda: fields(RESULT).get("id") != before, timeout)
         return await self.last_update(phase, timeout, fields(RESULT).get("reason"))
@@ -304,6 +304,15 @@ async def main():
     check("the reboot hold is released after a refusal", "wallview-boot release" in read(CALLS) and not os.path.exists(PENDING))
 
     clear_logs()
+    publish("2026.12.1", bundle("2026.12.1", "lost-reply=1\nrefuse=try again later\n"))
+    await panel.install("unknown")
+    check("a lost reply keeps the original pending id while writing", await panel.wait(lambda: panel.text(LAST_UPDATE) == "unknown" and os.path.exists(PENDING)))
+    pending_id = fields(PENDING).get("id")
+    phase, detail = await panel.last_update("refused")
+    check("after idle the refusal belongs to that install", phase == "refused" and detail == "try again later" and fields(RESULT).get("id") == pending_id and not os.path.exists(PENDING))
+    check("a lost reply does not repeat the install or reboot", len([call for call in rauc_calls() if call["call"] == "install"]) == 1 and "reboot" not in read(CALLS))
+
+    clear_logs()
     content = bundle("2026.12.1")
     publish("2026.12.1", content)
     update_key = panel.entities["WallView OS"].key
@@ -350,6 +359,33 @@ async def main():
     await panel.stop()
 
     set_running("2026.12.0")
+    operation = os.path.join(STATE, "operation")
+    for old, probe in [("good", "installing"), ("bad", "unavailable")]:
+        clear_logs()
+        set_status(b=(old, "trial-failed" if old == "bad" else "none", "2026.11.0"))
+        write_pending(boot=boot_id())
+        before = read(RESULT)
+        with open(operation, "w") as file:
+            file.write(probe)
+        await panel.start()
+        phase, detail = await panel.last_update("unknown")
+        check(f"RAUC {probe} defers the old {old} slot", phase == "unknown" and read(RESULT) == before and not os.path.exists(HOLD) and os.path.exists(PENDING))
+        check(f"RAUC {probe} holds supervisor restarts", await panel.wait(lambda: "wallview-boot hold 900" in read(CALLS)))
+        if old == "good":
+            set_status(primary="B", b=("trial", "none", "2026.12.1"))
+            os.remove(operation)
+            phase, detail = await panel.last_update("installing")
+            check("idle reads the new trial state without restarting", phase == "installing" and "next restart" in detail and "reboot" not in read(CALLS) and os.path.exists(PENDING))
+        else:
+            with open(REFUSAL, "w") as file:
+                file.write("pre-install refused")
+            os.remove(operation)
+            phase, detail = await panel.last_update("refused")
+            check("a recovered bus reports the refusal instead of an old rollback", phase == "refused" and detail == "pre-install refused" and fields(RESULT).get("id") == "00000000000000aa" and not os.path.exists(HOLD))
+            os.remove(REFUSAL)
+        check(f"RAUC idle releases the hold after {probe}", "wallview-boot release" in read(CALLS))
+        await panel.stop()
+
     set_status(booted="A", a=("good", "none", "2026.12.0"), b=("installing", "none", "2026.11.0"))
     write_pending(boot=boot_id())
     with open(os.path.join(STATE, "operation"), "w") as file:
