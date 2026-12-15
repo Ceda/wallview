@@ -649,9 +649,7 @@ impl Presenter {
         if !window.strip && self.last.is_none() {
             return false;
         }
-        self.drawer
-            .as_ref()
-            .is_some_and(|drawer| drawer.layers.is_some() && drawer.version.is_some() && drawer.pending.is_none())
+        self.drawer.as_ref().is_some_and(|drawer| drawer.layers.is_some() && drawer.version.is_some() && drawer.pending.is_none())
     }
 
     pub fn sheet_unpresented(&self) -> bool {
