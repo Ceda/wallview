@@ -17,7 +17,7 @@ Mainline Linux 6.18 runs on an NSPanel Pro 86 (Gen1) with the original bootloade
 | GPU Mali-G31 | Panfrost | works (Mesa, renders the kiosk) |
 | Touch CST226SE | `hynitron_cstxxx` + patch | works (multi-touch, correct orientation); controller firmware and experiments: [docs/touch-controller.md](docs/touch-controller.md) |
 | Wi-Fi RTL8723DS | `rtw88_8723ds` | works |
-| Bluetooth RTL8723DS | `hci_uart` H5 + `btrtl` | works (vendor firmware from the panel's own `vendor` partition) |
+| Bluetooth RTL8723DS | `hci_uart` H5 + `btrtl` | works (Realtek's firmware from linux-firmware, fetched at build time) |
 | Light/proximity sensor | `stk3310` | works |
 | Speaker (RK809 codec), microphones (PX30 PDM) | `rk817` codec, `rockchip_pdm` | works (playback; both PDM microphones measured with test signals, no person's speech recorded yet) |
 | Zigbee/Thread module EFR32MG21 | UART5 | Zigbee coordinator over the network (EZSP bridge in the agent, EmberZNet 9.1.1.2; used with the panel's radio for probing and flashing, no Zigbee network run through it yet); Thread RCP image tested; the border router (`otbr-agent`) runs in Radio mode Thread; Thread networks tested in the build VM only (on the panel it has only been started), so Thread is hidden in the select until the panel tests are done |
@@ -87,6 +87,7 @@ MIT (`LICENSE`), with these exceptions:
 | `buildroot/board/wallview/rootfs-overlay/usr/share/wallview/fonts/InterVariable.woff2`, `custom_components/wallview/frontend/inter.woff2` | SIL Open Font License 1.1 (the Inter font), licence text in `Inter-LICENSE.txt` next to each |
 | `custom_components/wallview/frontend/*.js` | built from `frontend/`; the bundle includes Lit (BSD-3-Clause), whose notices it keeps |
 | `buildroot/board/wallview/chromium/keys/` | Debian's public archive signing keys, third-party files as published by Debian, not MIT |
+| `lib/firmware/rtw88/`, `lib/firmware/rtl_bt/` in the boot images | Realtek's firmware files from linux-firmware, not in git: fetched at build time and shipped with `LICENCE.rtlwifi-firmware.txt` ([Bluetooth firmware](docs/wallview-os.md#bluetooth-firmware)) |
 | `radio-firmware/` | the manifests are MIT; the images built from them are not ([radio-firmware/README.md](radio-firmware/README.md#licences)) |
 
 Images built from this repository contain third-party software under its own licences, among them the Linux kernel (GPL-2.0), the Buildroot packages, the Rust crates built into `wallview-agent` and `wallview-ui` and, in the A/B slot images, a Debian root with Chromium.

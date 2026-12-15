@@ -38,6 +38,14 @@ curl -fsSL -o ~/src/firmware/rtw88/rtw8723d_fw.bin \
   'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8723d_fw.bin?h=20251111'
 ```
 
+Bluetooth firmware for the RTL8723DS (Realtek's pair from linux-firmware commit `80ed7577`, with the licence text; one byte of the config is changed, see [Bluetooth firmware](wallview-os.md#bluetooth-firmware)):
+
+```
+tools/fetch-bluetooth-firmware.sh
+```
+
+It checks every download and the result against pinned SHA-256 values and writes `out/bluetooth-firmware/firmware/`, which `tools/build-recovery.sh` installs into the initramfs (`BLUETOOTH_FIRMWARE` names another directory). CI runs the same script.
+
 Sources (in `~/src` inside the VM):
 
 | Source | Version |
