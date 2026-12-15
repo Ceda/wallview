@@ -131,7 +131,7 @@ fn ease(progress: f64) -> f64 {
 
 impl Recognizer {
     pub fn frame(&self) -> Frame {
-        let full = !matches!(self.mode, Mode::Idle | Mode::Dead { .. });
+        let full = self.edge >= 1.0 || !matches!(self.mode, Mode::Idle | Mode::Dead { .. });
         Frame { edge: (self.edge.round() as i32).clamp(0, WIDTH), full, sliders: self.sliders }
     }
 
@@ -157,9 +157,9 @@ impl Recognizer {
         self.samples.push((now, y));
     }
 
-    fn velocity(&self) -> f64 {
+    fn velocity(&self, now: f64) -> f64 {
         match (self.samples.first(), self.samples.last()) {
-            (Some(first), Some(last)) if last.0 > first.0 => (last.1 - first.1) / (last.0 - first.0),
+            (Some(first), Some(last)) if last.0 > first.0 && now - last.0 <= SAMPLE_MS => (last.1 - first.1) / (last.0 - first.0),
             _ => 0.0,
         }
     }
@@ -326,7 +326,7 @@ impl Recognizer {
         if self.id() != Some(id) {
             return;
         }
-        let velocity = self.velocity();
+        let velocity = self.velocity(now);
         match self.mode {
             Mode::Armed { .. } => {
                 self.notes.push(Note::Ended("lift without a pull"));
@@ -448,6 +448,19 @@ mod tests {
         assert_eq!(recognizer.frame().edge, 0);
         recognizer.touch(Contact::Up { id: 1 }, 40.0);
         assert!(recognizer.drain().contains(&Note::Ended("not a pull")));
+    }
+
+    #[test]
+    fn a_sideways_wiggle_on_the_open_sheet_keeps_it_full_size() {
+        let mut recognizer = Recognizer::default();
+        let now = pull_to(&mut recognizer, 479.0, 8.0);
+        recognizer.touch(Contact::Up { id: 1 }, now + 500.0);
+        recognizer.advance(now + 2500.0);
+        assert_eq!(recognizer.frame().edge, 480);
+        recognizer.touch(Contact::Down { id: 2, x: 100.0, y: 400.0 }, now + 3000.0);
+        recognizer.touch(Contact::Motion { id: 2, x: 160.0, y: 402.0 }, now + 3020.0);
+        assert_eq!(recognizer.frame().edge, 480);
+        assert!(recognizer.frame().full);
     }
 
     #[test]

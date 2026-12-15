@@ -278,8 +278,10 @@ impl Client {
         client.state.events.clear();
         let frame = Recognizer::default().frame();
         client.committed_sliders = frame.sliders;
-        paint_sheet(&mut client.sheet_memory.bytes()[..BUFFER_BYTES], frame.sliders);
-        client.drawn[0] = frame.sliders;
+        for index in 0..BUFFERS {
+            paint_sheet(&mut client.sheet_memory.bytes()[index * BUFFER_BYTES..(index + 1) * BUFFER_BYTES], frame.sliders);
+            client.drawn[index] = frame.sliders;
+        }
         client.state.busy[0] = true;
         client.current = Some(0);
         client.parent.attach(Some(&client.clear), 0, 0);

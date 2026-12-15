@@ -1,4 +1,5 @@
 import json
+import math
 import statistics
 import sys
 
@@ -33,7 +34,7 @@ def read_trace(path):
 
 def percentile(values, share):
     values = sorted(values)
-    return values[min(len(values) - 1, int(share * len(values)))] if values else None
+    return values[min(len(values) - 1, math.ceil(share * len(values)) - 1)] if values else None
 
 
 def stats(values):
