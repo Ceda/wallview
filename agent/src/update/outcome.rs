@@ -167,7 +167,31 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    pub fn for_pending(text: &str, pending: Option<&Pending>) -> Option<Option<Outcome>> {
+        let ids: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("id=")).map(str::trim).collect();
+        if let (Some(record), [id]) = (pending, ids.as_slice()) {
+            if id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) && *id != record.id {
+                return Some(None);
+            }
+        }
+        Self::parse(text).map(Some)
+    }
+
     pub fn parse(text: &str) -> Option<Outcome> {
+        for name in ["id=", "hold_version=", "hold_reason=", "switched="] {
+            if text.lines().filter(|line| line.starts_with(name)).nth(1).is_some() {
+                return None;
+            }
+        }
+        let hold = match (field(text, "hold_version"), field(text, "hold_reason")) {
+            (None, None) => None,
+            (Some(version), Some(reason)) if !version.is_empty() && !reason.is_empty() => Some(Hold { version: version.into(), reason: reason.into() }),
+            _ => return None,
+        };
+        let switched = match field(text, "switched") {
+            Some(value) => Some(Slot::parse(value)?),
+            None => None,
+        };
         let result = Phase::from_text(field(text, "result")?).filter(|phase| phase.final_result())?;
         let id = field(text, "id").filter(|id| !id.is_empty())?;
         Some(Outcome {
@@ -176,11 +200,8 @@ impl Outcome {
             reason: field(text, "reason").unwrap_or_default().into(),
             id: id.into(),
             stored: true,
-            hold: field(text, "hold_version").map(|version| Hold {
-                version: version.into(),
-                reason: field(text, "hold_reason").unwrap_or_default().into(),
-            }),
-            switched: field(text, "switched").and_then(Slot::parse),
+            hold,
+            switched,
         })
     }
 
@@ -399,6 +420,15 @@ mod tests {
         assert_eq!(Pending::parse("kind=install\nversion=2026.12.1\nslot=C\nid=1\n"), None);
         assert_eq!(Pending::parse("kind=install\nversion=2026.12.1\nslot=B\n"), None);
         assert_eq!(one_line(&"é".repeat(200)).len(), 254);
+    }
+
+    #[test]
+    fn result_metadata_is_complete_or_absent() {
+        let legacy = "result=good\nid=0123abcd\n";
+        assert!(Outcome::parse(legacy).is_some());
+        for invalid in ["switched=X", "switched=", "hold_reason=left", "hold_version=old", "hold_version=\nhold_reason=left", "hold_version=old\nhold_reason=", "switched=A\nswitched=B"] {
+            assert!(Outcome::parse(&format!("{legacy}{invalid}\n")).is_none(), "{invalid}");
+        }
     }
 
     #[test]
