@@ -21,7 +21,7 @@ const decimals = (step: number): number => (String(step).split(".")[1] ?? "").le
 export const stepTarget = (value: number, step: number, direction: 1 | -1, min: number, max: number): number =>
   Math.max(min, Math.min(max, Number((Math.round((value + direction * step) / step) * step).toFixed(decimals(step)))));
 
-export const sameTarget = (reported: unknown, target: number, step: number): boolean => Math.abs(Number(reported) - target) < step / 2;
+export const sameTarget = (reported: unknown, target: number, step: number): boolean => typeof reported === "number" && Math.abs(reported - target) < step / 2;
 
 export class WallViewClimateDetail extends WallViewDetail {
   static styles = [
@@ -69,8 +69,9 @@ export class WallViewClimateDetail extends WallViewDetail {
     }
     if (!s || !hass || this.disconnected) return;
     if (action === "minus" || action === "plus") {
-      const current = this.target ?? targetOf(s);
-      if (current === undefined) return;
+      const live = targetOf(s);
+      if (live === undefined) return;
+      const current = this.target ?? live;
       const { step, min, max } = this.limits(s);
       this.target = stepTarget(current, step, action === "plus" ? 1 : -1, min, max);
       this.unsent = true;
@@ -129,9 +130,11 @@ export class WallViewClimateDetail extends WallViewDetail {
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
-    if (this.stateObj && targetOf(this.stateObj) === undefined) {
+    const s = this.stateObj;
+    if (!s || targetOf(s) === undefined) {
       window.clearTimeout(this.sendTimer);
       this.unsent = false;
+      this.expect.drop("target");
     }
     if (!this.unsent && !this.expect.has("target")) this.target = undefined;
     if (!this.expect.has("mode")) this.pendingMode = undefined;
@@ -154,7 +157,8 @@ export class WallViewClimateDetail extends WallViewDetail {
         <div class="bar"><button class="back" data-press="modes-back" data-nav aria-label="back">${icon("back")}</button><div class="t2"><span class="title">${t(lang, "modes")}</span></div></div>
         <div class="list">${modes.map((m) => html`<div class="row${m === current ? " on" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 20)}<span>${this.modeLabel(hass, s, m)}</span></div>`)}</div>`;
     }
-    const shown = this.target ?? targetOf(s);
+    const live = targetOf(s);
+    const shown = live === undefined ? undefined : (this.target ?? live);
     const hasTarget = shown !== undefined;
     const action = s.attributes.hvac_action;
     const actionText = action !== undefined && hass.formatEntityAttributeValue ? hass.formatEntityAttributeValue(s, "hvac_action") : "";

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../src/index";
 import "../src/details/index";
+import { sameTarget } from "../src/details/climate";
 import type { HomeAssistant } from "../src/hass";
 import { fakeHass } from "./fake-hass";
 
@@ -48,6 +49,10 @@ describe("a thermostat without a target temperature", () => {
     ["omitted", { current_temperature: 20 }],
     ["a range only", { temperature: null, target_temp_low: 19, target_temp_high: 24, current_temperature: 20 }],
     ["not a number", { temperature: "", current_temperature: 20 }],
+    ["NaN", { temperature: Number.NaN, current_temperature: 20 }],
+    ["Infinity", { temperature: Number.POSITIVE_INFINITY, current_temperature: 20 }],
+    ["minus Infinity", { temperature: Number.NEGATIVE_INFINITY, current_temperature: 20 }],
+    ["a numeric string", { temperature: "21", current_temperature: 20 }],
   ])("offers no stepping and sends nothing with %s", async (_name, attributes) => {
     const { hass, calls } = make(attributes);
     const climate = await mount(hass);
@@ -92,5 +97,106 @@ describe("a thermostat without a target temperature", () => {
     climate.onPress("plus");
     vi.advanceTimersByTime(900);
     expect(calls).toEqual([{ domain: "climate", service: "set_temperature", data: { temperature: 0.5 } }]);
+  });
+});
+
+describe("a target that disappears while a step is pending", () => {
+  const num = (climate: Climate) => climate.shadowRoot!.querySelector(".num")!;
+  const without = (hass: HomeAssistant): HomeAssistant => {
+    const { "climate.room": _gone, ...states } = hass.states;
+    return { ...hass, states };
+  };
+
+  it("drops a step that was already sent when the target goes before the confirmation", async () => {
+    const { hass, calls } = make({ temperature: 21, current_temperature: 20 });
+    const climate = await mount(hass);
+    climate.onPress("plus");
+    vi.advanceTimersByTime(900);
+    expect(calls).toEqual([{ domain: "climate", service: "set_temperature", data: { temperature: 21.5 } }]);
+    climate.hass = withAttributes(hass, { temperature: null });
+    await climate.updateComplete;
+    expect(climate.shadowRoot!.querySelector(".plus")).toBe(null);
+    expect(climate.shadowRoot!.querySelector(".minus")).toBe(null);
+    expect(num(climate).textContent).toBe("20.0°");
+    climate.onPress("plus");
+    climate.hass = withAttributes(hass, { temperature: 16 });
+    await climate.updateComplete;
+    expect(num(climate).textContent).toBe("16.0°");
+    expect(num(climate).classList.contains("pending")).toBe(false);
+    vi.advanceTimersByTime(6000);
+    await climate.updateComplete;
+    expect(climate.shadowRoot!.textContent).not.toContain("Not responding");
+  });
+
+  it("does not send a step when the entity is missing for one render and returns with another target", async () => {
+    const { hass, calls } = make({ temperature: 21, current_temperature: 20 });
+    const climate = await mount(hass);
+    climate.onPress("plus");
+    vi.advanceTimersByTime(300);
+    climate.hass = without(hass);
+    await climate.updateComplete;
+    vi.advanceTimersByTime(100);
+    climate.hass = withAttributes(hass, { temperature: 16 });
+    await climate.updateComplete;
+    expect(num(climate).textContent).toBe("16.0°");
+    vi.advanceTimersByTime(3000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not send a step when the target goes and comes back unchanged", async () => {
+    const { hass, calls } = make({ temperature: 21, current_temperature: 20 });
+    const climate = await mount(hass);
+    climate.onPress("plus");
+    climate.hass = withAttributes(hass, { temperature: null });
+    await climate.updateComplete;
+    climate.hass = hass;
+    await climate.updateComplete;
+    vi.advanceTimersByTime(3000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not send a step when the target goes and the card has not rendered yet", async () => {
+    const { hass, calls } = make({ temperature: 21, current_temperature: 20 });
+    const climate = await mount(hass);
+    climate.onPress("plus");
+    climate.hass = withAttributes(hass, { temperature: null });
+    vi.advanceTimersByTime(900);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not let the late failure of an earlier step clear the newer one", async () => {
+    const { hass } = make({ temperature: 21, current_temperature: 20 });
+    const rejects: (() => void)[] = [];
+    hass.callService = (async () => new Promise<void>((_resolve, reject) => rejects.push(() => reject(new Error("late"))))) as HomeAssistant["callService"];
+    const climate = await mount(hass);
+    climate.onPress("plus");
+    vi.advanceTimersByTime(900);
+    climate.onPress("plus");
+    vi.advanceTimersByTime(900);
+    expect(rejects.length).toBe(2);
+    rejects[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+    await climate.updateComplete;
+    expect(climate.shadowRoot!.textContent).not.toContain("Not responding");
+    expect(num(climate).classList.contains("pending")).toBe(true);
+    rejects[1]();
+    await Promise.resolve();
+    await Promise.resolve();
+    await climate.updateComplete;
+    expect(climate.shadowRoot!.textContent).toContain("Not responding");
+  });
+});
+
+describe("sameTarget", () => {
+  it.each([[null], [""], [undefined], ["21"], [Number.NaN], [Number.POSITIVE_INFINITY]])("never confirms %s", (reported) => {
+    expect(sameTarget(reported, 0, 0.5)).toBe(false);
+    expect(sameTarget(reported, 21, 0.5)).toBe(false);
+  });
+
+  it("confirms a close number", () => {
+    expect(sameTarget(21.5, 21.5, 0.5)).toBe(true);
+    expect(sameTarget(21.6, 21.5, 0.5)).toBe(true);
+    expect(sameTarget(22, 21.5, 0.5)).toBe(false);
   });
 });
