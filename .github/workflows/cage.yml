@@ -1,0 +1,142 @@
+name: Cage
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "buildroot/patches/cage/**"
+      - "tests/ui/**"
+      - ".github/workflows/cage.yml"
+  pull_request:
+    paths:
+      - "buildroot/patches/cage/**"
+      - "tests/ui/**"
+      - ".github/workflows/cage.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cage-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  BUILDROOT_VERSION: 2026.02.3
+  BR2_DL_DIR: /home/runner/br-dl
+
+jobs:
+  cage:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /opt/microsoft /usr/share/swift
+          sudo docker system prune --all --force >/dev/null 2>&1 || true
+          df -h /
+          nproc
+          free -g
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential file cpio unzip rsync bc wget python3 python3-venv libncurses-dev libdbus-1-dev pkg-config libwayland-dev libwayland-bin wayland-protocols libffi-dev
+
+      - name: Fetch Buildroot
+        run: git clone -q --depth 1 --branch "$BUILDROOT_VERSION" https://gitlab.com/buildroot.org/buildroot.git "$HOME/buildroot"
+
+      - name: Restore the last Buildroot output of the image
+        id: output
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: /home/runner/br
+          key: br-output-v2-${{ env.BUILDROOT_VERSION }}-none-${{ github.run_id }}
+          restore-keys: br-output-v2-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Restore downloads and compiler cache
+        if: steps.output.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            /home/runner/br-dl
+            /home/runner/.buildroot-ccache
+          key: buildroot-${{ env.BUILDROOT_VERSION }}-none-${{ github.run_id }}
+          restore-keys: buildroot-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Mark restored packages as built
+        if: steps.output.outputs.cache-matched-key != ''
+        run: |
+          echo "restored ${{ steps.output.outputs.cache-matched-key }}"
+          find "$HOME/br/build" -name '.stamp_*' -exec touch -d "@$(date +%s)" {} +
+          du -sh "$HOME/br"
+
+      - name: Build cage with the patches of this checkout
+        run: |
+          set -o pipefail
+          br() { make -C "$HOME/buildroot" O="$HOME/br" BR2_EXTERNAL="$GITHUB_WORKSPACE/buildroot" BR2_JLEVEL=4 "$@"; }
+          br -s wallview_defconfig
+          br cage-dirclean
+          br cage xkeyboard-config 2>&1 | tee build.log | grep --line-buffered '^>>>' || { tail -60 build.log; exit 1; }
+          install -D "$HOME/br/target/usr/bin/cage" "$RUNNER_TEMP/out/cage"
+          ls -l "$RUNNER_TEMP/out/cage"
+
+      - name: Build the probe client
+        run: |
+          xml=/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+          mkdir "$RUNNER_TEMP/probe"
+          wayland-scanner client-header "$xml" "$RUNNER_TEMP/probe/xdg-shell-client-protocol.h"
+          wayland-scanner private-code "$xml" "$RUNNER_TEMP/probe/xdg-shell-protocol.c"
+          gcc -O2 -Wall -Werror -I"$RUNNER_TEMP/probe" -o "$RUNNER_TEMP/probe/cage-probe" tests/ui/cage-probe.c "$RUNNER_TEMP/probe/xdg-shell-protocol.c" $(pkg-config --cflags --libs wayland-client)
+
+      - name: Build the test cage
+        run: |
+          cd "$HOME/br/build/cage-"*
+          patch -p1 < "$GITHUB_WORKSPACE/tests/ui/cage-test-input.patch"
+          export PATH="$HOME/br/host/bin:$PATH"
+          export PYTHONPATH="$(echo "$HOME"/br/host/lib/python3*/site-packages)"
+          ninja -C buildroot-build
+          sudo install -m 0755 buildroot-build/cage "$HOME/br/target/usr/bin/cage"
+
+      - name: Test the views, the focus and the touch cancel
+        run: sudo tests/ui/test-cage-ui.sh views "$HOME/br/target" "$RUNNER_TEMP/probe/cage-probe"
+
+      - name: Describe the cage binary
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/out/cage" ] || exit 0
+          cd "$RUNNER_TEMP/out"
+          sha256sum cage > SHA256SUMS
+          {
+            echo "commit $GITHUB_SHA"
+            echo "buildroot $BUILDROOT_VERSION"
+            echo "output cache ${{ steps.output.outputs.cache-matched-key }}"
+            readelf -d cage | grep NEEDED
+            for lib in $(readelf -d cage | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+              path=$(find "$HOME/br/target" -name "$lib" | head -1)
+              echo "$lib -> $(readlink -f "$path" | sed "s|$HOME/br/target||") $(sha256sum "$path" | cut -c1-16)"
+            done
+          } > build-info.txt
+          cat build-info.txt
+
+      - name: Upload cage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cage-wallview
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cage-build-log
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore

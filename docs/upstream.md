@@ -112,7 +112,7 @@ PR #9 was closed because WebKit became the conservative fallback engine; its pat
 
 | Patch | What it does | Status |
 |---|---|---|
-| `0001-Stack-the-panel-UI-above-every-other-client` | The client with uid `CAGE_UI_UID` is stacked above all others. | not for upstream: `Upstream: N/A WallView specific` in the patch |
+| `0001-Stack-the-panel-UI-above-every-other-client` | The client with uid `CAGE_UI_UID` is stacked above all others, placed at 0,0 without a size, skipped on a layout change and never given the keyboard focus (after a `view_destroy` the first view that is not the UI's gets it, or nothing). Also forwards libinput's touch cancel, once per client, and no longer dereferences a missing focus in `press_cursor_button`. | not for upstream: `Upstream: N/A WallView specific` in the patch; the touch cancel forwarding alone would fit upstream as its own patch, not split yet |
 | `0002-Offer-other-clients-only-the-globals-the-browser-needs` | Other clients see only an allowlist of Wayland globals. | not for upstream: same header |
 
 [Panel UI](panel-ui.md) plans a further cage change for the display hand-over; it has no patch yet.
