@@ -79,6 +79,7 @@ pub struct Controls {
     pub adjusted: Adjusted,
     pub volume: u8,
     pub voice: Voice,
+    pub wake_word: bool,
     pub muted: bool,
     pub header: Header,
     pub unsaved: Unsaved,
@@ -137,8 +138,8 @@ impl Controls {
                     != (other.volume, other.unsaved.volume, other.presses(Pressed::Volume))
             }
             Part::Voice => {
-                (self.voice, self.muted, self.unsaved.voice, self.segment())
-                    != (other.voice, other.muted, other.unsaved.voice, other.segment())
+                (self.voice, self.wake_word, self.muted, self.unsaved.voice, self.segment())
+                    != (other.voice, other.wake_word, other.muted, other.unsaved.voice, other.segment())
             }
             Part::Buttons => {
                 (self.muted, self.unsaved.mute, self.presses(Pressed::Mute))
@@ -290,10 +291,21 @@ fn voice(canvas: &mut Canvas, controls: &Controls, strings: &Strings) -> Layout 
         if controls.segment() == Some(index) {
             overlay(canvas, cell.x as f32, cell.y as f32, cell.width as f32, cell.height as f32, INNER_RADIUS);
         }
-        let colour = if index == active { rgb(TEXT) } else { rgb(TEXT_2) };
+        let colour = if index == active {
+            rgb(TEXT)
+        } else if index == 2 && !controls.wake_word {
+            rgb(TEXT_3)
+        } else {
+            rgb(TEXT_2)
+        };
         centred(canvas, name, cell, label(weight, 14.0), colour);
     }
-    Layout::segments(cells)
+    let layout = Layout::segments(cells);
+    if controls.wake_word {
+        layout
+    } else {
+        layout.without_wake_word()
+    }
 }
 
 fn blend(color: u32, alpha: f32) -> Color {
@@ -398,6 +410,7 @@ pub fn fixtures() -> Vec<(&'static str, Controls)> {
         adjusted: Adjusted::No,
         volume: 32,
         voice: Voice::Button,
+        wake_word: true,
         muted: false,
         header: Header::Plain,
         unsaved: Unsaved::default(),

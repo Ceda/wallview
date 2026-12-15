@@ -955,7 +955,7 @@ pub fn run(options: Options) -> Result<(), String> {
             if let Some(wait) = centre.wait(presenter.sheet_waiting()) {
                 timeout = timeout.min(wait);
             }
-            if presenter.sheet_unpresented() {
+            if centre.frame().edge > 0 && presenter.sheet_unpresented() {
                 timeout = Duration::ZERO;
             }
         }
@@ -1056,9 +1056,11 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         if agent_ready {
             for line in agent.read(Instant::now()) {
-                if let Some(new) = Facts::parse(&line) {
+                if let Some(state) = Facts::state(&line) {
+                    let reported = if control_centre { Reported::from_state(&state) } else { None };
+                    let new = Facts::from_state(state);
                     if control_centre {
-                        centre.state(if new.api_key { Reported::parse(&line) } else { None });
+                        centre.state(if new.api_key { reported } else { None });
                     }
                     facts = Some(new);
                     agent.stated = true;

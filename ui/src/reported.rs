@@ -53,6 +53,7 @@ pub struct Reported {
     pub curve: Curve,
     pub volume: u8,
     pub voice: Voice,
+    pub wake_word: bool,
     pub muted: bool,
 }
 
@@ -63,11 +64,12 @@ fn percent(value: &Value, pointer: &str) -> Option<u8> {
 
 #[cfg(any(target_os = "linux", test))]
 impl Reported {
-    pub fn parse(line: &str) -> Option<Reported> {
-        let value: Value = serde_json::from_str(line).ok()?;
-        if value.get("type").and_then(Value::as_str) != Some("state") {
-            return None;
-        }
+    #[cfg(test)]
+    fn parse(line: &str) -> Option<Reported> {
+        Self::from_state(&crate::facts::Facts::state(line)?)
+    }
+
+    pub fn from_state(value: &Value) -> Option<Reported> {
         let curve = match value.pointer("/display/curve")?.as_str()? {
             "linear" => Curve::Linear,
             "perceptual" => Curve::Perceptual,
@@ -75,17 +77,17 @@ impl Reported {
         };
         let level = match value.pointer("/display/auto_level")? {
             Value::Null => None,
-            _ => Some(percent(&value, "/display/auto_level")?),
+            _ => Some(percent(value, "/display/auto_level")?),
         };
         let direction = value.pointer("/display/adjustment")?.as_str()?;
-        let brightness = percent(&value, "/display/brightness")?;
+        let brightness = percent(value, "/display/brightness")?;
         let adjusted = match direction {
             "up" if level.is_some_and(|level| level != brightness) => Adjusted::Up,
             "down" if level.is_some_and(|level| level != brightness) => Adjusted::Down,
             "none" | "up" | "down" => Adjusted::No,
             _ => return None,
         };
-        let (minimum, maximum) = (percent(&value, "/display/minimum")?, percent(&value, "/display/maximum")?);
+        let (minimum, maximum) = (percent(value, "/display/minimum")?, percent(value, "/display/maximum")?);
         Some(Reported {
             brightness,
             auto: value.pointer("/display/auto")?.as_bool()?,
@@ -93,8 +95,9 @@ impl Reported {
             minimum: minimum.max(1),
             maximum: maximum.max(minimum.max(1)),
             curve,
-            volume: percent(&value, "/voice/volume")?,
+            volume: percent(value, "/voice/volume")?,
             voice: Voice::from_key(value.pointer("/voice/mode")?.as_str()?)?,
+            wake_word: value.pointer("/voice/wake_word_mode").and_then(Value::as_str).and_then(Voice::from_key) == Some(Voice::WakeWord),
             muted: value.pointer("/voice/muted")?.as_bool()?,
         })
     }
@@ -120,9 +123,20 @@ mod tests {
                 curve: Curve::Linear,
                 volume: 32,
                 voice: Voice::WakeWord,
+                wake_word: false,
                 muted: false
             }
         );
+    }
+
+    #[test]
+    fn only_a_known_remembered_mode_enables_wake_word() {
+        for (mode, enabled) in
+            [("null", false), ("\"off\"", false), ("\"other\"", false), ("\"wake-word\"", true), ("\"panel-wake-word\"", true)]
+        {
+            let line = LINE.replace("\"volume\":32", &format!("\"volume\":32,\"wake_word_mode\":{mode}"));
+            assert_eq!(Reported::parse(&line).unwrap().wake_word, enabled);
+        }
     }
 
     #[test]

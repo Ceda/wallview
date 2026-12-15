@@ -83,6 +83,9 @@ impl Centre {
     }
 
     pub fn paint(&mut self, presenter: &mut Presenter, fonts: &Fonts, language: Language) {
+        if self.frame().edge == 0 {
+            return;
+        }
         let Some(controls) = self.model.controls(now()) else {
             return;
         };

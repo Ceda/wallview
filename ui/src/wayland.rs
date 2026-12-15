@@ -657,7 +657,7 @@ impl Presenter {
         if !window.strip && self.last.is_none() {
             return false;
         }
-        self.drawer.as_ref().is_some_and(|drawer| drawer.layers.is_some() && drawer.sheet.ready() && drawer.pending.is_none())
+        self.drawer.as_ref().is_some_and(|drawer| drawer.layers.is_some() && drawer.pending.is_none())
     }
 
     pub fn sheet_unpresented(&self) -> bool {
@@ -672,7 +672,10 @@ impl Presenter {
         let Some(drawer) = &self.drawer else {
             return Ok(false);
         };
-        if drawer.sheet.attach.is_none() && drawer.committed == Some((frame, covering)) {
+        if frame.edge > 0 && (!drawer.sheet.ready() || drawer.sheet.unflushed.is_some()) {
+            return Ok(false);
+        }
+        if (frame.edge == 0 || drawer.sheet.attach.is_none()) && drawer.committed == Some((frame, covering)) {
             return Ok(false);
         }
         self.commit_layers(frame).map(|()| true)
@@ -688,7 +691,7 @@ impl Presenter {
             return Ok(false);
         };
         drawer.pending = None;
-        if drawer.layers.is_none() || !drawer.sheet.ready() || drawer.committed.is_none_or(|(frame, _)| frame == closed) {
+        if drawer.layers.is_none() || drawer.committed.is_none_or(|(frame, _)| frame == closed) {
             return Ok(false);
         }
         if covering && self.last.is_none() {
@@ -714,7 +717,7 @@ impl Presenter {
             self.window = Some(window);
             return Ok(());
         };
-        if let Some((index, (top, bottom))) = drawer.sheet.commit() {
+        if let Some((index, (top, bottom))) = (frame.edge > 0).then(|| drawer.sheet.commit()).flatten() {
             layers.sheet.surface.attach(Some(&drawer.buffers[index]), 0, 0);
             layers.sheet.surface.damage_buffer(0, top as i32, WIDTH, (bottom - top) as i32);
             self.state.sheet_busy[index] = true;
@@ -751,7 +754,7 @@ impl Presenter {
             window.surface.set_input_region(Some(&input));
             input.destroy();
         }
-        let shows = drawer.sheet.current.is_some();
+        let shows = frame.edge > 0 && drawer.sheet.current.is_some();
         if shows {
             drawer.serial += 1;
             layers.sheet.surface.frame(&self.handle, SheetSerial(drawer.serial));

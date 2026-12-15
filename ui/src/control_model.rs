@@ -163,7 +163,10 @@ impl Model {
         if self.auto.is_some_and(|request| request.matches(reported) && !request.matches(previous)) {
             self.auto = None;
         }
-        if previous.voice != reported.voice && self.voice.is_some_and(|pending| reported.voice == pending.target) {
+        if self.voice.is_some_and(|pending| {
+            (previous.voice != reported.voice && reported.voice == pending.target)
+                || (pending.target == Voice::WakeWord && !reported.wake_word)
+        }) {
             self.voice = None;
         }
         if previous.muted != reported.muted && self.mute.is_some_and(|pending| reported.muted == pending.target) {
@@ -321,6 +324,9 @@ impl Model {
             }
             Target::Segment(index) => {
                 let voice = VOICES[index.min(VOICES.len() - 1)];
+                if voice == Voice::WakeWord && !reported.wake_word {
+                    return;
+                }
                 if self.requested_voice() != Some(voice) {
                     self.voice = Some(Pending { target: voice, since: now });
                     self.voice_note = None;
@@ -449,6 +455,7 @@ impl Model {
             auto: self.auto.map_or(reported.auto, |request| request.target),
             adjusted: if self.auto.is_none() && reported.auto { reported.adjusted } else { Adjusted::No },
             volume,
+            wake_word: reported.wake_word,
             voice: self.voice.map_or(reported.voice, |pending| pending.target),
             muted,
             header,
@@ -480,6 +487,7 @@ mod tests {
             curve: Curve::Perceptual,
             volume: 40,
             voice: Voice::Button,
+            wake_word: true,
             muted: false,
         }
     }
@@ -821,6 +829,18 @@ mod tests {
         model.state(Reported { volume: 60, auto: true, muted: true, ..reported() });
         let shown = model.controls(at(160)).unwrap();
         assert_eq!((shown.volume, shown.auto, shown.muted), (60, true, true));
+    }
+
+    #[test]
+    fn losing_the_remembered_mode_cancels_the_wake_word_preview_and_blocks_a_tap() {
+        let mut model = model_with(reported());
+        model.tap(Target::Segment(2), 0.0, at(0));
+        assert_eq!(model.take_messages(), [Message::Voice(Voice::WakeWord)]);
+        model.state(Reported { wake_word: false, ..reported() });
+        model.tap(Target::Segment(2), 0.0, at(1));
+        assert!(model.take_messages().is_empty());
+        assert_eq!(model.controls(at(1)).unwrap().voice, Voice::Button);
+        assert!(model.next_wake(at(1)).is_none());
     }
 
     #[test]

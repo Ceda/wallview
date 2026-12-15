@@ -123,10 +123,12 @@ class Scene:
             os.chmod(self.switch_path, 0o644)
             self.made.append(self.switch_path)
 
-    def start_ui(self, log="ui.log"):
+    def start_ui(self, log="ui.log", trace=False):
         if os.path.exists(self.alive):
             os.unlink(self.alive)
         environment = [f"XDG_RUNTIME_DIR={self.inside}/ui", f"WAYLAND_DISPLAY={self.inside}/compositor/wayland-0", "PATH=/usr/bin:/bin"]
+        if trace:
+            environment.append("WAYLAND_DEBUG=client")
         command = [f"{self.inside}/wallview-ui", "run", f"{self.inside}/fonts", f"{self.inside}/ui.sock", f"{self.inside}/ui/ui.alive", "cs"]
         self.ui = spawn(self.target, self.work, self.rig.processes, UI_UID, str(WAYLAND_GID), command, environment, log)
         self.ui_log = os.path.join(self.work, log)
@@ -281,9 +283,9 @@ class Scene:
                 os.unlink(path)
 
 
-def start(scene, wait_for="dashboard"):
+def start(scene, wait_for="dashboard", trace=False):
     check(scene.rig.ready, "cage with the test input makes its socket")
-    check(scene.start_ui(), "wallview-ui connects to the agent socket")
+    check(scene.start_ui(trace=trace), "wallview-ui connects to the agent socket")
     scene.send(None)
     check(wait(screen_is(scene.alive, "boot"), 10), "the UI shows boot")
     scene.send("dashboard")
@@ -551,7 +553,7 @@ WARNING_PALE = (253, 230, 138)
 
 def levels(brightness=40, auto=False, volume=30, voice="button", muted=False, minimum=5, maximum=100):
     display = {"brightness": brightness, "auto": auto, "auto_level": brightness, "adjustment": "none", "minimum": minimum, "maximum": maximum, "curve": "perceptual"}
-    return {"display": display, "voice": {"mode": voice, "muted": muted, "status": "idle", "volume": volume, "media_muted": False}}
+    return {"display": display, "voice": {"mode": voice, "wake_word_mode": "panel-wake-word", "muted": muted, "status": "idle", "volume": volume, "media_muted": False}}
 
 
 def settings_after(scene, mark):
@@ -632,7 +634,7 @@ def rapid_choices(scene):
     time.sleep(0.6)
     sent = settings_after(scene, here)
     check(sent == [{"type": "set", "control": "microphone_mute", "value": value} for value in (True, False, True)],
-          "the final mute reaches the agent immediately after the unmute with no delayed unmute")
+          "the UI sends mute, unmute, mute in tap order to the stub. This does not test the real agent queue")
     scene.send("dashboard", **levels())
     time.sleep(0.25)
     here = mark(scene)
@@ -701,6 +703,36 @@ def changed_state(scene):
     check(not settings_after(scene, here), "the interrupted press is forgotten across loss of authority")
 
 
+def closed_sheet(scene):
+    start(scene, trace=True)
+    check(scene.strip_back(), "the strip is mapped for the idle check")
+    check(scene.open() and scene.close_by_tap() and scene.strip_back(), "the sheet has a previously painted buffer")
+    time.sleep(0.25)
+
+    def requests():
+        return tuple(scene.count(method) for method in (".commit(", ".attach(", ".frame(", "no frame callback for commit"))
+
+    before = requests()
+    check(all(before[:3]), "the trace captures UI commits, buffer attachments and frame requests")
+    for value in (45, 50, 60, 70):
+        scene.send("dashboard", **levels(brightness=value, volume=value + 10))
+        time.sleep(0.1)
+    time.sleep(0.3)
+    check(requests() == before, "closed settings changes cause no surface commits, attachments, frame requests or timeouts")
+    scene.down(0, 240, 3)
+    check(scene.covering(), "the strip grows on touch before any sheet pixels are visible")
+    armed = requests()
+    check(armed[0] > before[0] and armed[1:] == before[1:], "arming takes input without attaching a buffer or requesting a frame")
+    scene.move(0, 240, 479)
+    check(wait(lambda: scene.count(".commit(") > armed[0], 2), "the first motion commits the pull")
+    time.sleep(0.15)
+    pixels = sheet_pixels(scene)
+    check(requests()[0] == armed[0] + 3, "the first pull has one commit each for the scrim, sheet and parent")
+    check_fill(pixels, BRIGHTNESS_ROW, 349, "the first pull already shows the new brightness")
+    check_fill(pixels, VOLUME_ROW, 387, "the first pull already shows the new volume")
+    scene.up()
+
+
 def controls(scene):
     touched = touches(scene.browser)
     scene.send("dashboard", voice={"mode": None})
@@ -725,6 +757,16 @@ def controls(scene):
     scene.send("dashboard", **levels())
     time.sleep(0.3)
 
+    unavailable = levels()
+    unavailable["voice"]["wake_word_mode"] = None
+    scene.send("dashboard", **unavailable)
+    time.sleep(0.2)
+    here = mark(scene)
+    scene.tap(SEGMENTS_AT[2], VOICE_ROW)
+    time.sleep(0.2)
+    check(not settings_after(scene, here), "the wake word segment has no action without a remembered mode")
+    scene.send("dashboard", **levels())
+    time.sleep(0.2)
     rapid_choices(scene)
     changed_state(scene)
 
@@ -885,6 +927,7 @@ def controls(scene):
         time.sleep(0.02)
         scene.move(0, x, VOLUME_ROW)
     lost = scene.count("agent connection lost")
+    check(lost == 0, "the connection stayed up until the deliberate drop")
     forced = scene.count("control-centre: closed at once")
     scene.agent.drop()
     check(wait(lambda: scene.count("agent connection lost") > lost, 3), "the UI notices the agent going away under a drag")
@@ -991,7 +1034,10 @@ def logs_clean(scene):
         if not os.path.exists(path):
             continue
         with open(path, errors="replace") as file:
-            bad = [line.strip() for line in file if ("error" in line.lower() or "panicked" in line or "[ERROR]" in line) and "agent connection lost" not in line]
+            lines = file.readlines()
+        drops = [line for line in lines if line.startswith("wallview-ui: agent connection lost: ")]
+        check(len(drops) == (1 if name == "ui2.log" else 0), f"{name} has only the expected connection losses")
+        bad = [line.strip() for line in lines if ("error" in line.lower() or "panicked" in line) and line not in drops]
         check(not bad, f"{name} has no protocol error, panic or error line ({bad[:3]})")
 
 
@@ -1023,6 +1069,12 @@ def main():
         check(run == first, f"{name}: the UI's heartbeat at every step and its screen messages are those of {next(iter(runs))}")
         if run != first:
             print(f"--- {name}\n{run}\n--- {next(iter(runs))}\n{first}")
+    scene = Scene(target, probe, ui_binary, fonts, "on")
+    try:
+        closed_sheet(scene)
+    finally:
+        report(scene)
+        scene.close()
     run_on(target, probe, ui_binary, fonts, shot)
     if cage_ui.failures:
         print(f"{len(cage_ui.failures)} failed")
