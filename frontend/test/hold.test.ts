@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../src/index";
 import "../src/details/index";
 import type { HassEntity, HomeAssistant } from "../src/hass";
+import { blockHolds } from "../src/press";
 import { fakeHass } from "./fake-hass";
 
 type Element$ = HTMLElement & { hass: HomeAssistant; overlay: boolean; setConfig(config: unknown): void; setActive(active: boolean): void; updateComplete: Promise<boolean> };
@@ -194,6 +195,30 @@ describe("a hold in a detail view", () => {
     press(open);
     vi.advanceTimersByTime(1600);
     expect(calls).toEqual([{ domain: "cover", service: "open_cover", target: { entity_id: "cover.garage" } }]);
+  });
+});
+
+describe("holds while they are blocked", () => {
+  afterEach(() => blockHolds(false));
+
+  it("does not start one", async () => {
+    const { hass, calls } = make();
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
+    blockHolds(true);
+    press(holdTarget(lock));
+    expect(holdTarget(lock).hasAttribute("data-holding")).toBe(false);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not complete one that was started before", async () => {
+    const { hass, calls } = make();
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
+    press(holdTarget(lock));
+    vi.advanceTimersByTime(500);
+    blockHolds(true);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
   });
 });
 

@@ -3,6 +3,7 @@ import "../src/index";
 import "../src/panel";
 import "../src/details/index";
 import type { HomeAssistant } from "../src/hass";
+import { generateDashboard } from "../src/strategy";
 import { fakeHass } from "./fake-hass";
 
 type Panel = HTMLElement & { hass: HomeAssistant; panel: unknown; jump(i: number): void };
@@ -72,5 +73,86 @@ describe("a hold on Home while the panel changes around it", () => {
     panel.jump(1);
     await settle(1200);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("a hold while the display is off", () => {
+  const home = () => {
+    const hass = fakeHass({
+      areas: [["study", "Study"]],
+      entities: [
+        { id: "scene.evening", state: "2026-12-02T00:00:00Z" },
+        { id: "light.display", device: "panel", state: "on" },
+        { id: "light.lamp", area: "study", state: "off", attributes: { supported_color_modes: ["color_temp"] } },
+      ],
+    });
+    const calls: string[] = [];
+    hass.callService = (async (domain: string, service: string) => {
+      calls.push(`${domain}.${service}`);
+    }) as HomeAssistant["callService"];
+    const dashboard = generateDashboard({ panel: "panel", hold_scenes: ["scene.evening"] }, hass);
+    hass.connection.sendMessagePromise = (async () => dashboard) as never;
+    return { hass, calls, dashboard };
+  };
+
+  const set = (panel: Panel, hass: HomeAssistant, id: string, state: string): HomeAssistant => {
+    const next = { ...hass, states: { ...hass.states, [id]: { ...hass.states[id], state } } };
+    panel.hass = next;
+    return next;
+  };
+
+  it("does not start a hold on a panel whose display is already off", async () => {
+    const { hass, calls } = home();
+    const panel = await mount(hass);
+    set(panel, hass, "light.display", "off");
+    await settle(100);
+    press(sceneNode(panel));
+    await settle(1200);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not run when the display goes off during the hold", async () => {
+    const { hass, calls } = home();
+    const panel = await mount(hass);
+    press(sceneNode(panel));
+    await settle(300);
+    set(panel, hass, "light.display", "off");
+    await settle(1200);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not run for a finger that was already down when the display woke", async () => {
+    const { hass, calls } = home();
+    const panel = await mount(hass);
+    const off = set(panel, hass, "light.display", "off");
+    await settle(100);
+    press(sceneNode(panel));
+    set(panel, off, "light.display", "on");
+    await settle(1200);
+    expect(calls).toEqual([]);
+  });
+
+  it("runs for a fresh touch after the display woke", async () => {
+    const { hass, calls } = home();
+    const panel = await mount(hass);
+    const off = set(panel, hass, "light.display", "off");
+    await settle(100);
+    set(panel, off, "light.display", "on");
+    await settle(100);
+    press(sceneNode(panel));
+    await settle(1200);
+    expect(calls).toEqual(["scene.turn_on"]);
+  });
+
+  it("goes on when a card on another page is hidden", async () => {
+    const { hass, calls, dashboard } = home();
+    const room = dashboard.views.find((view) => view.area === "study")!;
+    (room.cards[0] as unknown as Record<string, unknown>).visibility = [{ condition: "state", entity: "light.lamp", state: "off" }];
+    const panel = await mount(hass);
+    press(sceneNode(panel));
+    await settle(300);
+    set(panel, hass, "light.lamp", "on");
+    await settle(1200);
+    expect(calls).toEqual(["scene.turn_on"]);
   });
 });

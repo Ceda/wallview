@@ -11,6 +11,12 @@ const listen = (node: EventTarget, on: boolean, events: Record<string, Listener>
 
 export const GESTURE_RESET = "wallview-gesture-reset";
 
+let blocked = false;
+
+export const blockHolds = (on: boolean): void => {
+  blocked = on;
+};
+
 export interface PressHandlers {
   tap(target: HTMLElement): void;
   longPress?(target: HTMLElement): void;
@@ -144,8 +150,13 @@ export class HoldController {
     const document = this.host.ownerDocument;
     listen(document, on, { pointerdown: this.other, pointermove: this.move, pointerup: this.up, pointercancel: this.lost, lostpointercapture: this.lost }, true);
     listen(document, on, { visibilitychange: this.cancel });
-    listen(window, on, { [GESTURE_RESET]: this.cancel });
+    listen(window, on, { [GESTURE_RESET]: this.scoped });
   }
+
+  private scoped = (event: Event): void => {
+    const scope = (event as CustomEvent<Node | undefined>).detail;
+    if (!scope || scope.contains(this.host)) this.cancel();
+  };
 
   private visible(): boolean {
     return this.host.checkVisibility?.() !== false;
@@ -153,7 +164,7 @@ export class HoldController {
 
   private valid(): boolean {
     const { target, claimed } = this;
-    if (!target || !claimed || !this.host.isConnected || !target.isConnected || !this.visible()) return false;
+    if (!target || !claimed || blocked || !this.host.isConnected || !target.isConnected || !this.visible()) return false;
     if (target.hasAttribute("disabled") || !target.matches(this.selector)) return false;
     return this.handlers.claim(target)?.key === claimed.key;
   }
@@ -168,7 +179,7 @@ export class HoldController {
   }
 
   private down = (event: PointerEvent): void => {
-    if (event === this.rejected || this.target || !event.isPrimary || event.button > 0 || !this.visible()) return;
+    if (event === this.rejected || this.target || !event.isPrimary || event.button > 0 || blocked || !this.visible()) return;
     const target = event.composedPath().find((node) => node instanceof HTMLElement && node.matches(this.selector)) as HTMLElement | undefined;
     if (!target || target.hasAttribute("disabled")) return;
     const claim = this.handlers.claim(target);
