@@ -410,6 +410,42 @@ fn gated_radio(mode: Mode, images: &[Firmware]) -> Radio {
 }
 
 #[test]
+fn a_flash_record_must_identify_the_firmware_and_a_compatible_mode() {
+    assert_eq!(super::parse_marker("zigbee_ncp zigbee-coordinator\n"), Some((Firmware::ZigbeeNcp, Mode::ZigbeeCoordinator)));
+    assert_eq!(super::parse_marker("openthread_rcp off\n"), Some((Firmware::OpenThreadRcp, Mode::Off)));
+    for broken in ["", "zigbee_ncp", "unknown off", "zigbee_ncp thread", "zigbee_ncp off extra", "zigbee_ncp unknown"] {
+        assert_eq!(super::parse_marker(broken), None);
+    }
+}
+
+#[test]
+fn radio_repair_requires_live_matching_firmware_and_durable_removal() {
+    use crate::operation::Kind;
+    let radio = radio(Mode::ZigbeeCoordinator, &[Firmware::ZigbeeNcp]);
+    let gate = &radio.update.operations;
+    gate.set_radio_repair(true);
+    let running = probe(&mut Chip::running(Firmware::ZigbeeNcp), None).unwrap();
+    radio.set_running(Some(running.clone()));
+    assert!(radio.status().contains("Apply radio mode"));
+    assert_eq!(radio.wanted_service(), None);
+    assert!(gate.reserve(Kind::Restart).is_err());
+    radio.apply();
+    let (job, reservation) = radio.take_job().unwrap();
+    assert_eq!(job, super::Job::Repair(Mode::ZigbeeCoordinator));
+    for other in [Running::Silent, Running::Bootloader("1".into()), probe(&mut Chip::running(Firmware::OpenThreadRcp), None).unwrap()] {
+        assert!(radio.repair_marker(Mode::ZigbeeCoordinator, &other, || panic!("unexpected removal")).is_err());
+    }
+    assert!(radio.repair_marker(Mode::ZigbeeCoordinator, &running, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+    drop(reservation);
+    assert!(gate.reserve(Kind::Install).is_err());
+    let reservation = gate.reserve(Kind::Radio).unwrap();
+    radio.repair_marker(Mode::ZigbeeCoordinator, &running, || Ok(())).unwrap();
+    assert!(gate.reserve(Kind::Restart).is_err());
+    drop(reservation);
+    assert!(gate.reserve(Kind::Restart).is_ok());
+}
+
+#[test]
 fn the_update_is_never_offered_for_the_image_that_runs() {
     let mut coordinator = radio(Mode::ZigbeeCoordinator, &[]);
     coordinator.images = Arc::new(vec![Image { firmware: Firmware::ZigbeeNcp, version: "9.1.1.2".into(), path: PathBuf::from("ncp.gbl"), sha256: String::new() }]);

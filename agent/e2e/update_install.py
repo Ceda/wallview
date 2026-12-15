@@ -437,7 +437,7 @@ async def restart_guards(panel, check):
         file.write("00000000 0\n")
     marker = "/data/wallview/radio-flash"
     with open(marker, "w") as file:
-        file.write("interrupted")
+        file.write("zigbee_ncp zigbee-coordinator\n")
     panel.client.button_command(restart)
     check("an interrupted radio write blocks restart", await panel.wait(lambda: "Radio status" in (ui_state().get("operation_refusal") or ""), 4))
     os.remove(marker)
@@ -459,6 +459,40 @@ async def restart_guards(panel, check):
         os.remove(PENDING)
 
 
+async def lost_reply_trial(panel, check):
+    clear_logs()
+    set_running("2026.12.0")
+    set_status()
+    publish("2026.12.1", bundle("2026.12.1", "lost-reply=1\n"))
+    await panel.start()
+    await panel.install("unknown")
+    identifier = fields(PENDING).get("id")
+    check("a lost reply leaves the original install pending", identifier and panel.text(LAST_UPDATE) == "unknown")
+    phase, detail = await panel.last_update("installing", 20)
+    check("the completed write waits for a verified restart", phase == "installing" and "next restart" in detail and "RAUC is idle" in detail
+          and fields(STATUS).get("primary") == "B" and fields(STATUS).get("slot_b_status") == "trial"
+          and "wallview-boot release" in read(CALLS) and "reboot" not in read(CALLS))
+    panel.client.button_command(panel.entities["Restart"].key)
+    check("the original install refuses manual restart while waiting",
+          await panel.wait(lambda: "update is running" in (ui_state().get("operation_refusal") or ""), 4))
+    panel.client.update_command(key=panel.entities["WallView OS"].key, command=UpdateCommand.INSTALL)
+    await asyncio.sleep(1)
+    check("the pending trial keeps its id without a restart or another install", fields(PENDING).get("id") == identifier
+          and "reboot" not in read(CALLS) and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
+    await panel.stop()
+    set_running("2026.12.1")
+    set_status(booted="B", b=("trial", "none", "2026.12.1"))
+    await panel.start()
+    phase, _ = await panel.last_update("verifying")
+    check("an operator restart verifies the same trial", phase == "verifying" and fields(PENDING).get("id") == identifier)
+    set_status(booted="B", b=("good", "none", "2026.12.1"))
+    phase, _ = await panel.last_update("good", 20)
+    check("the trial finishes once without a queued restart", phase == "good" and fields(RESULT).get("id") == identifier
+          and not os.path.exists(PENDING) and "reboot" not in read(CALLS)
+          and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
+    await panel.stop()
+
+
 async def main():
     results = []
 
@@ -467,6 +501,7 @@ async def main():
 
     panel = Panel()
     await restart_guards(panel, check)
+    await lost_reply_trial(panel, check)
     await recover_records(panel, check)
     set_running("2026.12.0")
     set_status()

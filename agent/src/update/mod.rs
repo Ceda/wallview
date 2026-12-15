@@ -266,6 +266,11 @@ impl Live {
     fn new(phase: Phase, version: &str, detail: impl Into<String>, progress: Option<f32>) -> Live {
         Live { phase, version: version.into(), detail: outcome::one_line(&detail.into()), progress }
     }
+
+    fn awaiting_restart(version: &str) -> Live {
+        let detail = format!("{version} starts at the next restart. Restart requests are blocked. Before an operator restart, verify RAUC is idle, the intended slot is primary and no other write is active.");
+        Live::new(Phase::Installing, version, detail, None)
+    }
 }
 
 struct State {
@@ -606,7 +611,11 @@ impl Update {
         }
         let mut state = self.shared.state.lock().unwrap();
         state.busy = false;
-        state.live = Some(Live::new(Phase::Installing, version, format!("{version} starts at the next restart"), None));
+        state.live = Some(if restarted {
+            Live::new(Phase::Installing, version, format!("{version} starts at the next restart"), None)
+        } else {
+            Live::awaiting_restart(version)
+        });
         drop(state);
         self.changed();
     }
@@ -778,7 +787,7 @@ impl Update {
                 (None, None)
             }
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
-            Resolution::Waiting(version) => (Some(Live::new(Phase::Installing, &version, format!("{version} starts at the next restart"), None)), Some(WAIT_INTERVAL)),
+            Resolution::Waiting(version) => (Some(Live::awaiting_restart(&version)), Some(WAIT_INTERVAL)),
             Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(poll)),
             Resolution::Finished(finished) => {
                 self.conclude(finished);

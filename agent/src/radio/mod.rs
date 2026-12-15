@@ -128,8 +128,25 @@ fn flashing() -> bool {
     FLASHING.load(Ordering::SeqCst)
 }
 
-pub(crate) fn flash_pending() -> Result<bool, &'static str> {
-    std::path::Path::new(FLASH_FILE).try_exists().map_err(|_| "Cannot verify the radio flash record. Check Radio status.")
+fn parse_marker(text: &str) -> Option<(Firmware, Mode)> {
+    let mut words = text.split_whitespace();
+    let id = words.next()?;
+    let firmware = Firmware::from_metadata(id).filter(|firmware| firmware.id() == id)?;
+    let mode = Mode::from_id(words.next()?)?;
+    (words.next().is_none() && mode.needs().is_none_or(|needed| needed == firmware)).then_some((firmware, mode))
+}
+
+fn read_marker() -> io::Result<Option<(Firmware, Mode)>> {
+    match fs::symlink_metadata(FLASH_FILE) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(metadata) if !metadata.is_file() => Err(io::Error::from(io::ErrorKind::InvalidData)),
+        Ok(_) => parse_marker(&fs::read_to_string(FLASH_FILE)?).map(Some).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)),
+    }
+}
+
+pub(crate) fn flash_pending() -> io::Result<bool> {
+    read_marker().map(|marker| marker.is_some())
 }
 
 fn uptime_seconds() -> Option<u64> {
@@ -243,6 +260,7 @@ enum BorderRouterState {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
+    Repair(Mode),
     Switch(Mode),
     Resume(Firmware, Mode),
     Update,
@@ -444,7 +462,7 @@ impl Radio {
             self.changed();
             return;
         }
-        if ready_for(&state, mode) {
+        if !self.update.operations.radio_repair() && ready_for(&state, mode) {
             self.settle(state, mode);
         } else {
             state.pending = Some((mode, Instant::now()));
@@ -469,6 +487,16 @@ impl Radio {
             return;
         }
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
+        if self.update.operations.radio_repair() {
+            if self.client_connected() {
+                state.last_error = HOST_CONNECTED.into();
+            } else {
+                self.admit(&mut state, Job::Repair(target));
+            }
+            drop(state);
+            self.changed();
+            return;
+        }
         let resume = state
             .marker_firmware
             .filter(|firmware| {
@@ -505,6 +533,9 @@ impl Radio {
     }
 
     fn update_image(&self, state: &State) -> Option<&Image> {
+        if self.update.operations.radio_repair() {
+            return None;
+        }
         let running = state.running.as_ref()?;
         let firmware = running.firmware().filter(|firmware| *firmware != Firmware::ZigbeeRouter && self.mode().needs() == Some(*firmware))?;
         self.image(firmware).filter(|image| images::is_newer(&image.version, &running.version()))
@@ -559,6 +590,9 @@ impl Radio {
         }
         if flashing() {
             return format!("A host is uploading firmware to the radio's bootloader. {DO_NOT_POWER_OFF}");
+        }
+        if self.update.operations.radio_repair() {
+            return "The radio flash record is invalid or unreadable. Select the running mode and press Apply radio mode to verify it. Check Radio last error if this fails.".into();
         }
         if let Some((mode, _)) = state.pending {
             let firmware = mode.needs().map(Firmware::title).unwrap_or_default();
@@ -616,7 +650,7 @@ impl Radio {
     }
 
     pub fn changes(&self) -> u64 {
-        self.changes.load(Ordering::SeqCst)
+        self.changes.load(Ordering::SeqCst).wrapping_add(self.update.operations.changes())
     }
 
     fn set_client(&self, connected: bool) {
@@ -634,10 +668,10 @@ impl Radio {
             return None;
         }
         if matches!(state.running, Some(Running::Bootloader(_))) {
-            let agent_flashes = self.can_recover(state.marker_firmware) && state.last_error.is_empty();
+            let agent_flashes = !self.update.operations.radio_repair() && self.can_recover(state.marker_firmware) && state.last_error.is_empty();
             return (!agent_flashes).then_some(BridgeKind::Recovery);
         }
-        (self.mode() == Mode::ZigbeeCoordinator && state.marker.is_none()).then_some(BridgeKind::Coordinator)
+        (self.mode() == Mode::ZigbeeCoordinator && state.marker.is_none() && !self.update.operations.radio_repair()).then_some(BridgeKind::Coordinator)
     }
 
     fn runs_border_router(&self, state: &State) -> bool {
@@ -651,6 +685,9 @@ impl Radio {
     }
 
     fn service(&self, state: &State) -> Option<Service> {
+        if self.update.operations.radio_repair() {
+            return self.bridge_kind(state).map(Service::Bridge);
+        }
         match self.bridge_kind(state) {
             Some(kind) => Some(Service::Bridge(kind)),
             None if self.runs_border_router(state) => Some(Service::BorderRouter),
@@ -869,7 +906,7 @@ impl Radio {
         match probed {
             Ok(running) => {
                 self.set_running(Some(running.clone()));
-                if let Some(mode) = marker.filter(|_| running.firmware().is_some()) {
+                if let Some(mode) = marker.filter(|_| running.firmware().is_some() && !self.update.operations.radio_repair()) {
                     self.clear_marker();
                     if mode.needs().is_some() && running.firmware() == mode.needs() {
                         self.store_mode(mode);
@@ -940,15 +977,19 @@ impl Radio {
 
     fn start(&self) {
         border_router::stop_leftover();
-        let marker = fs::read_to_string(FLASH_FILE).ok();
-        let marker = marker.as_deref().and_then(|text| {
-            let mut words = text.split_whitespace();
-            Some((words.next()?.to_string(), Mode::from_id(words.next()?)?))
-        });
+        let marker = match read_marker() {
+            Ok(marker) => marker,
+            Err(error) => {
+                self.update.operations.set_radio_repair(true);
+                crate::log_warning!("radio: cannot verify {FLASH_FILE}: {error}");
+                self.changed();
+                None
+            }
+        };
         {
             let mut state = self.state();
-            state.marker = marker.as_ref().map(|(_, mode)| *mode);
-            state.marker_firmware = marker.as_ref().and_then(|(id, _)| Firmware::from_metadata(id));
+            state.marker = marker.map(|(_, mode)| mode);
+            state.marker_firmware = marker.map(|(firmware, _)| firmware);
         }
         if self.check_uart().is_err() {
             self.request_probe(false);
@@ -961,7 +1002,7 @@ impl Radio {
                 return;
             }
         };
-        let hint = self.images.iter().map(|image| image.firmware).find(|firmware| marker.as_ref().is_some_and(|(id, _)| id == firmware.id()));
+        let hint = marker.map(|(firmware, _)| firmware);
         let mut running = match flasher::probe(&mut serial, hint.or(self.mode().needs())) {
             Ok(running) => running,
             Err(error) => {
@@ -983,11 +1024,12 @@ impl Radio {
             }
         }
         self.set_running(Some(running.clone()));
-        let Some((firmware_id, mode)) = marker else {
+        let Some((firmware, mode)) = marker else {
             return;
         };
         if let Running::Bootloader(_) = running {
-            let image = self.images.iter().find(|image| image.firmware.id() == firmware_id).cloned();
+            let image = self.image(firmware).cloned();
+            let firmware_id = firmware.id();
             crate::log_notice!("radio: an interrupted flash left the radio in its bootloader, installing again");
             let Ok(_reservation) = self.update.operations.reserve(crate::operation::Kind::Radio) else { return };
             self.run_job(|radio| match image {
@@ -1001,7 +1043,7 @@ impl Radio {
             return;
         }
         self.clear_marker();
-        if running.firmware().is_some_and(|firmware| firmware.id() == firmware_id) && fits(mode, Some(&running)) {
+        if running.firmware() == Some(firmware) && fits(mode, Some(&running)) {
             self.store_mode(mode);
         }
     }
@@ -1039,7 +1081,12 @@ impl Radio {
             let hint = radio.state().running.as_ref().and_then(Running::firmware);
             let running = flasher::probe(&mut serial, hint).map_err(|error| format!("radio UART: {error}"))?;
             radio.set_running(Some(running.clone()));
+            if !matches!(job, Job::Repair(_)) && (radio.update.operations.radio_repair() || read_marker().is_err()) {
+                radio.update.operations.set_radio_repair(true);
+                return Err("Check Radio status and verify the running firmware before writing.".into());
+            }
             match job {
+                Job::Repair(mode) => radio.repair_marker(mode, &running, || storage::remove_durably(FLASH_FILE)),
                 Job::Switch(mode) => {
                     let firmware = mode.needs().ok_or("this mode needs no radio firmware")?;
                     radio.switch(&mut serial, mode, firmware, &running)
@@ -1053,6 +1100,27 @@ impl Radio {
                 }
             }
         });
+    }
+
+    fn repair_marker(&self, mode: Mode, running: &Running, remove: impl FnOnce() -> io::Result<()>) -> Result<(), String> {
+        if running.firmware().is_none() || !fits(mode, Some(running)) {
+            return Err("Cannot confirm the running firmware. Check the radio and select its matching mode before retrying.".into());
+        }
+        if self.mode() == Mode::ZigbeeRouter && running.firmware() == Some(Firmware::ZigbeeRouter) && mode != self.mode() {
+            return Err("Verify Zigbee router mode before leaving the network.".into());
+        }
+        self.store_mode(mode);
+        if self.mode() != mode {
+            return Err("Cannot save the verified radio mode. Check storage before retrying.".into());
+        }
+        remove().map_err(|error| format!("cannot remove {FLASH_FILE}: {error}. Check storage over SSH and retry Apply radio mode."))?;
+        {
+            let mut state = self.state();
+            state.marker = None;
+            state.marker_firmware = None;
+        }
+        self.update.operations.set_radio_repair(false);
+        Ok(())
     }
 
     fn switch(&self, serial: &mut Serial, mode: Mode, firmware: Firmware, running: &Running) -> Result<(), String> {

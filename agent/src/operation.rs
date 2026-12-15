@@ -7,6 +7,7 @@ use crate::{clock, radio, storage, update};
 const NETWORK_PENDING: &str = "/data/wallview/network-pending";
 const NETWORK_LIMIT: u64 = 300;
 const NETWORK_ERROR: &str = "Cannot verify the network trial. Check network-pending over SSH.";
+const RADIO_RECOVERY: &str = "A radio flash needs recovery. Check Radio status.";
 const BUS_ERROR: &str = "Cannot verify RAUC status. Check the system bus over SSH.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +34,22 @@ impl Kind {
 #[derive(Default)]
 struct State {
     owner: Option<Kind>,
+    radio_repair: bool,
     refusal: Option<&'static str>,
     changes: u64,
+}
+
+impl State {
+    fn refuse(&mut self, reason: &'static str) -> &'static str {
+        self.refusal = Some(reason);
+        self.changes += 1;
+        reason
+    }
+}
+
+fn log_refusal(reason: &'static str) -> &'static str {
+    crate::log_notice!("operation refused: {reason}");
+    reason
 }
 
 #[derive(Clone, Default)]
@@ -80,29 +95,38 @@ impl Gate {
         self.0.lock().unwrap().changes
     }
 
-    pub(crate) fn refuse(&self, reason: &'static str) -> &'static str {
-        let mut state = self.0.lock().unwrap();
-        state.refusal = Some(reason);
-        state.changes += 1;
-        drop(state);
-        crate::log_notice!("operation refused: {reason}");
-        reason
+    pub(crate) fn set_radio_repair(&self, needed: bool) {
+        self.0.lock().unwrap().radio_repair = needed;
     }
 
-    pub(crate) fn reserve(&self, kind: Kind) -> Result<Reservation, &'static str> {
+    pub(crate) fn radio_repair(&self) -> bool {
+        self.0.lock().unwrap().radio_repair
+    }
+
+    pub(crate) fn refuse(&self, reason: &'static str) -> &'static str {
+        self.0.lock().unwrap().refuse(reason);
+        log_refusal(reason)
+    }
+
+    fn claim(&self, kind: Kind) -> Result<Reservation, &'static str> {
         let mut state = self.0.lock().unwrap();
         if let Some(owner) = state.owner {
-            drop(state);
-            return Err(self.refuse(owner.reason()));
+            return Err(state.refuse(owner.reason()));
+        }
+        if state.radio_repair && kind != Kind::Radio {
+            return Err(state.refuse(RADIO_RECOVERY));
         }
         state.owner = Some(kind);
         if state.refusal.take().is_some() {
             state.changes += 1;
         }
-        drop(state);
-        let reservation = Reservation { gate: self.clone(), kind, restarting: false };
+        Ok(Reservation { gate: self.clone(), kind, restarting: false })
+    }
+
+    pub(crate) fn reserve(&self, kind: Kind) -> Result<Reservation, &'static str> {
+        let reservation = self.claim(kind).map_err(log_refusal)?;
         if !cfg!(test) {
-            check(kind).map_err(|reason| self.refuse(reason))?;
+            check(self, kind).map_err(|reason| self.refuse(reason))?;
         }
         Ok(reservation)
     }
@@ -117,15 +141,22 @@ fn network_active(text: &str, boot: &str, now: u64) -> Result<bool, &'static str
     Ok(id == boot && now.checked_sub(started).ok_or(NETWORK_ERROR)? < NETWORK_LIMIT)
 }
 
-fn check(kind: Kind) -> Result<(), &'static str> {
+fn check(gate: &Gate, kind: Kind) -> Result<(), &'static str> {
     if !storage::ready() {
         return Err("Settings storage is not ready.");
     }
     if update::pending_change()? {
         return Err("An OS change is pending. Check Last update detail.");
     }
-    if kind != Kind::Radio && radio::flash_pending()? {
-        return Err("A radio flash needs recovery. Check Radio status.");
+    if kind != Kind::Radio {
+        match radio::flash_pending() {
+            Ok(false) => {}
+            Ok(true) => return Err(RADIO_RECOVERY),
+            Err(_) => {
+                gate.set_radio_repair(true);
+                return Err(RADIO_RECOVERY);
+            }
+        }
     }
     match fs::read_to_string(NETWORK_PENDING) {
         Ok(text) => {
@@ -185,6 +216,20 @@ mod tests {
                 assert_eq!(gate.refusal(), None);
             }
         }
+    }
+
+    #[test]
+    fn delayed_logging_cannot_restore_an_old_refusal() {
+        let gate = Gate::default();
+        let owner = gate.reserve(Kind::Install).unwrap();
+        let reason = gate.claim(Kind::Restart).err().unwrap();
+        assert_eq!(gate.refusal(), Some(Kind::Install.reason()));
+        assert_eq!(gate.changes(), 1);
+        drop(owner);
+        let _next = gate.reserve(Kind::Radio).unwrap();
+        assert_eq!(log_refusal(reason), Kind::Install.reason());
+        assert_eq!(gate.refusal(), None);
+        assert_eq!(gate.changes(), 2);
     }
 
     #[test]
