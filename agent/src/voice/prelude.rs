@@ -26,6 +26,8 @@ const DUCK: usize = 1280;
 const RESUME_GAP: usize = 2400;
 const RESUME_RISE: usize = 3200;
 const HANDOVER_FADE: usize = 400;
+const FILLER_GAP_MS: usize = 1000;
+const FILLER_GAP: usize = FILLER_GAP_MS * SAMPLE_RATE as usize / 1000;
 const END_FADE: usize = 2400;
 const LIMIT_FADE: usize = 16000;
 const THINKING_LIMIT: Duration = Duration::from_secs(10);
@@ -84,6 +86,8 @@ pub struct Report {
     pub filler: Option<(String, String)>,
     pub filler_written: Option<Instant>,
     pub filler_cut: bool,
+    pub filler_gap: Option<usize>,
+    pub filler_delay: Option<usize>,
     pub filler_skip: Option<Skip>,
     pub filler_committed: Option<Instant>,
     pub filler_event: Option<FillerEvent>,
@@ -111,6 +115,8 @@ impl Report {
             "ended": self.ended.map(Ended::label),
             "filler": null,
             "filler_cut": self.filler_cut,
+            "filler_gap_ms": self.filler_gap.map(milliseconds),
+            "filler_delay_ms": self.filler_delay.map(milliseconds),
         });
         match self.filler.as_ref().filter(|_| self.filler_written.is_some()) {
             Some((text, key)) => {
@@ -210,16 +216,51 @@ pub struct Output {
     pub filler: bool,
 }
 
+struct Word {
+    clip: Arc<[i16]>,
+    at: usize,
+    audible: usize,
+    end: usize,
+}
+
+impl Word {
+    fn new(clip: Arc<[i16]>) -> Word {
+        let audible = clip.iter().rposition(|sample| sample.unsigned_abs() >= TRIM_FLOOR).map_or(0, |last| last + 1);
+        let end = clip.len();
+        Word { clip, at: 0, audible, end }
+    }
+
+    fn rest(&self) -> usize {
+        self.end.min(self.audible + FILLER_GAP).saturating_sub(self.at)
+    }
+}
+
+struct Held {
+    data: Vec<u8>,
+    left: usize,
+    deadline: Instant,
+}
+
+struct Placement {
+    start: usize,
+    trim: usize,
+    gap: usize,
+    delay: usize,
+}
+
 pub struct Writer {
     thinking: Thinking,
     position: usize,
     gain: Ramp,
     gap: usize,
-    filler: Option<(Arc<[i16]>, usize)>,
+    filler: Option<Word>,
+    since_word: Option<usize>,
+    held: Option<Held>,
     pending_filler: Option<(Arc<[i16]>, usize)>,
     hold: usize,
     state: State,
     started: Instant,
+    seen: Instant,
     closing_since: Option<Instant>,
     input_closed: bool,
     trim_budget: Option<usize>,
@@ -228,6 +269,8 @@ pub struct Writer {
     partial: Option<u8>,
     ended: Option<Ended>,
     filler_cut: bool,
+    filler_gap: Option<usize>,
+    filler_delay: Option<usize>,
 }
 
 fn clamped(value: f32) -> [u8; 2] {
@@ -255,10 +298,13 @@ impl Writer {
             gain: Ramp::new(0.0, 1.0, THINKING_RAMP_IN),
             gap: 0,
             filler: None,
+            since_word: None,
+            held: None,
             pending_filler: None,
             hold: FILLER_HOLD,
             state: State::Prelude,
             started: now,
+            seen: now,
             closing_since: None,
             input_closed: false,
             trim_budget: None,
@@ -267,6 +313,8 @@ impl Writer {
             partial: None,
             ended: None,
             filler_cut: false,
+            filler_gap: None,
+            filler_delay: None,
         }
     }
 
@@ -318,20 +366,26 @@ impl Writer {
             self.gain.next()
         };
         let mut filler = 0.0;
-        if let Some((clip, at)) = &mut self.filler {
-            filler = f32::from(clip.get(*at).copied().unwrap_or(0));
-            *at += 1;
-            if *at >= clip.len() {
+        if let Some(word) = &mut self.filler {
+            filler = f32::from(word.clip.get(word.at).copied().unwrap_or(0));
+            word.at += 1;
+            if word.at >= word.audible {
+                self.since_word = Some(word.at - word.audible);
+            }
+            if word.at >= word.end {
                 self.filler = None;
                 self.gain = Ramp::held(0.0);
-                self.gap = RESUME_GAP;
+                self.gap = if self.held.is_some() { 0 } else { RESUME_GAP };
             }
+        } else if let Some(quiet) = &mut self.since_word {
+            *quiet = quiet.saturating_add(1);
         }
         thinking * gain + filler
     }
 
     fn limit(&mut self, now: Instant) {
-        let waiting = matches!(self.state, State::Prelude) && self.filler.is_none() && self.trim_budget.is_none();
+        self.seen = now;
+        let waiting = matches!(self.state, State::Prelude) && self.filler.is_none() && self.trim_budget.is_none() && self.held.is_none();
         if waiting && now.saturating_duration_since(self.started) >= THINKING_LIMIT {
             self.state = State::Closing(Ramp::new(1.0, 0.0, LIMIT_FADE));
             self.ended = Some(Ended::Limit);
@@ -340,6 +394,9 @@ impl Writer {
 
     pub fn expire(&mut self, now: Instant) {
         self.limit(now);
+        if let Some(held) = self.held.as_mut().filter(|held| now >= held.deadline) {
+            held.left = 0;
+        }
         if let State::Closing(fade) = &mut self.state {
             let since = *self.closing_since.get_or_insert(now);
             let length = Duration::from_millis(fade.length as u64 * 1000 / u64::from(SAMPLE_RATE));
@@ -360,22 +417,27 @@ impl Writer {
         } else if let Some((clip, _)) = self.pending_filler.take() {
             self.gap = 0;
             self.gain = Ramp::new(self.gain.gain(), 0.0, DUCK);
-            self.filler = Some((clip, 0));
+            self.filler = Some(Word::new(clip));
+            self.since_word = None;
         }
     }
 
     pub fn render(&mut self, now: Instant) -> Output {
         self.limit(now);
         self.release_filler();
-        let mut stream = Vec::with_capacity(BLOCK * 2);
+        let count = self.held.as_ref().map_or(BLOCK, |held| held.left.min(BLOCK));
+        let mut stream = Vec::with_capacity(count * 2);
         let filler = self.filler.is_some();
-        for _ in 0..BLOCK {
+        for _ in 0..count {
             let sample = self.prelude_sample();
             let fade = match &mut self.state {
                 State::Closing(fade) => fade.next(),
                 _ => 1.0,
             };
             stream.extend_from_slice(&clamped(sample * fade));
+        }
+        if let Some(held) = &mut self.held {
+            held.left -= count;
         }
         Output { stream, answer: Vec::new(), filler }
     }
@@ -413,8 +475,61 @@ impl Writer {
         data
     }
 
+    fn word_end(&self) -> Option<i64> {
+        match (&self.filler, self.since_word) {
+            (Some(word), _) if word.at < word.audible => Some((word.audible - word.at) as i64),
+            (_, Some(quiet)) => Some(-(quiet as i64)),
+            _ => None,
+        }
+    }
+
+    fn placement(&self, data: &[u8]) -> Option<Placement> {
+        let end = self.word_end()?;
+        let lead = quiet_prefix(data, usize::MAX);
+        let wait = (end + FILLER_GAP as i64).max(0) as usize;
+        let reach = wait.max(lead);
+        let start = self.filler.as_ref().map_or(0, Word::rest).max(reach - lead);
+        Some(Placement { start, trim: start + lead - reach, gap: (reach as i64 - end) as usize, delay: reach - lead })
+    }
+
+    fn word_audible(&self) -> bool {
+        self.filler.as_ref().is_some_and(|word| word.at < word.audible)
+    }
+
+    fn hold_answer(&mut self, mut data: Vec<u8>, placement: &Placement) {
+        data.drain(..placement.trim * 2);
+        let thinking = if self.gap > 0 { 0.0 } else { self.gain.gain() };
+        self.gap = 0;
+        self.gain = Ramp::new(thinking, 0.0, HANDOVER_FADE);
+        if let Some(word) = &mut self.filler {
+            word.end = word.end.min(word.audible + FILLER_GAP);
+        }
+        let deadline = self.seen + samples_duration(placement.start) + CLOSING_MARGIN;
+        self.held = Some(Held { data, left: placement.start, deadline });
+    }
+
+    pub fn release(&mut self) -> Output {
+        if self.held.as_ref().is_none_or(|held| held.left > 0) {
+            return Output::default();
+        }
+        let Some(held) = self.held.take() else {
+            return Output::default();
+        };
+        self.filler_cut |= self.word_audible();
+        self.hand_over();
+        let mut output = Output { stream: self.mix(held.data.clone()), answer: held.data, filler: false };
+        if self.input_closed {
+            output.stream.extend(self.close_input().stream);
+        }
+        output
+    }
+
     fn answer(&mut self, data: Vec<u8>, queued: usize) -> Output {
         let mut data = self.whole_samples(data);
+        if let Some(held) = &mut self.held {
+            held.data.extend(data);
+            return Output::default();
+        }
         if self.paced() {
             let budget = self.trim_budget.unwrap_or(queued);
             self.queued_at_handover.get_or_insert(queued);
@@ -426,7 +541,18 @@ impl Writer {
                 return Output::default();
             }
             self.ended = Some(Ended::Answer);
-            self.filler_cut |= self.filler.is_some();
+            let placement = self.placement(&data).filter(|_| matches!(self.state, State::Prelude));
+            if let Some(placement) = &placement {
+                if placement.start > 0 || self.filler.is_some() {
+                    self.filler_gap = Some(placement.gap);
+                    self.filler_delay = Some(placement.delay);
+                }
+                if placement.start > 0 {
+                    self.hold_answer(data, placement);
+                    return Output::default();
+                }
+            }
+            self.filler_cut |= self.word_audible();
             self.hand_over();
         }
         Output { stream: self.mix(data.clone()), answer: data, filler: false }
@@ -443,12 +569,14 @@ impl Writer {
             Feed::EndWith(tone) => {
                 if self.paced() {
                     self.ended = Some(Ended::Error);
+                    self.filler_cut |= self.word_audible();
+                    self.held = None;
                     self.hand_over();
                 }
                 return Output { stream: self.mix(tone), ..Output::default() };
             }
             Feed::FadeOut(ended) => {
-                if matches!(self.state, State::Prelude) {
+                if matches!(self.state, State::Prelude) && self.held.is_none() {
                     self.state = State::Closing(Ramp::new(1.0, 0.0, END_FADE));
                     self.ended = Some(ended);
                 }
@@ -459,6 +587,9 @@ impl Writer {
 
     pub fn close_input(&mut self) -> Output {
         self.input_closed = true;
+        if self.held.is_some() {
+            return Output::default();
+        }
         match self.state {
             State::Prelude => {
                 self.state = State::Closing(Ramp::new(1.0, 0.0, END_FADE));
@@ -613,6 +744,8 @@ fn note(shared: &Shared, writer: &Writer) {
     report.queued_at_handover = writer.queued_at_handover;
     report.trimmed = writer.trimmed;
     report.filler_cut = writer.filler_cut;
+    report.filler_gap = writer.filler_gap;
+    report.filler_delay = writer.filler_delay;
     if let Some(ended) = writer.ended {
         report.ended = Some(ended);
     }
@@ -662,8 +795,14 @@ pub fn drive<W: Write>(mut writer: Writer, received: &Receiver<Feed>, stopping: 
         let now = Instant::now();
         writer.expire(now);
         if writer.paced() {
-            for _ in 0..pacer.blocks_due(now, depth()) {
+            outlet.write(writer.release(), depth)?;
+            let due = if writer.paced() { pacer.blocks_due(now, depth()) } else { 0 };
+            for _ in 0..due {
                 outlet.write(writer.render(now), depth)?;
+                outlet.write(writer.release(), depth)?;
+                if !writer.paced() {
+                    break;
+                }
             }
             note(shared, &writer);
         } else if !measured && now.duration_since(*handed_over.get_or_insert(now)) >= AFTER_HANDOVER {
@@ -772,6 +911,7 @@ pub fn count_underruns(stderr: ChildStderr, report: Arc<Mutex<Report>>, notify: 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use super::*;
@@ -957,16 +1097,17 @@ mod tests {
     }
 
     #[test]
-    fn a_filler_plays_at_full_level_and_the_answer_fades_it_out() {
+    fn a_filler_plays_at_full_level_and_the_answer_waits_for_its_end() {
         let now = Instant::now();
         let mut writer = started(now);
         writer.feed(Feed::Filler(vec![5000; 16_000].into()), 0);
         rendered(&mut writer, now, FILLER_HOLD);
         let filler = rendered(&mut writer, now, DUCK + BLOCK);
         assert_eq!(filler[DUCK], 5000);
-        let out = samples(&writer.feed(Feed::Answer(bytes(1000, HANDOVER_FADE + 8)), 0).stream);
-        assert!(out[0] > 5900);
-        assert_eq!(out[HANDOVER_FADE..], [1000; 8]);
+        let waiting = writer.feed(Feed::Answer(bytes(1000, HANDOVER_FADE + 8)), 0);
+        assert!(waiting.stream.is_empty() && waiting.answer.is_empty());
+        assert!(writer.paced() && writer.held.is_some() && !writer.filler_cut);
+        assert_eq!(rendered(&mut writer, now, BLOCK), vec![5000; BLOCK]);
     }
 
     #[test]
@@ -1111,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn the_report_names_a_filler_once_it_was_written_and_says_when_the_answer_cut_it() {
+    fn the_report_names_a_filler_once_it_was_written_and_tells_the_gap_and_the_delay_it_caused() {
         let shared = Shared::new("wood");
         let speaker = Speaker::default();
         speaker.set_tuned(false);
@@ -1133,11 +1274,19 @@ mod tests {
         let output = writer.feed(Feed::Answer(bytes(1000, 1600)), 0);
         note(&shared, &writer);
         outlet.write(output, &mut depth).unwrap();
+        while writer.paced() {
+            outlet.write(writer.render(now), &mut depth).unwrap();
+            outlet.write(writer.release(), &mut depth).unwrap();
+        }
+        note(&shared, &writer);
         let report = shared.report.lock().unwrap();
-        assert!(report.filler_written.is_some() && report.filler_cut);
+        assert!(report.filler_written.is_some() && !report.filler_cut);
         let json = report.json();
-        assert_eq!((&json["filler"], &json["filler_key"], &json["filler_cut"]), (&json!("Moment."), &json!("0123456789abcdef"), &json!(true)));
+        assert_eq!((&json["filler"], &json["filler_key"], &json["filler_cut"]), (&json!("Moment."), &json!("0123456789abcdef"), &json!(false)));
+        assert_eq!(json["filler_gap_ms"], FILLER_GAP_MS);
+        assert!(json["filler_delay_ms"].as_u64().unwrap() > FILLER_GAP_MS as u64);
         assert!(json.get("filler_skip").is_none());
+        assert!(first_written.get().is_some());
     }
 
     #[test]
@@ -1167,7 +1316,7 @@ mod tests {
         rendered(&mut writer, now, FILLER_HOLD + BLOCK);
         writer.feed(Feed::Filler(vec![7000; 3200].into()), 0);
         assert!(!writer.filler_pending());
-        assert_eq!(writer.filler.as_ref().map(|(clip, _)| clip[0]), Some(5000));
+        assert_eq!(writer.filler.as_ref().map(|word| word.clip[0]), Some(5000));
     }
 
     #[test]
@@ -1280,6 +1429,330 @@ mod tests {
         assert!(!writer.filler_pending());
         rendered(&mut writer, now, FILLER_HOLD + BLOCK);
         assert!(writer.filler.is_none() && !writer.render(now).filler);
+    }
+
+    const WORD: i16 = 20_000;
+    const REPLY: i16 = 1000;
+    const AUDIBLE: usize = 12_000;
+
+    fn word(audible: usize, tail: usize) -> Arc<[i16]> {
+        let mut clip = vec![WORD; audible];
+        clip.extend(vec![0; tail]);
+        clip.into()
+    }
+
+    fn reply(lead: usize, sound: usize) -> Vec<u8> {
+        let mut data = bytes(0, lead);
+        data.extend(bytes(REPLY, sound));
+        data
+    }
+
+    struct Played {
+        stream: Vec<i16>,
+        answer: Vec<u8>,
+        word_start: usize,
+        arrived: usize,
+        answer_start: usize,
+    }
+
+    fn play(clip: Arc<[i16]>, blocks_in: usize, data: &[u8], queued: usize) -> Played {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(clip), 0);
+        let mut stream = Vec::new();
+        let word_start = loop {
+            let out = writer.render(now);
+            let at = stream.len();
+            stream.extend(samples(&out.stream));
+            if out.filler {
+                break at;
+            }
+        };
+        for _ in 0..blocks_in {
+            stream.extend(samples(&writer.render(now).stream));
+        }
+        let arrived = stream.len();
+        let fed = writer.feed(Feed::Answer(data.to_vec()), queued);
+        let mut answer = fed.answer.clone();
+        let mut answer_start = (!fed.answer.is_empty()).then_some(arrived);
+        stream.extend(samples(&fed.stream));
+        for _ in 0..10_000 {
+            if !writer.paced() {
+                break;
+            }
+            stream.extend(samples(&writer.render(now).stream));
+            let released = writer.release();
+            if !released.answer.is_empty() {
+                answer_start = Some(stream.len());
+            }
+            answer.extend(released.answer);
+            stream.extend(samples(&released.stream));
+        }
+        assert!(!writer.paced(), "the answer never started");
+        Played { stream, answer, word_start, arrived, answer_start: answer_start.unwrap() }
+    }
+
+    fn positions(clip_length: usize) -> impl Iterator<Item = usize> {
+        0..(clip_length + FILLER_GAP) / BLOCK + 4
+    }
+
+    #[test]
+    fn an_answer_at_every_block_position_never_cuts_the_word_and_keeps_the_gap() {
+        for tail in [0, 800] {
+            let clip = word(AUDIBLE, tail);
+            for blocks_in in positions(clip.len()) {
+                let played = play(clip.clone(), blocks_in, &reply(0, 1600), 0);
+                let context = format!("tail {tail}, {blocks_in} blocks in");
+                let word_end = played.word_start + AUDIBLE;
+                let stream = &played.stream;
+                assert_eq!(&stream[played.word_start + DUCK + HANDOVER_FADE..word_end], &clip[DUCK + HANDOVER_FADE..AUDIBLE], "{context}");
+                assert_eq!(played.answer_start, played.arrived.max(word_end + FILLER_GAP), "{context}");
+                assert!(played.answer_start - word_end >= FILLER_GAP, "{context}");
+                assert!(played.answer_start - played.arrived <= AUDIBLE.saturating_sub(played.arrived - played.word_start) + FILLER_GAP, "{context}");
+                let quiet_from = word_end.max(played.arrived + HANDOVER_FADE).min(played.answer_start);
+                assert!(stream[quiet_from..played.answer_start].iter().all(|&sample| sample == 0), "{context}");
+                assert_eq!(played.answer, reply(0, 1600), "{context}");
+                assert_eq!(stream[played.answer_start + HANDOVER_FADE..], [REPLY; 1600 - HANDOVER_FADE], "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_after_the_gap_is_not_delayed_by_a_sample() {
+        let clip = word(AUDIBLE, 0);
+        for blocks_in in (AUDIBLE + FILLER_GAP).div_ceil(BLOCK)..(AUDIBLE + FILLER_GAP).div_ceil(BLOCK) + 8 {
+            let played = play(clip.clone(), blocks_in, &reply(0, 1600), 0);
+            assert_eq!(played.answer_start, played.arrived, "{blocks_in}");
+            assert_eq!(played.answer, reply(0, 1600), "{blocks_in}");
+        }
+        let mut writer = started(Instant::now());
+        let plain = writer.feed(Feed::Answer(reply(0, 1600)), 0);
+        assert_eq!(plain.answer, reply(0, 1600));
+        assert!(writer.held.is_none() && writer.filler_gap.is_none() && writer.filler_delay.is_none());
+    }
+
+    #[test]
+    fn the_silence_ending_the_clip_and_starting_the_answer_counts_towards_the_gap() {
+        let tail = FILLER_GAP / 4;
+        let lead = FILLER_GAP / 2;
+        let clip = word(AUDIBLE, tail);
+        for blocks_in in positions(clip.len()) {
+            let played = play(clip.clone(), blocks_in, &reply(lead, 1600), 0);
+            let first_audible = played.answer_start + lead;
+            let word_end = played.word_start + AUDIBLE;
+            assert_eq!(first_audible, (played.arrived + lead).max(word_end + FILLER_GAP), "{blocks_in}");
+            assert_eq!(played.answer.len() / 2, lead + 1600, "{blocks_in}");
+        }
+    }
+
+    #[test]
+    fn a_long_silence_at_the_start_of_the_answer_is_not_stretched() {
+        let clip = word(AUDIBLE, 0);
+        let lead = AUDIBLE + 2 * FILLER_GAP;
+        for blocks_in in [0, 10, 40, 75] {
+            let played = play(clip.clone(), blocks_in, &reply(lead, 1600), 0);
+            assert_eq!(played.answer_start + (played.answer.len() / 2 - 1600), played.arrived + lead, "{blocks_in}");
+            assert!(played.answer_start + (played.answer.len() / 2 - 1600) - (played.word_start + AUDIBLE) >= FILLER_GAP, "{blocks_in}");
+        }
+    }
+
+    #[test]
+    fn a_silent_tail_longer_than_the_gap_is_not_played_to_its_end() {
+        let clip = word(AUDIBLE, 2 * FILLER_GAP);
+        let played = play(clip, 10, &reply(0, 1600), 0);
+        assert_eq!(played.answer_start, played.word_start + AUDIBLE + FILLER_GAP);
+    }
+
+    #[test]
+    fn a_word_whose_silent_tail_is_all_that_is_left_is_not_reported_cut() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 2 * FILLER_GAP)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + AUDIBLE + FILLER_GAP + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 1600)), 0);
+        assert!(!writer.filler_cut);
+    }
+
+    #[test]
+    fn a_queued_device_does_not_shorten_the_gap() {
+        let clip = word(AUDIBLE, 0);
+        for blocks_in in positions(clip.len()) {
+            let played = play(clip.clone(), blocks_in, &reply(3000, 1600), 700);
+            let quiet = samples(&played.answer).iter().take_while(|&&sample| sample == 0).count();
+            let audible = played.answer_start + quiet;
+            let word_end = played.word_start + AUDIBLE;
+            assert!(audible - word_end >= FILLER_GAP.min(audible), "{blocks_in}");
+            assert_eq!(samples(&played.answer)[quiet..], [REPLY; 1600], "{blocks_in}");
+        }
+    }
+
+    #[test]
+    fn the_thinking_sound_does_not_return_while_the_answer_waits() {
+        let clip = word(AUDIBLE, 0);
+        for blocks_in in positions(clip.len()) {
+            let played = play(clip.clone(), blocks_in, &reply(0, 1600), 0);
+            let from = (played.word_start + AUDIBLE).max(played.arrived + HANDOVER_FADE).min(played.answer_start);
+            assert!(played.stream[from..played.answer_start].iter().all(|&sample| sample == 0), "{blocks_in}");
+            let fading_until = (played.arrived + HANDOVER_FADE).min(played.answer_start);
+            let louder = played.stream[played.arrived..fading_until].iter().zip(&played.stream[played.arrived - 1..]).filter(|(sample, last)| played.arrived > played.word_start + AUDIBLE && sample.abs() > last.abs()).count();
+            assert_eq!(louder, 0, "{blocks_in}");
+        }
+    }
+
+    #[test]
+    fn an_answer_arriving_in_pieces_is_held_whole_and_in_order() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK);
+        let data: Vec<u8> = (0..4001u32).flat_map(|value| ((value % 251 + 100) as i16).to_le_bytes()).collect();
+        let mut answer = Vec::new();
+        let mut sent = 0;
+        let mut sizes = [333, 1, 1024, 77].into_iter().cycle();
+        while sent < data.len() {
+            let end = (sent + sizes.next().unwrap()).min(data.len());
+            answer.extend(writer.feed(Feed::Answer(data[sent..end].to_vec()), 0).answer);
+            sent = end;
+            assert!(answer.is_empty());
+            writer.render(now);
+        }
+        assert_eq!(writer.held.as_ref().map(|held| held.data.len()), Some(data.len() / 2 * 2));
+        while writer.paced() {
+            writer.render(now);
+            answer.extend(writer.release().answer);
+        }
+        assert_eq!(answer, data[..data.len() / 2 * 2]);
+        assert!(writer.held.is_none());
+    }
+
+    #[test]
+    fn a_closed_input_does_not_lose_the_waiting_answer() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 100)), 0);
+        assert!(writer.close_input().stream.is_empty());
+        assert!(!writer.done() && writer.paced());
+        let mut answer = Vec::new();
+        for _ in 0..10_000 {
+            if writer.done() {
+                break;
+            }
+            writer.render(now);
+            let released = writer.release();
+            answer.extend(released.answer);
+        }
+        assert_eq!(answer, reply(0, 100));
+        assert!(writer.done());
+    }
+
+    #[test]
+    fn the_waiting_answer_is_not_cut_by_the_thinking_limit_a_fade_out_or_a_second_word() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 100)), 0);
+        writer.feed(Feed::FadeOut(Ended::SwitchedOff), 0);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        writer.render(now + THINKING_LIMIT * 2);
+        assert!(matches!(writer.state, State::Prelude) && writer.held.is_some());
+        assert_eq!(writer.ended, Some(Ended::Answer));
+        assert!(!writer.filler_pending());
+    }
+
+    #[test]
+    fn an_error_tone_replaces_the_word_and_the_waiting_answer_at_once() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 100)), 0);
+        let out = writer.feed(Feed::EndWith(bytes(500, HANDOVER_FADE + 8)), 0);
+        assert_eq!(samples(&out.stream)[HANDOVER_FADE..], [500; 8]);
+        assert!(writer.held.is_none() && writer.filler_cut);
+        assert_eq!(writer.ended, Some(Ended::Error));
+        assert!(writer.release().stream.is_empty());
+    }
+
+    #[test]
+    fn a_stalled_device_releases_the_answer_by_time() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 100)), 0);
+        let left = writer.held.as_ref().unwrap().left;
+        writer.expire(now + samples_duration(left));
+        assert!(writer.release().answer.is_empty());
+        writer.expire(now + samples_duration(left) + CLOSING_MARGIN + Duration::from_millis(1));
+        assert_eq!(writer.release().answer, reply(0, 100));
+        assert!(writer.filler_cut);
+    }
+
+    #[test]
+    fn a_word_that_is_still_pending_is_dropped_and_the_answer_starts_at_once() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        let out = writer.feed(Feed::Answer(reply(0, 100)), 0);
+        assert_eq!(out.answer, reply(0, 100));
+        assert!(writer.held.is_none() && writer.filler.is_none() && !writer.filler_pending());
+        assert!(writer.filler_gap.is_none() && writer.filler_delay.is_none());
+    }
+
+    #[test]
+    fn the_gap_and_the_delay_are_reported_in_milliseconds() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 0)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + 20 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 1600)), 0);
+        assert_eq!(writer.filler_gap, Some(FILLER_GAP));
+        assert_eq!(writer.filler_delay, Some(AUDIBLE - 20 * BLOCK + FILLER_GAP));
+        let report = Report { filler_gap: writer.filler_gap, filler_delay: writer.filler_delay, ..Report::default() }.json();
+        assert_eq!(report["filler_gap_ms"], FILLER_GAP_MS);
+        assert!(Report::default().json()["filler_gap_ms"].is_null() && Report::default().json()["filler_delay_ms"].is_null());
+    }
+
+    #[test]
+    fn the_driven_stream_says_the_word_then_keeps_the_gap_then_the_answer() {
+        let shared = Shared::new("wood");
+        let speaker = Speaker::default();
+        speaker.set_tuned(false);
+        let first_written = FirstWritten::new(|| {});
+        let (sender, received) = mpsc::channel();
+        let mut sink = Vec::new();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counting = ticks.clone();
+        let sending = thread::spawn(move || {
+            sender.send(Feed::Filler(word(AUDIBLE, 0))).unwrap();
+            while counting.load(Ordering::SeqCst) < 12 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let answer = reply(0, 3200);
+            for part in answer.chunks(1000) {
+                sender.send(Feed::Answer(part.to_vec())).unwrap();
+            }
+        });
+        let mut outlet = Outlet::new(&mut sink, &speaker, None, &first_written, &shared, None);
+        let mut depth = || {
+            ticks.fetch_add(1, Ordering::SeqCst);
+            Depth { device: Device::Running { delay: 0 }, piped: Some(0) }
+        };
+        drive(Writer::new(thinking(), Instant::now()), &received, &AtomicBool::new(false), &mut depth, &mut outlet).unwrap();
+        sending.join().unwrap();
+        let stream = samples(&sink);
+        let start = stream.iter().position(|&sample| sample == WORD).unwrap();
+        let end = start + stream[start..].iter().take_while(|&&sample| sample == WORD).count();
+        let answer = end + stream[end..].iter().position(|&sample| sample == REPLY).unwrap();
+        assert!(end <= start + AUDIBLE && end - start > AUDIBLE / 2);
+        assert!(answer - end >= FILLER_GAP);
+        let report = shared.report.lock().unwrap();
+        assert!(first_written.get().is_some() && !report.filler_cut);
+        assert_eq!(report.filler_gap, Some(answer - end));
+        assert_eq!(report.ended, Some(Ended::Answer));
     }
 
     #[test]

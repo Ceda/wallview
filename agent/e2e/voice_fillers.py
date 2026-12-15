@@ -409,7 +409,14 @@ async def pushed(panel):
 
     _, record, filler, answered = await panel.run(0.6, request="What is the time")
     text, _ = outcome(record)
-    check("the answer cuts a filler it overtakes", text in TEXTS and record["prelude"]["filler_cut"] is True and answered > 10)
+    prelude = record["prelude"]
+    check("an answer that overtakes a filler waits for its end", text in TEXTS and prelude["filler_cut"] is False and answered > 10)
+    check("the run tells the gap and the delay it caused", (prelude["filler_gap_ms"] or 0) > 0 and (prelude["filler_delay_ms"] or 0) > 0)
+    if text in dict(FILLERS) and prelude["filler_gap_ms"] is not None:
+        word_start, word_end = span_of_tone(panel.files, FILLER_TONE)
+        reply_start, _ = span_of_tone(panel.files, ANSWER_TONE)
+        within("the filler is heard to its end, its length off by", abs((word_end - word_start) - dict(FILLERS)[text] * 1000), (0, 60), (0, 200))
+        within("the gap between the word and the answer is off the agent's by", abs((reply_start - word_end) - prelude["filler_gap_ms"]), (0, 60), (0, 200))
 
     _, record, _, _ = await panel.run(SLOW, continued=True)
     check("a run that asks back gets a filler", outcome(record)[0] in TEXTS)
