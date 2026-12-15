@@ -284,9 +284,15 @@ async def recover_switch(panel, check):
     check("the cleared flag retires the old switch", await panel.wait(lambda: not os.path.exists(SWITCHED), 5))
     await panel.stop()
     set_status(switched=1)
+    os.mkdir(SWITCHED)
     await panel.start()
+    await panel.wait(lambda: panel.text(LAST_UPDATE) == "unknown", 5)
+    check("the previous id stays hidden while a later switch is uncertain", not panel.events and panel.text(LAST_UPDATE) == "unknown")
+    os.rmdir(SWITCHED)
     check("a later switch to the same slot gets a new id", await panel.wait(lambda: os.path.exists(SWITCHED)
-          and fields(RESULT).get("id") != original, 5))
+          and fields(RESULT).get("id") != original, 10))
+    await panel.wait(lambda: panel.event("rolled back").get("result_id") == fields(RESULT).get("id"), 5)
+    check("only the new switch id reaches listeners", panel.events and all(event.get("result_id") == fields(RESULT).get("id") for event in panel.events))
     await panel.stop()
     set_status()
     write_pending()
@@ -332,6 +338,23 @@ async def recover_write(panel, check):
         if os.path.isfile(PENDING):
             os.remove(PENDING)
     await panel.stop()
+
+
+async def recover_history(panel, check):
+    set_status(b=("bad", "none", "2026.11.0"))
+    for path in (RESULT, SWITCHED):
+        for record in (RESULT, SWITCHED):
+            if os.path.exists(record):
+                os.remove(record)
+        with open(path, "w") as file:
+            file.write("id=0123456789abcdef\n" if path == RESULT else "\n")
+        await panel.start()
+        await panel.wait(lambda: panel.text(LAST_UPDATE), 5)
+        check(f"damaged history at {path} is not replayed", not panel.events)
+        panel.client.button_command(PREVIOUS_VERSION)
+        check(f"damaged history at {path} permits a fresh command", await panel.wait(lambda: panel.text(LAST_UPDATE) == "refused"
+              and "needs slot B" in (panel.text(LAST_UPDATE_DETAIL) or ""), 4) and not os.path.exists(SWITCHED))
+        await panel.stop()
 
 
 async def main():
@@ -558,6 +581,7 @@ async def main():
 
     await recover_switch(panel, check)
     await recover_write(panel, check)
+    await recover_history(panel, check)
 
     failed = [name for name, passed in results if not passed]
     for name, passed in results:
