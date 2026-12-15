@@ -25,13 +25,13 @@ touch_id.
 Upstream: N/A WallView specific
 ---
  cage.c      | 42 ++++++++++++++++++++++++++++++++++++++++++
- seat.c      | 32 +++++++++++++++++++++++++++++---
+ seat.c      | 36 +++++++++++++++++++++++++++++++++---
  seat.h      |  2 ++
  server.h    |  6 ++++++
  view.c      | 32 +++++++++++++++++++++++++-------
  view.h      |  1 +
  xdg_shell.c |  4 ++++
- 7 files changed, 109 insertions(+), 10 deletions(-)
+ 7 files changed, 113 insertions(+), 10 deletions(-)
 
 diff --git a/cage.c b/cage.c
 index 9b7c510..b903277 100644
@@ -104,7 +104,7 @@ index 9b7c510..b903277 100644
  	if (!compositor) {
  		wlr_log(WLR_ERROR, "Unable to create the wlroots compositor");
 diff --git a/seat.c b/seat.c
-index 5f659a4..bc56ba4 100644
+index 5f659a4..201df85 100644
 --- a/seat.c
 +++ b/seat.c
 @@ -104,7 +104,7 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
@@ -116,7 +116,7 @@ index 5f659a4..bc56ba4 100644
  			seat_set_focus(seat, view);
  		}
  	}
-@@ -576,6 +576,23 @@ handle_touch_motion(struct wl_listener *listener, void *data)
+@@ -576,6 +576,27 @@ handle_touch_motion(struct wl_listener *listener, void *data)
  	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
  }
  
@@ -131,7 +131,11 @@ index 5f659a4..bc56ba4 100644
 +		return;
 +	}
 +
-+	wlr_seat_touch_notify_cancel(seat->seat, point->client);
++	struct wl_client *client = point->client;
++	if (wlr_seat_touch_has_grab(seat->seat)) {
++		wlr_seat_touch_end_grab(seat->seat);
++	}
++	wlr_seat_touch_notify_cancel(seat->seat, client);
 +	if (!wlr_seat_touch_get_point(seat->seat, seat->touch_id)) {
 +		seat->touch_id = -1;
 +	}
@@ -140,7 +144,7 @@ index 5f659a4..bc56ba4 100644
  static void
  handle_touch_frame(struct wl_listener *listener, void *data)
  {
-@@ -753,7 +770,7 @@ handle_start_drag(struct wl_listener *listener, void *data)
+@@ -753,7 +774,7 @@ handle_start_drag(struct wl_listener *listener, void *data)
  	}
  	drag_icon->seat = seat;
  	drag_icon->wlr_drag_icon = wlr_drag_icon;
@@ -149,7 +153,7 @@ index 5f659a4..bc56ba4 100644
  	if (!drag_icon->scene_tree) {
  		free(drag_icon);
  		return;
-@@ -781,6 +798,7 @@ handle_destroy(struct wl_listener *listener, void *data)
+@@ -781,6 +802,7 @@ handle_destroy(struct wl_listener *listener, void *data)
  	wl_list_remove(&seat->touch_up.link);
  	wl_list_remove(&seat->touch_motion.link);
  	wl_list_remove(&seat->touch_frame.link);
@@ -157,7 +161,7 @@ index 5f659a4..bc56ba4 100644
  	wl_list_remove(&seat->request_set_cursor.link);
  	wl_list_remove(&seat->request_set_selection.link);
  	wl_list_remove(&seat->request_set_primary_selection.link);
-@@ -865,6 +883,8 @@ seat_create(struct cg_server *server, struct wlr_backend *backend)
+@@ -865,6 +887,8 @@ seat_create(struct cg_server *server, struct wlr_backend *backend)
  	wl_signal_add(&seat->cursor->events.touch_motion, &seat->touch_motion);
  	seat->touch_frame.notify = handle_touch_frame;
  	wl_signal_add(&seat->cursor->events.touch_frame, &seat->touch_frame);
@@ -166,7 +170,7 @@ index 5f659a4..bc56ba4 100644
  
  	seat->request_set_cursor.notify = handle_request_set_cursor;
  	wl_signal_add(&seat->seat->events.request_set_cursor, &seat->request_set_cursor);
-@@ -930,7 +950,7 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
+@@ -930,7 +954,7 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
  	struct wlr_seat *wlr_seat = seat->seat;
  	struct cg_view *prev_view = seat_get_focus(seat);
  
@@ -175,7 +179,7 @@ index 5f659a4..bc56ba4 100644
  		return;
  	}
  
-@@ -973,6 +993,12 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
+@@ -973,6 +997,12 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
  	process_cursor_motion(seat, -1, 0, 0, 0, 0);
  }
  
