@@ -1,7 +1,7 @@
 # Recovery
 
 > [!WARNING]
-> **Stock firmware? Do not try to install WallView as a recovery step.** The current loader cannot boot a stock panel into WallView ([#251](https://github.com/bzumik1/wallview/issues/251)). The [inventory and backup](bring-up-guide.md#step-1-full-backup) are read-only. There is no verified [return to stock](bring-up-guide.md#going-back-to-stock).
+> **Stock firmware? Do not try to install WallView as a recovery step.** The old steps overwrite `recovery` and the loader writes to `misc`. Its code suggests a reboot before login. This has not been tried on a fresh panel ([#251](https://github.com/bzumik1/wallview/issues/251)). The [inventory and backup](bring-up-guide.md#step-1-full-backup) are read-only. There is no verified [return to stock](bring-up-guide.md#going-back-to-stock).
 
 For an existing WallView installation, check [safety](#safety-first) and [the layout](#identify-the-layout) before choosing a [symptom](#find-the-symptom). If a manual write or restore already went wrong, [stop here](#if-a-write-failed).
 
@@ -65,7 +65,7 @@ Steps marked **(SSH)** need a local build with `local/ssh/authorized_keys` or a 
 ## Boot loop
 
 1. On a previously working installation, wait. From the third start without a counter reset the loader prefers [golden](ota.md#golden), which can start Wi-Fi and SSH and, on A/B, repair the boot copy. The watchdog does not cover the loader itself ([boot stages and fallbacks](bring-up-guide.md#autoboot-slots-and-fallbacks)). If legacy golden starts, leave it running and [ask for help](#asking-for-help) before changing primary.
-2. If A/B golden reports that it cannot repair the boot copy, leave it running. Golden has already replaced the boot logs in `misc`. A [crash record](wallview-os.md#crash-records) in `/sys/fs/pstore` may survive only until the next reboot. Keep any [logs](wallview-os.md#logs) local. There is no documented manual repair from golden. [Describe the message and what still works](#asking-for-help).
+2. If A/B golden reports that it cannot repair the boot copy, leave it running. Golden has already replaced the boot logs in `misc`. A [crash record](wallview-os.md#crash-records) in `/sys/fs/pstore` may survive only until the next reboot. Keep any [logs](wallview-os.md#logs) local. On a migrated development panel, [save the crash record and read logs from golden](migration/ab-recovery.md#save-the-crash-record) before rebooting. [Describe the message and what still works](#asking-for-help).
 3. Right after an update, a new version that is never marked good is restarted by the guard after its 10-minute trial ([update failed](#update-failed-or-rolled-back)). Otherwise, if the panel restarts with a working network every so often, it is most likely the health supervisor; its reasons are in `/data/wallview/health.log`, and `/data/wallview/health-off` stops its actions until it is removed again ([unattended recovery](wallview-os.md#unattended-recovery), [pausing it](wallview-os.md#pausing-it)).
 4. If neither slot loads, the loader clears the BCB and reboots. Android may start only if it is still intact. After A/B migration it is gone. Repeating the one-shot boot does not supply a missing slot ([failure table](ota.md#power-cut-or-failure-at-each-step)). See [Nothing boots at all](#nothing-boots-at-all).
 
@@ -93,7 +93,7 @@ Steps marked **(SSH)** need a local build with `local/ssh/authorized_keys` or a 
 
 ## No picture
 
-1. If this was an attempted first boot on stock firmware, **stop**. The loader reboots before the old test image's Wi-Fi indication ([#251](https://github.com/bzumik1/wallview/issues/251)). [Preserve the current state](#if-a-write-failed).
+1. If this was an attempted first boot on stock firmware, **stop**. The code suggests a reboot before Wi-Fi starts. This has not been tried on a fresh panel ([#251](https://github.com/bzumik1/wallview/issues/251)). [Preserve the current state](#if-a-write-failed).
 2. Panel reachable: the supervisor restarts a hung browser and reboots on a stuck display; a garbled picture with a live browser is not detected ([display and services](wallview-os.md#display-and-services)). **(SSH)** Check the kernel log for `flip_done timed out` or `commit wait timed out`, and `/run/wallview/browser.alive` (WPE WebKit) or `/run/wallview/kiosk-status` (Chromium).
 3. Panel not reachable: treat it as [no network](#no-network-or-ssh), then the [breaker procedure](ota.md#breaker-procedure).
 
@@ -117,4 +117,5 @@ Steps marked **(SSH)** need a local build with `local/ssh/authorized_keys` or a 
 - After a failed manual write or restore, [stop here](#if-a-write-failed). Do not use the former BCB or loader rewrite instructions.
 - On a previously working installation, only if golden may still be loadable and no write or firmware upload is in progress or interrupted, see the [breaker procedure](ota.md#breaker-procedure).
 - If USB Loader mode is available, follow the [power precautions and read-only inventory](bring-up-guide.md#step-1-full-backup). On a matching layout you can also [read the logs locally](bring-up-guide.md#logs-without-a-network). Keep these files separate from the original backup.
+- **Already migrated development panel only** — If the vendor bootloader still reaches Loader mode and the WallView loader is suspect, read the [A/B recovery runbook](migration/ab-recovery.md). It does not apply to a stock or legacy panel, an unknown layout or an active open boot chain.
 - If Loader mode is unavailable, there is no demonstrated recovery for this failure on the 86. [Ask for help](#asking-for-help) before attempting anything else.

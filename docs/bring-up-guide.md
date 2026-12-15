@@ -1,7 +1,7 @@
 # NSPanel Pro 86 (Gen1) — backup and bring-up history
 
 > [!WARNING]
-> **Stop after the read-only backup. Do not write to a stock panel.** The current loader cannot start WallView from the original partition contents ([#251](https://github.com/bzumik1/wallview/issues/251)). There is no verified [return to stock](#going-back-to-stock). If you already attempted a write, [stop here](recovery.md#if-a-write-failed).
+> **Stop after the read-only backup. Do not write to a stock panel.** The old steps overwrite `recovery` and the loader writes to `misc`. The code suggests the panel would then reboot before login. We have not tried this on a fresh panel ([#251](https://github.com/bzumik1/wallview/issues/251)). There is no verified [return to stock](#going-back-to-stock). If you already attempted a write, [stop here](recovery.md#if-a-write-failed).
 
 ## What changes on the panel
 
@@ -52,7 +52,7 @@ An eMMC backup does not cover the separate touch controller or radio. Upgrading 
 
 5. Calculate the full image checksum with `shasum -a 256 nspanel-emmc-full.img > nspanel-emmc-full.img.sha256`. Copy the image, checksum and inventory to the second disk. In that copy's directory run `shasum -a 256 -c nspanel-emmc-full.img.sha256` and check for `OK`.
 
-**Stop here on stock firmware.** The rest of this page describes earlier experiments and existing installations.
+**Stop here on stock firmware.** The rest of this page covers earlier experiments and existing installations, including a [read-only log check](#logs-without-a-network).
 
 ## How the vendor U-Boot is used
 
@@ -71,9 +71,9 @@ The vendor U-Boot hangs on the mainline device tree and can stop responding to B
 
 **Do not follow the old installation steps on a stock panel.** The [original experiment](test-log.md#2026-11-25--panel-2-one-shot-boot-via-charger--boot) wrote a test image to `recovery` and started it once. It relied on reaching Wi-Fi and SSH before installing the slots for automatic boot.
 
-The [current image](dev-environment.md#test-image-through-the-vendor-u-boot) starts as a loader on the vendor device tree. It needs a bootable slot in `cache` or `backup`. Neither exists on a stock unit. The loader therefore clears the BCB and reboots before login. This follows from the [loader code](../initramfs/init) and has not been tested on a fresh panel ([#251](https://github.com/bzumik1/wallview/issues/251)). Repeating the one-shot boot cannot supply a missing slot.
+The [current image](dev-environment.md#test-image-through-the-vendor-u-boot) starts as a loader on the vendor device tree. It needs a bootable slot in `cache` or `backup`. Neither was present on the surveyed stock units. From the [loader code](../initramfs/init), we expect it to record the attempt in `misc`, clear the BCB and reboot before login. Android may then start and restore the stock `recovery`. We have not tried this sequence on a fresh panel ([#251](https://github.com/bzumik1/wallview/issues/251)). Repeating the one-shot boot cannot supply a missing slot.
 
-On a running development panel, `tools/kexec-panel.sh` used SSH to load a kernel and initramfs into RAM. With `/proc/kcore` it used `kexec_load` and a device tree with the running memory fixups. Otherwise `kexec_file_load` kept the running device tree. This depended on an already working system.
+On a running development panel, [`tools/kexec-panel.sh`](../tools/kexec-panel.sh) used SSH to load a kernel and initramfs into RAM. With `/proc/kcore` it used `kexec_load` and a device tree with the running memory fixups. Otherwise `kexec_file_load` kept the running device tree. This depended on an already working system. See [local image inputs](dev-environment.md#local-build-inputs) and [Bluetooth firmware extraction](dev-environment.md#optional-bluetooth-firmware-from-your-own-backup).
 
 ## Two-stage boot
 
@@ -126,7 +126,7 @@ Legacy `wallview-boot` command reference. **Do not use these commands to install
 | `wallview-boot health <n>` / `wallview-boot proven <identity>` | health supervisor reboot counter / proven-slot marker |
 | `wallview-boot reboot [--force] [--reset-tries] [--health <n>] <reason>` | reboot with the hardware watchdog armed, see [Unattended recovery](wallview-os.md#wallview-boot-reboot) |
 
-Never overwrite a running root file system. When the legacy primary was overwritten while mounted, programs failed with “Structure needs cleaning” and even SSH stopped working. The legacy update procedure used golden as a temporary running system. On A/B, use the [OTA update path](ota.md#agent-and-home-assistant).
+Never overwrite a running root file system. When the legacy primary was overwritten while mounted, programs failed with “Structure needs cleaning” and even SSH stopped working. The [legacy update procedure](wallview-os.md#building-and-installing-a-full-slot) used golden as a temporary running system. On A/B, use the [OTA update path](ota.md#agent-and-home-assistant).
 
 Never use `kexec` to start the vendor device tree with a running watchdog. The loader does not feed it and may reset before it can start a slot.
 

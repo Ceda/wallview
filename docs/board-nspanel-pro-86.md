@@ -91,17 +91,21 @@ Our [12 December search](#search-on-panel-1-2026-12-12) found no usable console 
 
 ![Three pads labelled GND, RX and TX from top to bottom, just left of the BOOT button with the SoC shield off](img/board/uart-console-86.jpg)
 
-Photo by [@basilfx](https://github.com/basilfx), cropped and used with permission.
+Photo by [@basilfx](https://github.com/basilfx), cropped by us and used with permission.
 
-The contributor measured about **2.9 V** at idle and received output from DDR initialisation through to an Android shell at **1 500 000 baud, 8N1**. A CH34x adapter worked at that speed on Ubuntu 26.10. The contributor could not get it to work at that speed on their MacBook M4 Pro.
+The contributor reported about **2.9 V** at idle. Their CH34x adapter worked at **1 500 000 baud** on Ubuntu 26.10, but they could not get it to work at that speed on their MacBook M4 Pro. We read their output as spanning DDR initialisation through to an Android shell. We recommend **8N1** (eight data bits, no parity, one stop bit). The contributor did not specify the framing.
 
-**Disconnect mains at the breaker before removing the panel. Never connect mains while it is open.** Disconnect all power before handling the shield. The contributor gently lifted it with a pointed tool, starting at the speaker side. The thermal pad on top comes loose easily. Put it back in its original position during reassembly.
+**Switch off mains at the breaker before removal. With the panel open, never use mains or the mains base. Power it only from a low-voltage USB source (PC or USB charger) through the internal micro-USB port.**
+
+The contributor gently lifted the shield with a pointed tool, starting at the speaker side. They reported that the thermal pad on top comes loose easily. Disconnect all power before handling the shield, take precautions against static discharge and use a non-conductive tool. We recommend putting the thermal pad back in its original position during reassembly.
 
 ### Adapter requirements
 
-- **Never use 5 V logic.** Use a 3.3 V adapter only after checking that its RX input recognises 2.9 V as a logic high. Check that the adapter and host support 1 500 000 baud.
-- For listening only, connect GND to GND and the adapter's RX to the panel's TX. Leave the adapter's TX and VCC disconnected.
-- Seeing boot output does not establish that U-Boot can be interrupted or that USB Loader mode can be restored.
+1. **Measure before connecting an adapter.** With only USB power connected to the panel, use a multimeter to measure the pad marked TX against GND. Expect TX to idle high, around 2.9 V. Stop if the reading is unexpected, especially above 3.3 V. The labels suggest TX and RX from the SoC's perspective. The contributor did not specify which pad they measured, and idle voltage alone cannot confirm direction.
+2. **Never use 5 V logic.** A 1.8 V input can be damaged by 2.9 V. Use a 3.3 V adapter only if its RX input tolerates the measured voltage and recognises it as high. Set any 5 V / 3.3 V selector to 3.3 V and check the adapter specification. Some jumpers change only VCC, leaving the signal levels unchanged.
+3. Disconnect USB power before wiring. For listening only, connect GND to GND and the adapter's RX to the pad marked TX. Leave the adapter's TX and VCC disconnected. Restore panel power only through micro-USB. Readable boot output confirms the transmit pad. If there is none, stop and check the hardware and serial settings.
+
+Seeing boot output does not establish that U-Boot can be interrupted or that USB Loader mode can be restored.
 
 ### Pins and speed
 

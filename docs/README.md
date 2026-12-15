@@ -1,7 +1,7 @@
 # Documentation index
 
 > [!WARNING]
-> **On original firmware, stop before writing to the panel.** The first boot cannot reach login ([#251](https://github.com/bzumik1/wallview/issues/251)). A full development image can erase Android data. Only the [inventory and backup](bring-up-guide.md#step-1-full-backup) are provided for stock panels.
+> **On original firmware, stop before writing to the panel.** The old procedure overwrites `recovery` and the loader writes to `misc`. From the code, the first boot is expected to fail before login. This has not been tried on a stock panel ([#251](https://github.com/bzumik1/wallview/issues/251)). A full development image can erase Android data. Use only the [read-only inventory and backup](bring-up-guide.md#step-1-full-backup).
 
 Every document under `docs/`, grouped by topic; HTML mockups and prototypes under `design/` are linked from the documents they belong to. Read the [architecture overview](architecture.md) first. A note in brackets gives a document's status where it is a design, a study or history.
 
@@ -34,6 +34,7 @@ Every document under `docs/`, grouped by topic; HTML mockups and prototypes unde
 ## Updates and migration
 
 - [Over-the-air updates](ota.md): A/B slots, the boot copy, guard, trial, golden, RAUC, signing, channels and the update entity; the [breaker procedure](ota.md#breaker-procedure) is the way into golden without SSH.
+- [Recovery after A/B migration](migration/ab-recovery.md) — For owners of an already migrated development panel with the vendor bootloader only. Includes golden diagnostics and the limits of USB loader repair.
 - [Migration runbook](migration/README.md): order, variables and helpers of the steps that moved the development panel to the A/B layout (historical: completed 2026-12-04).
 - [M0: backup](migration/m0-backup.md): read-only backup of all relevant partitions to the Mac.
 - [M1, part 1: Wi-Fi and SSH from `/data`](migration/m1-persistent-access.md): making Wi-Fi and the SSH key persistent outside the image.

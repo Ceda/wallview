@@ -46,7 +46,7 @@ Later analysis and tests on a second unit (see the [test log](test-log.md)) show
 2. The vendor U-Boot **hangs on a mainline DTB** (reproduced on unit 2 with a one-shot reboot-mode test, without any persistent write). So on panel 1 our kernel probably never even started; the "kernel/USB failure" was U-Boot.
 3. Even with `adc-keys`, BOOT + PC would not have given Loader mode: the vendor USB PHY driver does not know `rockchip,px30-usb2phy`, so VBUS detection fails and the key means "recovery" instead of "download".
 
-A separate one-shot boot on the second panel was an earlier experiment. **Do not repeat it on stock firmware.** The [current loader needs a prepared slot](bring-up-guide.md#two-stage-boot) before it can reach SSH ([#251](https://github.com/bzumik1/wallview/issues/251)).
+A separate one-shot boot on the second panel was an earlier experiment. **Do not repeat it on stock firmware.** The [current loader needs a prepared slot](bring-up-guide.md#two-stage-boot) before it can reach SSH. The predicted failure has not been tested on a stock unit ([#251](https://github.com/bzumik1/wallview/issues/251)).
 
 ## Update 2026-12-12: UART attempt
 

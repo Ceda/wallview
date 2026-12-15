@@ -5,7 +5,7 @@ Open mainline Linux for the Sonoff NSPanel Pro wall panel, turning it into a fas
 WallView is not affiliated with ITEAD/Sonoff or the Open Home Foundation. "for NSPanel Pro" and "for Home Assistant" describe compatibility only.
 
 > [!WARNING]
-> **Panel still running the original firmware? Stop before writing to it.** The current loader cannot start WallView on a stock NSPanel Pro 86 ([#251](https://github.com/bzumik1/wallview/issues/251)). A development image can erase Android data. There is no verified full return to stock. See [read-only backup and what each path changes](docs/bring-up-guide.md).
+> **Panel still running the original firmware? Stop before writing to it.** The old steps overwrite `recovery` and the loader writes to `misc`. The code suggests the panel would reboot before login ([#251](https://github.com/bzumik1/wallview/issues/251)). This has not been tried on a stock 86. A full development image can also erase Android data. There is no verified full return to stock. See [read-only backup and what each path changes](docs/bring-up-guide.md).
 
 ## Status
 
@@ -42,7 +42,8 @@ Mainline Linux 6.18 runs on the NSPanel Pro 86 (Gen1). The development panel boo
 ## Safety
 
 - **The panel runs on mains voltage.** Switch it off at the breaker before you take it off the wall, and never connect mains while it is open. Everything that needs USB or the BOOT button needs the panel opened.
-- **Writing the eMMC can also disable USB Loader mode.** The first unit lost this access after writes to `misc` and `recovery`. The [UART search outside the shield](docs/incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt) found no usable console. A contributor confirmed the [console under the shield](docs/board-nspanel-pro-86.md#debug-console) on another 86. Recovery through it remains unproven. If a write has already failed, [stop and preserve the current state](docs/recovery.md#if-a-write-failed).
+- **Writing the eMMC can disable USB Loader mode.** A wrong write to `recovery` or `misc`, or a write to `uboot`, `trust`, `boot`, `kernel`, `resource` or the partition table, can leave the panel inaccessible. Take and verify your own [full backup](docs/bring-up-guide.md#step-1-full-backup) first. Even on a migrated A/B panel, read [Recovery — Safety first](docs/recovery.md#safety-first) before any manual write or any `wallview-boot` or `install-panel.sh` command that writes.
+- The first unit lost this access after writes to `misc` and `recovery`. The [UART search outside the shield](docs/incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt) found no usable console. A contributor confirmed the [console under the shield](docs/board-nspanel-pro-86.md#debug-console) on another 86. Recovery through it remains unproven. If a write has already failed, [stop and preserve the current state](docs/recovery.md#if-a-write-failed).
 - **Flashing the touch controller can leave it without a way back**; follow the [flashing procedure](docs/touch-controller.md#flashing-procedure).
 - **The Zigbee radio upgrade is one-way**: back up the Zigbee network, the manufacturing tokens and the radio's `probe` output first; after an interrupted upload retry at once and never reset or power-cycle the panel; and flash only the coordinator (NCP) or Thread RCP images proven on the panel: a generic Silicon Labs image locks the radio out, and the router image is not yet released for use ([Zigbee radio firmware](docs/zigbee-radio-firmware.md#way-back)). The radio images contain code under the Silicon Labs licence, not MIT ([radio firmware](radio-firmware/README.md)).
 - WallView comes without any warranty ([licence](LICENSE)); you use it at your own risk.
@@ -74,7 +75,7 @@ Mainline Linux 6.18 runs on the NSPanel Pro 86 (Gen1). The development panel boo
 
 What each directory holds is in the [architecture overview](docs/architecture.md#repository-layout).
 
-Backups, firmware dumps and build outputs are intentionally excluded (`.gitignore`). The original ITEAD firmware must not be distributed (apart from the device tree in `reference/vendor/`, see [Licence](#licence)); everyone backs up their own unit. An image built with files from `local/` (a local `tools/build-recovery.sh` run, a local Buildroot build, or `tools/build-slot.sh` with `DEV_FILES=1`) contains your Wi-Fi network name and PSK hash (enough to join your network) and your SSH public key, and its boot image everything in `local/firmware/` (the vendor Bluetooth firmware from your backup, and any touch controller images kept there); never share such an image.
+Backups, firmware dumps and build outputs are intentionally excluded (`.gitignore`). The original ITEAD firmware must not be distributed (apart from the device tree in `reference/vendor/`, see [Licence](#licence)); everyone backs up their own unit. An image built with files from `local/` (a local `tools/build-recovery.sh` run with [private build inputs](docs/dev-environment.md#local-build-inputs), a local Buildroot build, or `tools/build-slot.sh` with `DEV_FILES=1`) contains your Wi-Fi network name and PSK hash (enough to join your network) and your SSH public key, and its boot image everything in `local/firmware/` (the vendor Bluetooth firmware from your backup, and any touch controller images kept there); never share such an image.
 
 ## Licence
 
