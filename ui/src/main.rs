@@ -1,5 +1,7 @@
+mod analog;
 #[cfg(target_os = "linux")]
 mod centre;
+mod clock;
 mod control;
 mod control_view;
 mod facts;
@@ -41,6 +43,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use clock::ClockStyle;
 use facts::{Facts, Network, Tracker};
 use paint::Canvas;
 use plan::{surface, Surface};
@@ -193,6 +196,7 @@ fn sample() -> Facts {
         display_on: true,
         sleep: screen::Sleep::None,
         dark_room: false,
+        clock_style: ClockStyle::Digits,
         update_state: "good".into(),
         overheating: false,
         storage_problem: false,
@@ -223,7 +227,7 @@ const LONG_VALUE_FIXTURES: [&str; 11] = [
 
 fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
     let facts = sample();
-    let time = Some(LocalTime { hour: 14, minute: 27, weekday: 0, day: 1, month: 11 });
+    let time = Some(LocalTime { hour: 14, minute: 27, second: None, weekday: 0, day: 1, month: 11 });
     let long_names = [("Vodafone-ABCD1234", -48), ("HomeNet", -55), ("Novak 2.4G", -71)]
         .into_iter()
         .map(|(ssid, dbm)| Network { ssid: ssid.into(), signal_dbm: Some(dbm) })
@@ -234,7 +238,7 @@ fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
             .map(|(ssid, dbm)| Network { ssid: ssid.into(), signal_dbm: Some(dbm) })
             .collect();
     let wifi_lost = Facts { wifi_connected: false, signal_dbm: None, address: None, ..facts.clone() };
-    vec![
+    let mut fixtures = vec![
         ("boot-wifi", Kind::Boot, Facts { home_assistant_connected: false, ..wifi_lost.clone() }, None),
         (
             "boot-wifi-long-name",
@@ -364,21 +368,52 @@ fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
             Facts { browser_page: Some("error".into()), home_assistant_connected: false, ..facts.clone() },
             None,
         ),
-        ("screensaver", Kind::Clock { night: false }, facts.clone(), time),
-        ("screensaver-night", Kind::Clock { night: true }, facts.clone(), time),
+        ("screensaver", Kind::Clock { night: false, style: ClockStyle::Digits }, facts.clone(), time),
+        ("screensaver-night", Kind::Clock { night: true, style: ClockStyle::Digits }, facts.clone(), time),
         (
             "screensaver-morning-long-date",
-            Kind::Clock { night: false },
+            Kind::Clock { night: false, style: ClockStyle::Digits },
             facts.clone(),
-            Some(LocalTime { hour: 10, minute: 8, weekday: 3, day: 30, month: 10 }),
+            Some(LocalTime { hour: 10, minute: 8, second: None, weekday: 3, day: 30, month: 10 }),
         ),
         (
             "screensaver-night-long-date",
-            Kind::Clock { night: true },
+            Kind::Clock { night: true, style: ClockStyle::Digits },
             facts.clone(),
-            Some(LocalTime { hour: 0, minute: 0, weekday: 2, day: 30, month: 8 }),
+            Some(LocalTime { hour: 0, minute: 0, second: None, weekday: 2, day: 30, month: 8 }),
         ),
-    ]
+    ];
+    fixtures.extend(analog_fixtures(&facts));
+    fixtures
+}
+
+const ANALOG_WEEKDAY_FIXTURES: [&str; 7] = [
+    "screensaver-analog-monday",
+    "screensaver-analog-tuesday",
+    "screensaver-analog-wednesday",
+    "screensaver-analog-thursday",
+    "screensaver-analog-friday",
+    "screensaver-analog-saturday",
+    "screensaver-analog-sunday",
+];
+
+fn analog_fixtures(facts: &Facts) -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
+    let analog = |night| Kind::Clock { night, style: ClockStyle::Analog };
+    let at = |hour, minute, second, weekday, day, month| Some(LocalTime { hour, minute, second: Some(second), weekday, day, month });
+    let mut fixtures = vec![
+        ("screensaver-analog", analog(false), facts.clone(), at(10, 9, 36, 1, 15, 11)),
+        ("screensaver-analog-night", analog(true), facts.clone(), at(10, 9, 36, 1, 15, 11)),
+        ("screensaver-analog-midnight", analog(false), facts.clone(), at(0, 0, 0, 1, 15, 11)),
+        ("screensaver-analog-midnight-night", analog(true), facts.clone(), at(0, 0, 0, 1, 15, 11)),
+        ("screensaver-analog-minute-change", analog(false), facts.clone(), at(11, 59, 59, 1, 15, 11)),
+        ("screensaver-analog-hands-together", analog(false), facts.clone(), at(6, 32, 44, 1, 15, 11)),
+        ("screensaver-analog-hands-on-numerals", analog(false), facts.clone(), at(3, 15, 15, 1, 15, 11)),
+        ("screensaver-analog-hands-apart", analog(false), facts.clone(), at(9, 45, 15, 1, 15, 11)),
+    ];
+    for (weekday, name) in ANALOG_WEEKDAY_FIXTURES.into_iter().enumerate() {
+        fixtures.push((name, analog(false), facts.clone(), at(14, 27, 5, weekday, 28, 11)));
+    }
+    fixtures
 }
 
 fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
@@ -443,6 +478,7 @@ fn local_time(zone: &str) -> Option<LocalTime> {
     Some(LocalTime {
         hour: tm.tm_hour as u32,
         minute: tm.tm_min as u32,
+        second: None,
         weekday: ((tm.tm_wday + 6) % 7) as usize,
         day: tm.tm_mday as u32,
         month: tm.tm_mon as usize,
@@ -485,7 +521,7 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         let situation = tracker.situation(current, Instant::now());
         let screen = screen::service_screen(&situation);
         let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(local_time);
-        let surface = surface(screen, &situation, time, current.dark_room);
+        let surface = surface(screen, &situation, time, current.dark_room, current.clock_style);
         let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
         if shown.as_ref().is_some_and(|(screen_shown, surface_shown, facts_shown, minute_shown)| {
             *screen_shown == screen && *surface_shown == surface && facts_shown == current && *minute_shown == minute

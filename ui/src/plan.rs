@@ -1,3 +1,4 @@
+use crate::clock::ClockStyle;
 use crate::screen::{Screen, Situation};
 use crate::screens::{Kind, LocalTime};
 
@@ -20,16 +21,16 @@ pub struct Plan {
     pub control_centre: bool,
 }
 
-pub fn plan(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool, offered: bool) -> Plan {
+pub fn plan(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool, style: ClockStyle, offered: bool) -> Plan {
     Plan {
-        surface: surface(screen, situation, time, dark_room),
+        surface: surface(screen, situation, time, dark_room, style),
         control_centre: offered && matches!(screen, Screen::Dashboard | Screen::Offline),
     }
 }
 
-pub fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool) -> Surface {
+pub fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool, style: ClockStyle) -> Surface {
     match screen {
-        Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room }),
+        Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room, style }),
         Screen::Screensaver | Screen::DisplayOff => Surface::Black,
         other => kind(other, situation).map_or(Surface::Nothing, Surface::Frame),
     }
@@ -71,7 +72,7 @@ mod tests {
     ];
 
     fn time() -> Option<LocalTime> {
-        Some(LocalTime { hour: 21, minute: 43, weekday: 4, day: 11, month: 11 })
+        Some(LocalTime { hour: 21, minute: 43, second: None, weekday: 4, day: 11, month: 11 })
     }
 
     #[test]
@@ -113,12 +114,24 @@ mod tests {
     #[test]
     fn sleep_screens_draw_the_clock_only_with_the_time() {
         let situation = Situation::default();
-        assert_eq!(surface(Screen::Screensaver, &situation, time(), false), Surface::Frame(Kind::Clock { night: false }));
-        assert_eq!(surface(Screen::Screensaver, &situation, time(), true), Surface::Frame(Kind::Clock { night: true }));
-        assert_eq!(surface(Screen::Screensaver, &situation, None, true), Surface::Black);
-        assert_eq!(surface(Screen::DisplayOff, &situation, time(), false), Surface::Black);
-        assert_eq!(surface(Screen::Dashboard, &situation, time(), false), Surface::Nothing);
-        assert_eq!(surface(Screen::Offline, &situation, time(), false), Surface::Frame(Kind::Offline));
+        let digits = ClockStyle::Digits;
+        let analog = ClockStyle::Analog;
+        assert_eq!(
+            surface(Screen::Screensaver, &situation, time(), false, digits),
+            Surface::Frame(Kind::Clock { night: false, style: digits })
+        );
+        assert_eq!(
+            surface(Screen::Screensaver, &situation, time(), true, digits),
+            Surface::Frame(Kind::Clock { night: true, style: digits })
+        );
+        assert_eq!(
+            surface(Screen::Screensaver, &situation, time(), false, analog),
+            Surface::Frame(Kind::Clock { night: false, style: analog })
+        );
+        assert_eq!(surface(Screen::Screensaver, &situation, None, true, digits), Surface::Black);
+        assert_eq!(surface(Screen::DisplayOff, &situation, time(), false, analog), Surface::Black);
+        assert_eq!(surface(Screen::Dashboard, &situation, time(), false, digits), Surface::Nothing);
+        assert_eq!(surface(Screen::Offline, &situation, time(), false, digits), Surface::Frame(Kind::Offline));
     }
 
     #[test]
@@ -132,7 +145,7 @@ mod tests {
             (Screen::Identify, Nothing),
             (Screen::Info, Frame(Kind::Info)),
             (Screen::Setup, Frame(Kind::Setup)),
-            (Screen::Screensaver, Frame(Kind::Clock { night: false })),
+            (Screen::Screensaver, Frame(Kind::Clock { night: false, style: ClockStyle::Digits })),
             (Screen::DisplayOff, Black),
             (Screen::WifiChanged, Nothing),
             (Screen::Offline, Frame(Kind::Offline)),
@@ -144,7 +157,7 @@ mod tests {
         assert_eq!(table.map(|(screen, _)| screen), EVERY_SCREEN);
         let situation = Situation::default();
         for (screen, expected) in table {
-            assert_eq!(surface(screen, &situation, time(), false), expected, "{screen:?}");
+            assert_eq!(surface(screen, &situation, time(), false, ClockStyle::Digits), expected, "{screen:?}");
         }
     }
 
@@ -166,8 +179,13 @@ mod tests {
             for situation in [Situation::default(), Situation { signed_out_help: true, ..Situation::default() }] {
                 for time in [time(), None] {
                     for dark_room in [false, true] {
-                        let expected = surface(screen, &situation, time, dark_room);
-                        assert_eq!(plan(screen, &situation, time, dark_room, false), Plan { surface: expected, control_centre: false });
+                        for style in [ClockStyle::Digits, ClockStyle::Analog] {
+                            let expected = surface(screen, &situation, time, dark_room, style);
+                            assert_eq!(
+                                plan(screen, &situation, time, dark_room, style, false),
+                                Plan { surface: expected, control_centre: false }
+                            );
+                        }
                     }
                 }
             }
@@ -178,8 +196,8 @@ mod tests {
     fn switched_on_only_the_dashboard_and_offline_get_the_control_centre_and_no_surface_changes() {
         let situation = Situation::default();
         for screen in EVERY_SCREEN {
-            let planned = plan(screen, &situation, time(), false, true);
-            assert_eq!(planned.surface, surface(screen, &situation, time(), false), "{screen:?}");
+            let planned = plan(screen, &situation, time(), false, ClockStyle::Digits, true);
+            assert_eq!(planned.surface, surface(screen, &situation, time(), false, ClockStyle::Digits), "{screen:?}");
             assert_eq!(planned.control_centre, matches!(screen, Screen::Dashboard | Screen::Offline), "{screen:?}");
         }
     }
@@ -188,11 +206,12 @@ mod tests {
     fn the_untimed_and_night_variants_differ_only_for_the_screensaver() {
         let situation = Situation::default();
         for screen in EVERY_SCREEN {
-            let day = surface(screen, &situation, time(), false);
-            assert_eq!(surface(screen, &situation, time(), true) == day, screen != Screen::Screensaver, "{screen:?} night");
-            assert_eq!(surface(screen, &situation, None, false) == day, screen != Screen::Screensaver, "{screen:?} untimed");
+            let digits = ClockStyle::Digits;
+            let day = surface(screen, &situation, time(), false, digits);
+            assert_eq!(surface(screen, &situation, time(), true, digits) == day, screen != Screen::Screensaver, "{screen:?} night");
+            assert_eq!(surface(screen, &situation, None, false, digits) == day, screen != Screen::Screensaver, "{screen:?} untimed");
         }
         let help = Situation { signed_out_help: true, ..situation };
-        assert_eq!(surface(Screen::SignedOut, &help, None, false), Surface::Frame(Kind::SignedOut { help: true }));
+        assert_eq!(surface(Screen::SignedOut, &help, None, false, ClockStyle::Digits), Surface::Frame(Kind::SignedOut { help: true }));
     }
 }

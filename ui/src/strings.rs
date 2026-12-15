@@ -139,6 +139,7 @@ strings! {
         offline_wifi_unknown,
         offline_retrying,
         date,
+        date_analog,
         info_wifi,
         info_home_assistant,
         info_time,

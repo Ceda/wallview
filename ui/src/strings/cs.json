@@ -44,6 +44,7 @@
     "prosince"
   ],
   "date": "{weekday} {day}.\u00a0{month}",
+  "date_analog": "{weekday}\n{day}.\u00a0{month_number}.",
   "info_wifi": "Wi-Fi",
   "info_home_assistant": "Home\u00a0Assistant",
   "info_time": "Čas",
