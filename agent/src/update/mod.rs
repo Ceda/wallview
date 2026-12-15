@@ -712,29 +712,41 @@ impl Update {
         self.retry_record(read_pending).as_ref() == Some(pending)
     }
 
-    fn recovery_records(&self) -> (Option<Pending>, Option<Outcome>) {
+    fn saved_result(&self, pending: Option<&Pending>, status: Option<&Status>) -> Option<Outcome> {
         self.retry_record(|| {
-            let pending = read_pending()?;
-            let mut stored = read_record(RESULT_FILE, |text| Outcome::for_pending(text, pending.as_ref()))?.flatten();
-            if pending.is_none() {
-                if let Some(outcome) = stored.as_mut() {
-                    if let Some(slot) = outcome.switched {
-                        finish_switch(outcome, slot)?;
-                        outcome.switched = None;
-                    }
+            let saved = read_record(RESULT_FILE, |text| Outcome::for_pending(text, pending));
+            if pending.is_some() {
+                return Ok(saved?.flatten());
+            }
+            let Some(status) = status.filter(|state| state.valid) else { return Ok(None) };
+            let mut stored = match saved {
+                Err(_) if !status.switched_by_golden => return Ok(None),
+                result => result?.flatten(),
+            };
+            if let Some(outcome) = stored.as_mut() {
+                if let Some(slot) = outcome.switched {
+                    finish_switch(outcome, slot)?;
+                    outcome.switched = None;
                 }
             }
-            Ok((pending, stored))
+            Ok(stored)
         })
     }
 
-    fn reported_switch(&self, status: Option<&Status>) -> Option<Slot> {
-        let reported = self.retry_record(|| read_record(SWITCHED_FILE, |text| Slot::parse(text.trim())));
-        if reported.is_some() && status.is_some_and(|status| status.valid && !status.switched_by_golden) {
-            self.retry_record(|| storage::remove_durably(SWITCHED_FILE));
+    fn reported_switch(&self, status: Option<&Status>, pending: bool) -> Option<Slot> {
+        let status = status.filter(|state| state.valid)?;
+        if !status.switched_by_golden {
+            if fs::symlink_metadata(SWITCHED_FILE).is_ok() {
+                if let Err(error) = storage::remove_durably(SWITCHED_FILE) {
+                    crate::log_warning!("update: cannot retire the old switch marker: {error}");
+                }
+            }
             return None;
         }
-        reported
+        if pending {
+            return None;
+        }
+        self.retry_record(|| read_record(SWITCHED_FILE, |text| Slot::parse(text.trim())))
     }
 
     fn settle(&self, following: bool) -> Option<Duration> {
@@ -745,14 +757,21 @@ impl Update {
             }
             state.busy = true;
         }
-        let (pending, stored) = self.recovery_records();
-        if let Some(outcome) = stored {
-            match &pending {
-                Some(record) if record.id == outcome.id => {
-                    self.save_result(outcome, true);
-                    return None;
-                }
-                None => {
+        let pending = self.retry_record(read_pending);
+        let status = read_status();
+        let stored = self.saved_result(pending.as_ref(), status.as_ref());
+        if let (Some(record), Some(outcome)) = (&pending, &stored) {
+            if record.id == outcome.id {
+                self.save_result(outcome.clone(), true);
+                return None;
+            }
+        }
+        let writing = pending.as_ref().is_some_and(still_writing);
+        let reported = self.reported_switch(status.as_ref(), pending.is_some());
+        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported, os_release::version_or_unknown(), writing);
+        let (live, interval) = match resolution {
+            Resolution::Nothing => {
+                if let Some(outcome) = stored.filter(|_| status.as_ref().is_some_and(|state| state.valid && state.booted.is_some())) {
                     let mut state = self.shared.state.lock().unwrap();
                     if state.outcome.is_none() {
                         state.outcome = Some(outcome);
@@ -760,14 +779,8 @@ impl Update {
                         self.changed();
                     }
                 }
-                _ => {}
+                (None, None)
             }
-        }
-        let status = read_status();
-        let writing = pending.as_ref().is_some_and(still_writing);
-        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), self.reported_switch(status.as_ref()), os_release::version_or_unknown(), writing);
-        let (live, interval) = match resolution {
-            Resolution::Nothing => (None, None),
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
             Resolution::Waiting(version) => (Some(Live::new(Phase::Installing, &version, format!("{version} starts at the next restart"), None)), Some(WAIT_INTERVAL)),
             Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(WAIT_INTERVAL)),
