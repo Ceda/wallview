@@ -2,6 +2,7 @@ mod analog;
 #[cfg(target_os = "linux")]
 mod centre;
 mod clock;
+mod damage;
 mod control;
 mod control_view;
 mod facts;

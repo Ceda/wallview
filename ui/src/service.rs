@@ -6,9 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::analog::Sweeper;
 use crate::centre::Centre;
-use crate::clock::ClockStyle;
+use crate::clock::{ClockStyle, Sweeper, ANALOG_STEP};
 use crate::facts::{Facts, Tracker};
 use crate::fade::{Hide, Show};
 use crate::indicator::{Contents, Indicator};
@@ -36,7 +35,6 @@ const AGENT_STALL: Duration = Duration::from_secs(5);
 const STUCK_TOUCH: Duration = Duration::from_secs(5);
 const OWN_WAKE: Duration = Duration::from_secs(2);
 const AFTER_LIFT: Duration = Duration::from_millis(250);
-const SWEEP_EVERY: Duration = Duration::from_millis(50);
 const SWEEP_BUSY_RETRY: Duration = Duration::from_millis(4);
 
 pub struct Options {
@@ -432,10 +430,7 @@ fn sweeps(drawn: &Drawn) -> bool {
 
 fn surface_name(drawn: &Drawn) -> &'static str {
     match drawn {
-        Drawn::Frame(Kind::Clock { night: false, style: ClockStyle::Digits }, ..) => "clock",
-        Drawn::Frame(Kind::Clock { night: true, style: ClockStyle::Digits }, ..) => "night clock",
-        Drawn::Frame(Kind::Clock { night: false, style: ClockStyle::Analog }, ..) => "analog clock",
-        Drawn::Frame(Kind::Clock { night: true, style: ClockStyle::Analog }, ..) => "night analog clock",
+        Drawn::Frame(Kind::Clock { night, style }, ..) => style.name(*night),
         Drawn::Frame(Kind::Voice, ..) => "voice",
         Drawn::Frame(..) => "frame",
         Drawn::Black => "black",
@@ -690,7 +685,7 @@ pub fn run(options: Options) -> Result<(), String> {
                             match time {
                                 Some(time) if sweeps(&wanted) => {
                                     let (minute, second) = minute_clock();
-                                    let sweeper = Sweeper::new(base, time, minute, second);
+                                    let sweeper = current.clock_style.start(base, time, minute, second);
                                     let pixmap = sweeper.live().clone();
                                     sweep = Some(sweeper);
                                     Pending::Frame(pixmap)
@@ -817,7 +812,7 @@ pub fn run(options: Options) -> Result<(), String> {
             if presented {
                 if let Some(sweeper) = sweep.as_mut() {
                     sweeper.forget_buffers();
-                    sweep_at = now + SWEEP_EVERY;
+                    sweep_at = current.clock_style.next_step(now, None);
                 }
             }
             match next {
@@ -859,18 +854,12 @@ pub fn run(options: Options) -> Result<(), String> {
             sweeping = steady && sweeper.minute() == minute;
             minute_rolled = steady && sweeper.minute() != minute;
             if sweeping && now >= sweep_at {
-                let presented = presenter.present_part(
-                    |index, target| {
-                        let area = sweeper.paint(index, target, second);
-                        (area.left as i32, area.top as i32, area.width() as i32, area.height() as i32)
-                    },
-                    true,
-                )?;
+                let presented = presenter.present_part(|index, target| sweeper.paint(index, target, second), true)?;
                 if presented {
                     if presenter.has_feedback() {
                         committed_at.get_or_insert(now);
                     }
-                    sweep_at = (sweep_at + SWEEP_EVERY).max(now);
+                    sweep_at = current.clock_style.next_step(now, Some(sweep_at));
                 } else {
                     sweep_at = now + SWEEP_BUSY_RETRY;
                 }
@@ -920,7 +909,7 @@ pub fn run(options: Options) -> Result<(), String> {
             timeout = timeout.min(sweep_at.saturating_duration_since(now));
         }
         if minute_rolled {
-            timeout = timeout.min(SWEEP_EVERY);
+            timeout = timeout.min(ANALOG_STEP);
         }
         if let Some(change) = hiding.and_then(|current| current.next_change(now)) {
             timeout = timeout.min(change);
@@ -1377,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_analog_clock_by_day_sweeps() {
+    fn clock_dispatch_respects_the_face_and_dark_room() {
         let clock = |night, style| drawn(Kind::Clock { night, style }, &Facts::default(), None, &Overlay::NONE);
         assert!(sweeps(&clock(false, ClockStyle::Analog)));
         assert!(!sweeps(&clock(true, ClockStyle::Analog)));
