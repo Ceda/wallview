@@ -218,12 +218,14 @@ Design and the parts still to come: [Logging and diagnostics](logging.md).
 
 `S05wallview-data` never formats `/data` because a mount failed (issue #36). On every boot it:
 - attaches the loop device, reusing one that already exists;
-- reads the three superblock locations (primary at 1 KiB, backups at 16 MiB and 48 MiB, each recognised by the ext4 magic and the label `wallview-data`);
+- reads the superblock locations (primary at 1 KiB, backups at 16 MiB and 48 MiB, and the two of the older 1 KiB layout; a copy is ours when it carries the ext4 magic and the label `wallview-data`);
 - mounts first, with `noatime,nodev,nosuid,errors=remount-ro`; the kernel validates without writing.
 
 It formats only:
-- **blank**: no location holds a superblock (a fresh panel; stale bytes of Android's old cache do not match the label);
-- **unrecoverable**: e2fsck ended with an uncorrected or operational result with every superblock it could use, twice 5 s apart, and the whole area reads back at its full size. That reset is recorded in `/data/wallview/storage-reset` (boot id, uptime, reason, e2fsck output) and in the kernel log.
+- **blank**: no location carries the ext2/3/4 magic at all (a fresh panel; stale bytes of Android's old cache are not a superblock). A location with the magic and another label is not blank: it may be a damaged `/data` whose label was hit, so the start ends in `storage-failed` with `foreign` and nothing is written. How the two are told apart is a decision, taken for the option that loses no data: a panel whose five locations were all wiped without a trace looks like a new one and is created again, but a damaged or foreign superblock never is. A provisioning marker that authorises the first creation would close that gap; there is none yet.
+- **unrecoverable**: e2fsck ended with errors left uncorrected (exit 4 to 7) with every superblock it could use, twice 5 s apart, and the whole area reads back at its full size. That reset is recorded in `/data/wallview/storage-reset` (boot id, uptime, reason, e2fsck output) and in the kernel log.
+
+e2fsck's exit status is a bit mask (1 corrected, 2 corrected and a reboot would be needed, 4 errors left, 8 operational error, 16 usage error, 32 cancelled, 128 shared library error). `timeout` adds 124 and a kill 137 or 143. Only 0 to 3 count as repaired and only 4 to 7 as damage. Every code with bit 8, 16, 32 or 128 set, a timeout and a kill mean that e2fsck did not finish its work: it cannot say whether the file system is damaged, since it also exits with 8 when it cannot open a file system that an older image does not understand. Those end in `storage-failed` with `fsck`. A backup superblock that e2fsck cannot open (exit 8 and nothing else) only moves the repair on to the next backup; if none opens, the start ends in `fsck` as well.
 
 Repair order when the mount fails:
 1. `e2fsck -p` with the backup superblocks (`-b 4096` and `-b 12288`, `-B 4096`);
@@ -234,7 +236,10 @@ Plain `e2fsck -p` on the primary superblock runs first only on a file system tha
 Never a reason to format; these end in `/run/wallview/storage-failed` with the reason instead:
 - a failed read, attach or mount;
 - a timeout (every step is bounded with `timeout`);
-- an e2fsck exit code above 15, or an I/O error in its output.
+- an e2fsck exit code of 8 or more, or an I/O error in its output;
+- a superblock with the ext magic and another label where no copy of ours is left (`foreign`).
+
+A panel in `storage-failed` is not reset by itself; the supervisor keeps rebooting it as described above. To reset it by hand run `/etc/init.d/S05wallview-data stop`, `/etc/init.d/S05wallview-data format --yes-erase-data` and `/etc/init.d/S05wallview-data start`. That command is the only way to format a file system that e2fsck merely failed to open, and it erases the settings.
 
 The whole start is retried 3 times, 10 s apart. Success writes `/run/wallview/storage-ready`; a repair with a backup or `-y` writes `/run/wallview/storage-repaired` and appends the e2fsck output to `/data/wallview/fsck.log` (capped at 64 KiB).
 
@@ -249,7 +254,7 @@ At shutdown `/data` is unmounted cleanly, so the next boot has no journal to rep
 
 `tests/data/test-data.sh` covers the stop as well: writers that end on SIGTERM and writers that ignore it, a working directory in `/data`, an unmount that keeps failing, and the kiosk stop followed by the data stop. It runs in its own PID namespace (`unshare -p`), so its signals reach only its own processes.
 
-New file systems are made with `mke2fs -t ext4 -b 4096 -I 256 -g 4096 -e remount-ro`, so the 64 MiB get 4 block groups with backup superblocks in groups 1 and 3 (blocks 4096 and 12288). Before this change the parameters came from the target's `mke2fs.conf`, whose `small` type gives 1 KiB blocks and backups at blocks 8193 and 24577; S05 checks and uses those too, so an existing /data keeps working and is repaired the same way. Moving it to the new layout is a separate step. `S05wallview-data format --yes-erase-data` formats on request (refused while mounted). `tests/data/test-data.sh` runs the cases against image files with loop devices in the build VM (root needed).
+New file systems are made with `mke2fs -t ext4 -b 4096 -I 256 -g 4096 -e remount-ro`, so the 64 MiB get 4 block groups with backup superblocks in groups 1 and 3 (blocks 4096 and 12288). Before this change the parameters came from the target's `mke2fs.conf`, whose `small` type gives 1 KiB blocks and backups at blocks 8193 and 24577; S05 checks and uses those too, so an existing /data keeps working and is repaired the same way. Moving it to the new layout is a separate step. `S05wallview-data format --yes-erase-data` formats on request (refused while mounted). `tests/data/test-data.sh` runs the cases against image files with loop devices (root needed; the Shell tests workflow and the build VM). Every exit code from 8 to 137, a foreign label and unreadable media are asserted to leave the image byte for byte unchanged.
 
 The agent writes every setting with a temporary file, `fsync`, rename and `fsync` of the directory, and removes leftover `*.new` files at start. Improv and Home Assistant discovery wait until `/data` is ready: the flag, plus a writable non-volatile mount in `/proc/self/mountinfo`. Only then do they decide whether Wi-Fi or the URL is configured, so a missing `/data` never opens Wi-Fi provisioning.
 
@@ -291,15 +296,15 @@ It finds the partition by its GPT name `userdata`, only on an MMC device (`mmcbl
 | Flag | Superblock | Rootfs has Chromium (the binary under `/usr/lib/wallview/chromium`, or that directory in a `dev` image) | Action |
 |---|---|---|---|
 | any | unreadable | any | nothing (`read`) |
-| present | ours | any | `e2fsck -p`, then `e2fsck -y`, then `e2fsck -y` with the backup superblock (block 32768), then format; the first that mounts wins |
-| present | not ours | any | `e2fsck -y` with the backup superblock; format when that fails or the repaired file system is still not ours (for example PR #18's old file system flagged by hand without the relabel) |
+| present | ours | any | `e2fsck -p`, then `e2fsck -y`, then `e2fsck -y` with the backup superblock (block 32768), then format when e2fsck reported errors left (exit 4 to 7); the first that mounts wins |
+| present | not ours | any | no ext superblock at the backup location: format (`unrecoverable`, nothing is left to repair from). Otherwise `e2fsck -y` with the backup superblock; format when that reports errors left (exit 4 to 7) or the repaired file system is still not ours (for example PR #18's old file system flagged by hand without the relabel) |
 | absent | ours | any | `e2fsck -p` and mount; anything more is `fsck`, never `-y` and never a format |
 | absent | not ours | yes | write the flag, then format (`first use`) |
 | absent | not ours | no | nothing (`foreign`) |
 | unknown (`/data` not ready) | ours | any | as "absent" |
 | unknown (`/data` not ready) | not ours | any | nothing (`data`) |
 
-Never a reason to format, these end in `userdata-failed` instead: a failed read, an I/O error in e2fsck's output, an e2fsck exit code above 15 (a timeout is one: each e2fsck and mke2fs is limited to 600 s), a missing or duplicate partition (`partition`), a missing mount point (`mountpoint`), a failed mount after a check that passed (`mount`: the repair chain stops there). The flag is written (and synced) before `mke2fs`, not after it, so a format cut short by a power loss is finished at the next boot instead of being left as a broken file system that is no longer provably ours.
+Never a reason to format, these end in `userdata-failed` instead: a failed read, an I/O error in e2fsck's output, an e2fsck exit code of 8 or more (operational, usage, cancelled; a timeout, 124, is one: each e2fsck and mke2fs is limited to 600 s; the exit status is a bit mask, see [Data partition](#data-partition)), a missing or duplicate partition (`partition`), a missing mount point (`mountpoint`), a failed mount after a check that passed (`mount`: the repair chain stops there). The flag is written (and synced) before `mke2fs`, not after it, so a format cut short by a power loss is finished at the next boot instead of being left as a broken file system that is no longer provably ours.
 
 Since PR 7e of #60 every image has the mount point `/usr/lib/wallview/chromium` (empty until the slot assembly unpacks the Chromium tree there). A `dev` image counts the empty mount point as Chromium (its kiosk uses the development override), so its first boot formats a `userdata` that still holds Android's data or PR #18's `wallview-browser` ext4 (`first use`); release images without the tree and older images only get `foreign`. The development panel takes this path too (Jakub, 2026-12-05), with no relabel by hand. The format runs in the background after `boot-complete` and is limited to 600 s; a slow `mke2fs` could still overlap the 600 s OTA trial of that image. If the trial fails, it rolls back by itself, and the old slot finishes the format at its next boot because the flag is already written ("present, not ours" above). The kiosk does not wait for it: `wallview-kiosk` gives up after 120 s and runs WebKit for that boot.
 

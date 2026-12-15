@@ -17,6 +17,7 @@ LABEL=wallview-user
 MOUNT_OPTIONS=noatime,nodev,nosuid,noexec,errors=remount-ro
 BLOCK_SIZE=4096
 BACKUP_SUPERBLOCK=32768
+BACKUP_SUPERBLOCK_KIB=$((BACKUP_SUPERBLOCK * BLOCK_SIZE / 1024))
 STOP_POLLS=5
 
 STORAGE_READY=$RUN/storage-ready
@@ -71,19 +72,23 @@ bounded() {
 	return "$code"
 }
 
-superblock_ours() {
-	local copy magic label
+read_superblock() {
+	local copy
 	copy=$RUN/userdata-superblock
 	rm -f "$copy"
-	if ! timeout 10 dd if="$DEVICE" of="$copy" bs=1024 skip=1 count=1 2>/dev/null ||
+	if ! timeout 10 dd if="$DEVICE" of="$copy" bs=1024 skip="$1" count=1 2>/dev/null ||
 		[ "$(wc -c < "$copy" 2>/dev/null)" != 1024 ]; then
 		rm -f "$copy"
 		return 2
 	fi
-	magic=$(dd if="$copy" bs=1 skip=56 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
-	label=$(dd if="$copy" bs=1 skip=120 count=16 2>/dev/null | tr -d '\0')
+	SUPERBLOCK_MAGIC=$(dd if="$copy" bs=1 skip=56 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	SUPERBLOCK_LABEL=$(dd if="$copy" bs=1 skip=120 count=16 2>/dev/null | tr -d '\0')
 	rm -f "$copy"
-	[ "$magic" = 53ef ] && [ "$label" = "$LABEL" ]
+}
+
+superblock_ours() {
+	read_superblock 1 || return 2
+	[ "$SUPERBLOCK_MAGIC" = 53ef ] && [ "$SUPERBLOCK_LABEL" = "$LABEL" ]
 }
 
 try_fsck() {
@@ -98,8 +103,10 @@ try_fsck() {
 		return 2
 	fi
 	rm -f "$FSCK_OUT"
-	[ "$code" -le 3 ] && return 0
-	[ "$code" -le 15 ] && return 1
+	case $code in
+	0 | 1 | 2 | 3) return 0 ;;
+	4 | 5 | 6 | 7) return 1 ;;
+	esac
 	return 2
 }
 
@@ -156,6 +163,10 @@ repair_flagged() {
 		0) return 0 ;;
 		2) return 1 ;;
 		esac
+	fi
+	if [ "$1" = no ]; then
+		read_superblock "$BACKUP_SUPERBLOCK_KIB" || { REASON=read; return 1; }
+		[ "$SUPERBLOCK_MAGIC" = 53ef ] || { format_userdata "unrecoverable, no backup superblock is left and the flag says it is ours"; return; }
 	fi
 	report "e2fsck -y with the backup superblock at block $BACKUP_SUPERBLOCK"
 	try_fsck -y -b "$BACKUP_SUPERBLOCK" -B "$BLOCK_SIZE"

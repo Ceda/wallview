@@ -88,23 +88,27 @@ superblock_at() {
 	magic=$(dd if="$copy" bs=1 skip=56 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
 	label=$(dd if="$copy" bs=1 skip=120 count=16 2>/dev/null | tr -d '\0')
 	rm -f "$copy"
-	[ "$magic" = 53ef ] && [ "$label" = "$LABEL" ]
+	[ "$magic" = 53ef ] || return 1
+	[ "$label" = "$LABEL" ] || return 3
 }
 
 read_superblocks() {
 	local block
 	PRIMARY=no
 	BACKUPS=
+	OTHER=no
 	superblock_at 1
 	case $? in
 	0) PRIMARY=yes ;;
 	2) return 1 ;;
+	3) OTHER=yes ;;
 	esac
 	for block in $BACKUP_SUPERBLOCKS; do
 		superblock_at $((${block%:*} * ${block#*:} / 1024))
 		case $? in
 		0) BACKUPS="$BACKUPS $block" ;;
 		2) return 1 ;;
+		3) OTHER=yes ;;
 		esac
 	done
 	return 0
@@ -121,7 +125,7 @@ errors_recorded() {
 	dumpe2fs -h "$LOOP" 2>/dev/null | grep -qE "^Filesystem state:.*with errors|^FS Error count:"
 }
 
-try_fsck() {
+run_fsck() {
 	local run line
 	loop_mounted && return 2
 	run=$RUN/data-fsck.run
@@ -135,9 +139,20 @@ try_fsck() {
 		return 2
 	fi
 	rm -f "$run"
-	[ "$code" -le 3 ] && return 0
-	[ "$code" -le 15 ] && return 1
+	case $code in
+	0 | 1 | 2 | 3) return 0 ;;
+	4 | 5 | 6 | 7) return 1 ;;
+	8) return 3 ;;
+	esac
 	return 2
+}
+
+try_fsck() {
+	local result
+	run_fsck "$@"
+	result=$?
+	[ "$result" = 3 ] && return 2
+	return "$result"
 }
 
 mark_repaired() {
@@ -163,8 +178,9 @@ repair() {
 	fi
 	if [ -n "$BACKUPS" ]; then
 		for block in $BACKUPS; do
-			try_fsck -p -b "${block%:*}" -B "${block#*:}"
+			run_fsck -p -b "${block%:*}" -B "${block#*:}"
 			result=$?
+			[ "$result" = 3 ] && continue
 			[ "$result" = 2 ] && return 2
 			[ "$code" -lt 8 ] && [ -z "$OPENED" ] && OPENED=$block
 			if [ "$result" = 0 ]; then
@@ -173,7 +189,7 @@ repair() {
 				return 3
 			fi
 		done
-		[ -n "$OPENED" ] || return 1
+		[ -n "$OPENED" ] || return 2
 		mark_repaired "e2fsck -y with the backup superblock at block $OPENED"
 		try_fsck -y -b "${OPENED%:*}" -B "${OPENED#*:}"
 		case $? in
@@ -268,6 +284,11 @@ start_once() {
 	attach || { REASON=attach; return 1; }
 	read_superblocks || { REASON=read; return 1; }
 	if [ "$PRIMARY" = no ] && [ -z "$BACKUPS" ]; then
+		if [ "$OTHER" = yes ]; then
+			log "a file system with another label is on the area, leaving it untouched"
+			REASON=foreign
+			return 1
+		fi
 		log "no file system found, creating /data"
 		make_file_system || { REASON=format; return 1; }
 		mount_data || { REASON=mount; return 1; }
