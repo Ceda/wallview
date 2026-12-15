@@ -352,6 +352,9 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
         return finish(Phase::Failed, format!("the update to {version} was interrupted while slot {letter} was written"), None);
     }
     match (target.status.as_str(), target.reason.as_str()) {
+        ("bad", "trial-failed") if pending.kind == Kind::Install && target.version != version => {
+            finish(Phase::Failed, format!("the trial failure in slot {letter} does not identify {version}"), None)
+        }
         ("bad", "trial-failed") => {
             let hold = (pending.kind == Kind::Install).then(|| Hold { version: version.clone(), reason: TRIAL_FAILED_HOLD.into() });
             finish(Phase::RolledBack, format!("{version} failed its trial on this panel; {running} runs again"), hold)
@@ -477,6 +480,16 @@ mod tests {
         assert_eq!((result.result, result.hold.is_some(), result.switched), (Phase::RolledBack, true, Some(Slot::A)));
         let previous = finished(resolve(Some(&back), Some(&pending(Kind::Previous, "2026.12.1", "2026.12.0", Slot::B)), None, "2026.12.0", false));
         assert_eq!((previous.result, previous.hold), (Phase::RolledBack, None));
+    }
+
+    #[test]
+    fn a_different_or_missing_trial_version_cannot_hold_an_install() {
+        let record = pending(Kind::Install, "2026.12.1", "2026.12.0", Slot::B);
+        for version in ["2026.11.0", ""] {
+            let old = status("A", "A", ("good", "none", "2026.12.0"), ("bad", "trial-failed", version), false);
+            let result = finished(resolve(Some(&old), Some(&record), None, "2026.12.0", false));
+            assert_eq!((result.result, result.hold, result.id.as_deref()), (Phase::Failed, None, Some(record.id.as_str())));
+        }
     }
 
     #[test]

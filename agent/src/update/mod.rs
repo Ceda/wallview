@@ -203,19 +203,32 @@ enum InstallBoot {
     Unknown,
 }
 
+fn valid_boot_id(saved: &str) -> bool {
+    saved.len() == 8 && saved.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn install_boot(saved: &str, current: Option<&str>, following: bool) -> InstallBoot {
     if following {
         return InstallBoot::Current;
     }
     match current {
-        Some(id) if saved.len() == 8 && saved.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+        Some(id) if valid_boot_id(saved) => {
             if saved.eq_ignore_ascii_case(id) { InstallBoot::Current } else { InstallBoot::Other }
         }
         _ => InstallBoot::Unknown,
     }
 }
 
+#[derive(Default)]
+struct Identity {
+    pending_id: String,
+    saved: String,
+    confirmed: bool,
+    retried: bool,
+}
+
 struct Writer {
+    identity: Identity,
     start: Instant,
     grace: Duration,
     next_renewal: Duration,
@@ -225,7 +238,28 @@ struct Writer {
 
 impl Writer {
     fn new(start: Instant, grace: Duration) -> Self {
-        Self { start, grace, next_renewal: Duration::ZERO, polling: false, held: false }
+        Self { identity: Identity::default(), start, grace, next_renewal: Duration::ZERO, polling: false, held: false }
+    }
+
+    fn identify(&mut self, id: &str, saved: &str, current: Option<&str>, following: bool) -> InstallBoot {
+        if self.identity.pending_id != id || self.identity.saved != saved {
+            self.identity = Identity { pending_id: id.into(), saved: saved.into(), ..Identity::default() };
+        }
+        let boot = install_boot(saved, current, following);
+        if boot == InstallBoot::Unknown && self.identity.confirmed {
+            return InstallBoot::Current;
+        }
+        self.identity.confirmed = boot == InstallBoot::Current;
+        boot
+    }
+
+    fn retry_identity(&mut self) -> bool {
+        if self.identity.retried || self.identity.confirmed || !valid_boot_id(&self.identity.saved) {
+            return false;
+        }
+        self.identity.retried = true;
+        self.polling = true;
+        true
     }
 
     fn waiting(&mut self, busy: Option<bool>, now: Instant) -> bool {
@@ -801,14 +835,16 @@ impl Update {
         }
         let pending = owner.cloned().or_else(|| self.retry_record(read_pending));
         let install = pending.as_ref().filter(|record| record.kind == Kind::Install);
-        let boot = install.map(|record| install_boot(&record.boot, clock::boot_id().as_deref(), following));
-        let mut poll = WAIT_INTERVAL;
-        let writing = install.filter(|_| boot != Some(InstallBoot::Other)).is_some_and(|record| {
+        let boot = install.map(|record| {
             let watch = writer.get_or_insert_with(|| {
                 let elapsed = record.requested.filter(|_| record.from == os_release::version_or_unknown()).map(|time| (clock::uptime() as u64).saturating_sub(time));
                 let grace = elapsed.map_or(Duration::ZERO, |secs| START_GRACE.saturating_sub(Duration::from_secs(secs)));
                 Writer::new(Instant::now(), grace)
             });
+            watch.identify(&record.id, &record.boot, clock::boot_id().as_deref(), following)
+        });
+        let mut poll = WAIT_INTERVAL;
+        let writing = writer.as_mut().filter(|_| matches!(boot, Some(InstallBoot::Current | InstallBoot::Unknown))).is_some_and(|watch| {
             let busy = install::rauc_busy();
             if busy == Some(false) && boot == Some(InstallBoot::Current) && install::refusal().is_some() {
                 watch.grace = Duration::ZERO;
@@ -837,6 +873,10 @@ impl Update {
                     self.save_result(outcome.clone(), true, clear);
                     return None;
                 }
+            }
+            if boot == Some(InstallBoot::Unknown) && writer.as_mut().is_some_and(Writer::retry_identity) {
+                self.show(Live::new(Phase::Unknown, install.map_or("", |record| record.version.as_str()), "waiting to confirm the install boot id", None));
+                return Some(START_POLL);
             }
             if let (Some(record), Some(reason)) = (install, refusal) {
                 self.conclude(Finished { id: Some(record.id.clone()), ..refused(&record.version, reason) });
@@ -990,6 +1030,19 @@ mod tests {
         assert_eq!(install_boot("12345678", Some("abcdef01"), false), InstallBoot::Other);
         assert_eq!(install_boot("12345678", None, true), InstallBoot::Current);
         assert_eq!(install_boot("", None, true), InstallBoot::Current);
+    }
+
+    #[test]
+    fn a_matching_boot_survives_a_failed_read_only_for_the_same_record() {
+        let mut writer = Writer::new(Instant::now(), Duration::ZERO);
+        assert_eq!(writer.identify("first", "12345678", Some("12345678"), false), InstallBoot::Current);
+        assert_eq!(writer.identify("first", "12345678", None, false), InstallBoot::Current);
+        assert_eq!(writer.identify("second", "12345678", None, false), InstallBoot::Unknown);
+        assert!(writer.retry_identity());
+        assert!(!writer.retry_identity());
+        assert_eq!(writer.identify("second", "12345678", Some("12345678"), false), InstallBoot::Current);
+        assert_eq!(writer.identify("second", "", Some("12345678"), false), InstallBoot::Unknown);
+        assert!(!writer.retry_identity());
     }
 
     #[test]
