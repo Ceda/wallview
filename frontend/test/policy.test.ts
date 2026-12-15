@@ -18,6 +18,12 @@ const entities = [
   { id: "scene.movie", area: "study", state: "2026-12-02T00:00:00Z" },
   { id: "scene.evening", state: "2026-12-02T00:00:00Z" },
   { id: "script.night", area: "study", state: "off" },
+  { id: "humidifier.room", area: "study", state: "off" },
+  { id: "humidifier.bath", area: "study", state: "on" },
+  { id: "lock.front", state: "locked" },
+  { id: "alarm_control_panel.house", state: "disarmed" },
+  { id: "switch.pump", area: "study", state: "on" },
+  { id: "switch.heater", area: "study", state: "off" },
 ];
 
 const make = (): { hass: HomeAssistant; calls: Call[] } => {
@@ -154,6 +160,32 @@ describe("a hand-built group", () => {
     const group = document.createElement("wallview-group") as Card;
     expect(() => group.setConfig({ type: "custom:wallview-group", entities: ["scene.movie", "script.night"] })).toThrow();
   });
+
+  it("keeps a group of another ordinary on and off domain working", async () => {
+    const { hass, calls } = make();
+    const group = await mount("wallview-group", { entities: ["humidifier.room", "humidifier.bath", "light.lamp"] }, hass);
+    group.onTap({ dataset: { press: "body" } });
+    expect(calls).toEqual([{ domain: "humidifier", service: "turn_off", data: {}, target: { entity_id: ["humidifier.bath"] } }]);
+  });
+
+  it.each([["scene.movie"], ["script.night"], ["lock.front"], ["alarm_control_panel.house"]])("refuses a group that starts with %s", (first) => {
+    const group = document.createElement("wallview-group") as Card;
+    expect(() => group.setConfig({ type: "custom:wallview-group", entities: [first, "light.lamp"] })).toThrow();
+  });
+
+  it("suggests entities that pass its own validation", () => {
+    const { hass } = make();
+    const stub = (hass: HomeAssistant) => (customElements.get("wallview-group") as unknown as { getStubConfig(hass: HomeAssistant): { entities: string[] } }).getStubConfig(hass);
+    const noLights = { ...hass, states: Object.fromEntries(Object.entries(hass.states).filter(([id]) => !id.startsWith("light."))) };
+    const only = { ...hass, states: Object.fromEntries(Object.entries(hass.states).filter(([id]) => id.startsWith("scene.") || id.startsWith("script."))) };
+    const group = document.createElement("wallview-group") as Card;
+    for (const home of [hass, noLights]) {
+      const config = stub(home);
+      expect(config.entities.length).toBeGreaterThan(0);
+      expect(() => group.setConfig({ type: "custom:wallview-group", ...config })).not.toThrow();
+    }
+    expect(stub(only).entities).toEqual([]);
+  });
 });
 
 describe("the group list", () => {
@@ -163,5 +195,168 @@ describe("the group list", () => {
     list.onPress("row:scene.movie");
     list.onPress("row:cover.garage");
     expect(calls).toEqual([]);
+  });
+
+  type List = Card & { onPress(action: string): void };
+  const control = (list: Card, prefix: string) => (list.shadowRoot!.querySelector(`[data-press^="${prefix}"]`) as HTMLElement).dataset.press!;
+
+  it("toggles a light row from its rendered control", async () => {
+    const { hass, calls } = make();
+    const list = (await mount("wallview-list-impl", { entity: "", entities: ["light.lamp", "light.desk"] }, hass)) as List;
+    list.onPress(control(list, "row:light.desk"));
+    expect(calls).toEqual([{ domain: "light", service: "turn_on", data: {}, target: { entity_id: "light.desk" } }]);
+  });
+
+  it("opens the details of a blind from its rendered row", async () => {
+    const { hass } = make();
+    const list = (await mount("wallview-list-impl", { entity: "", entities: ["cover.blinds", "cover.shutter"] }, hass)) as List;
+    const opened: unknown[] = [];
+    list.addEventListener("wallview-details", (event) => opened.push((event as CustomEvent).detail.config.entity));
+    list.onPress(control(list, "row:cover.blinds"));
+    expect(opened).toEqual(["cover.blinds"]);
+  });
+
+  it("opens the details of the entity after more", async () => {
+    const { hass } = make();
+    const list = (await mount("wallview-list-impl", { entity: "", entities: ["light.lamp"] }, { ...hass, states: { ...hass.states, "light.lamp": { ...hass.states["light.lamp"], attributes: { supported_color_modes: ["color_temp"] } } } })) as List;
+    const opened: unknown[] = [];
+    list.addEventListener("wallview-details", (event) => opened.push((event as CustomEvent).detail.config.entity));
+    list.onPress(control(list, "more:"));
+    expect(opened).toEqual(["light.lamp"]);
+  });
+
+  it("turns off a switch group with the switch service", async () => {
+    const { hass, calls } = make();
+    const list = (await mount("wallview-list-impl", { entity: "", entities: ["switch.pump", "switch.heater"] }, hass)) as List;
+    list.onPress(control(list, "all-off"));
+    expect(calls).toEqual([{ domain: "switch", service: "turn_off", data: {}, target: { entity_id: ["switch.pump"] } }]);
+  });
+});
+
+describe("a held tile never leaves its fill behind", () => {
+  const filled = (tile: Card) => tileOf(tile).hasAttribute("data-holding");
+
+  it("clears it after an early lift, a swipe and a second finger", async () => {
+    const { hass, calls } = make();
+    const tile = await mount("wallview-tile", { entity: "scene.movie", hold: true }, hass);
+    const node = tileOf(tile);
+    node.dispatchEvent(pointer("pointerdown"));
+    expect(filled(tile)).toBe(true);
+    vi.advanceTimersByTime(200);
+    node.dispatchEvent(pointer("pointerup"));
+    expect(filled(tile)).toBe(false);
+    node.dispatchEvent(pointer("pointerdown"));
+    document.dispatchEvent(pointer("pointermove", { clientX: 80, clientY: 20 }));
+    expect(filled(tile)).toBe(false);
+    node.dispatchEvent(pointer("pointerup", { clientX: 80 }));
+    node.dispatchEvent(pointer("pointerdown"));
+    expect(filled(tile)).toBe(true);
+    document.body.dispatchEvent(pointer("pointerdown", { pointerId: 2, isPrimary: false }));
+    expect(filled(tile)).toBe(false);
+    vi.advanceTimersByTime(3000);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("a held tile reads the state at the finger down", () => {
+  it("does not run a scene that another client ran during the hold", async () => {
+    const { hass, calls } = make();
+    const tile = await mount("wallview-tile", { entity: "scene.movie", hold: true }, hass);
+    tileOf(tile).dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(500);
+    tile.hass = { ...hass, states: { ...hass.states, "scene.movie": { ...hass.states["scene.movie"], state: "2026-12-02T00:00:09Z" } } };
+    await tile.updateComplete;
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("a late reply of an earlier run", () => {
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  const deferred = (hass: HomeAssistant) => {
+    const replies: { resolve(): void; reject(): void }[] = [];
+    hass.callService = (async () => new Promise<void>((resolve, reject) => replies.push({ resolve, reject }))) as HomeAssistant["callService"];
+    return replies;
+  };
+
+  const tap = (node: HTMLElement) => {
+    node.dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(50);
+    node.dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(60);
+  };
+
+  it.each([["resolve"], ["reject"]] as const)("does not clear the timer of the next run on a tile (%s)", async (how) => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const tile = await mount("wallview-tile", { entity: "scene.movie" }, hass);
+    tap(tileOf(tile));
+    vi.advanceTimersByTime(5000);
+    vi.advanceTimersByTime(4100);
+    tap(tileOf(tile));
+    expect(replies.length).toBe(2);
+    replies[0][how]();
+    await flush();
+    await tile.updateComplete;
+    const text = () => tile.shadowRoot!.textContent!;
+    expect(text()).not.toContain("Done");
+    expect(text()).not.toContain("Not responding");
+    replies[1].resolve();
+    await flush();
+    await tile.updateComplete;
+    expect(text()).toContain("Done");
+  });
+
+  it("does not show the result for another entity after a retarget", async () => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const tile = await mount("wallview-tile", { entity: "scene.movie" }, hass);
+    tap(tileOf(tile));
+    tile.setConfig({ type: "custom:wallview-tile", entity: "scene.evening" });
+    await tile.updateComplete;
+    replies[0].resolve();
+    await flush();
+    await tile.updateComplete;
+    expect(tile.shadowRoot!.textContent).not.toContain("Done");
+  });
+
+  it("keeps one hint timer however often a hold is released early", async () => {
+    const { hass } = make();
+    const tile = await mount("wallview-tile", { entity: "scene.movie", hold: true }, hass);
+    const node = tileOf(tile);
+    const early = () => {
+      node.dispatchEvent(pointer("pointerdown"));
+      vi.advanceTimersByTime(100);
+      node.dispatchEvent(pointer("pointerup"));
+    };
+    early();
+    const once = vi.getTimerCount();
+    early();
+    early();
+    expect(vi.getTimerCount()).toBe(once);
+  });
+
+  it.each([["resolve"], ["reject"]] as const)("does not clear the timer of the next run on Home (%s)", async (how) => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const home = await mount("wallview-home", { scenes: ["scene.evening", "scene.movie"] }, hass);
+    const scene = () => home.shadowRoot!.querySelector<HTMLElement>('[data-press="scene:scene.evening"]')!;
+    tap(scene());
+    vi.advanceTimersByTime(5000);
+    vi.advanceTimersByTime(4100);
+    tap(scene());
+    expect(replies.length).toBe(2);
+    replies[0][how]();
+    await flush();
+    await home.updateComplete;
+    expect(scene().classList.contains("done")).toBe(false);
+    expect(scene().classList.contains("failed")).toBe(false);
+    replies[1].resolve();
+    await flush();
+    await home.updateComplete;
+    expect(scene().classList.contains("done")).toBe(true);
   });
 });

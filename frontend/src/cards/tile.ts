@@ -18,7 +18,7 @@ export interface TileConfig extends CardConfig {
 
 export type TileKind = "toggle" | "blinds" | "door" | "media" | "climate" | "lock" | "run" | "details" | "readonly";
 
-export const TOGGLE = new Set(["light", "switch", "fan", "input_boolean"]);
+const TOGGLE = new Set(["light", "switch", "fan", "input_boolean"]);
 const OFF_STATES = new Set(["off", "closed", "idle", "standby", "paused", "unavailable", "unknown"]);
 const MEDIA_TURN_ON = 128;
 const MEDIA_PAUSE = 1;
@@ -92,13 +92,14 @@ const domainIcon = (hass: HomeAssistant, stateObj: HassEntity, state: string): I
 
 export class WallViewTile extends WallViewCard<TileConfig> {
   static styles = [tokens, tileStyles, holdBar];
-  private doneUntil = 0;
-  private hintUntil = 0;
-  private running = 0;
-  private hold = new HoldController(this, {
-    claim: (target) => this.holdClaim(target),
-    done: () => this.run(),
-    released: () => this.showHint(),
+  #doneUntil = 0;
+  #hintUntil = 0;
+  #hintTimer = 0;
+  #running = 0;
+  #hold = new HoldController(this, {
+    claim: (target) => this.#holdClaim(target),
+    done: () => this.#run(),
+    released: () => this.#showHint(),
   });
 
   static getStubConfig(hass: HomeAssistant): TileConfig {
@@ -107,7 +108,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   static getConfigForm() {
-    return { schema: [{ name: "entity", required: true, selector: { entity: {} } }, { name: "name", selector: { text: {} } }] };
+    return { schema: [{ name: "entity", required: true, selector: { entity: {} } }, { name: "name", selector: { text: {} } }, { name: "hold", selector: { boolean: {} } }] };
   }
 
   entities(): readonly string[] {
@@ -116,17 +117,29 @@ export class WallViewTile extends WallViewCard<TileConfig> {
 
   connectedCallback(): void {
     super.connectedCallback();
-    this.hold.attach();
+    this.#hold.attach();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    this.hold.detach();
+    this.#hold.detach();
+    this.#forget();
+  }
+
+  setConfig(config: TileConfig): void {
+    if (this.config && this.config.entity !== config.entity) this.#forget();
+    super.setConfig(config);
+  }
+
+  #forget(): void {
+    window.clearTimeout(this.#running);
+    window.clearTimeout(this.#hintTimer);
+    this.#running = this.#doneUntil = this.#hintUntil = this.failedUntil = 0;
   }
 
   setActive(active: boolean): void {
     super.setActive(active);
-    if (!active) this.hold.cancel();
+    if (!active) this.#hold.cancel();
   }
 
   protected validate(config: TileConfig): void {
@@ -180,7 +193,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
         return;
       }
       case "run":
-        if (!this.config.hold) this.run();
+        if (!this.config.hold) this.#run();
         return;
       case "readonly":
         return;
@@ -189,48 +202,46 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     }
   }
 
-  private get holds(): boolean {
+  get #holds(): boolean {
     return !!this.config.hold && !!this.stateObj && tileKind(this.stateObj) === "run";
   }
 
-  private holdClaim(target: HTMLElement): HoldClaim | undefined {
+  #holdClaim(target: HTMLElement): HoldClaim | undefined {
     const stateObj = this.stateObj;
-    if (!this.holds || !stateObj || this.disconnected || this.running || stateObj.state === "unavailable" || !target.dataset.hold) return undefined;
-    return { key: stateObj.entity_id, action: stateObj.entity_id, ms: SCENE_HOLD_MS };
+    if (!this.#holds || !stateObj || this.disconnected || this.#running || stateObj.state === "unavailable" || !target.dataset.hold) return undefined;
+    return { key: `${stateObj.entity_id}|${stateObj.state}`, action: stateObj.entity_id, ms: SCENE_HOLD_MS };
   }
 
-  private showHint(): void {
-    this.hintUntil = Date.now() + DONE_SHOWN_MS;
-    window.setTimeout(() => this.requestUpdate(), DONE_SHOWN_MS);
+  #showHint(): void {
+    this.#hintUntil = Date.now() + DONE_SHOWN_MS;
+    window.clearTimeout(this.#hintTimer);
+    this.#hintTimer = window.setTimeout(() => this.requestUpdate(), DONE_SHOWN_MS);
     this.requestUpdate();
   }
 
-  private run(): void {
+  #run(): void {
     const hass = this.hass;
     const stateObj = this.stateObj;
-    if (!hass || !stateObj || this.disconnected || this.running) return;
+    if (!hass || !stateObj || this.disconnected || this.#running) return;
     const id = stateObj.entity_id;
     const domain = domainOf(id);
-    const fail = () => {
-      window.clearTimeout(this.running);
-      this.running = 0;
-      this.failedUntil = Date.now() + 4000;
-      window.setTimeout(() => this.requestUpdate(), 4000);
+    const finish = (ok: boolean) => {
+      if (this.#running !== timer) return;
+      window.clearTimeout(timer);
+      this.#running = 0;
+      const ms = ok ? DONE_SHOWN_MS : 4000;
+      if (ok) this.#doneUntil = Date.now() + ms;
+      else this.failedUntil = Date.now() + ms;
+      window.setTimeout(() => this.requestUpdate(), ms);
       this.requestUpdate();
     };
-    this.running = window.setTimeout(fail, 5000);
+    const timer = window.setTimeout(() => finish(false), 5000);
+    this.#running = timer;
     this.requestUpdate();
     hass
       .callService(domain, domain === "button" ? "press" : "turn_on", {}, { entity_id: id })
-      .then(() => {
-        if (!this.running) return;
-        window.clearTimeout(this.running);
-        this.running = 0;
-        this.doneUntil = Date.now() + DONE_SHOWN_MS;
-        window.setTimeout(() => this.requestUpdate(), DONE_SHOWN_MS);
-        this.requestUpdate();
-      })
-      .catch(fail);
+      .then(() => finish(true))
+      .catch(() => finish(false));
   }
 
   private value(hass: HomeAssistant, stateObj: HassEntity, kind: TileKind, state: string): TemplateResult {
@@ -239,9 +250,9 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     if (this.failed) return html`<div class="val warn">${icon("alert", 18)}${t(lang, "not_responding")}</div>`;
     const pending = this.pending ? " pending" : "";
     if (kind === "run") {
-      if (Date.now() < this.doneUntil) return html`<div class="val txt" style="color: var(--wv-success)">${t(lang, "done")}</div>`;
-      if (Date.now() < this.hintUntil) return html`<div class="val txt">${t(lang, "hold")}</div>`;
-      return html`<div class="val txt${this.running ? " pending" : ""}">&nbsp;</div>`;
+      if (Date.now() < this.#doneUntil) return html`<div class="val txt" style="color: var(--wv-success)">${t(lang, "done")}</div>`;
+      if (Date.now() < this.#hintUntil) return html`<div class="val txt">${t(lang, "hold")}</div>`;
+      return html`<div class="val txt${this.#running ? " pending" : ""}">&nbsp;</div>`;
     }
     if (kind === "blinds" && typeof stateObj.attributes.current_position === "number") return html`<div class="val${pending}">${percent(hass, stateObj.attributes.current_position)}</div>`;
     if (kind === "climate" && typeof stateObj.attributes.current_temperature === "number") return html`<div class="val">${degrees(hass, stateObj.attributes.current_temperature, 1)}</div>`;
@@ -262,7 +273,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   private tone(stateObj: HassEntity, kind: TileKind, state: string): string {
     if (state === "unavailable") return "unavailable";
     if (kind === "readonly") return "flat";
-    if (kind === "run" && Date.now() < this.doneUntil) return "ok";
+    if (kind === "run" && Date.now() < this.#doneUntil) return "ok";
     const domain = domainOf(stateObj.entity_id);
     if (kind === "climate") {
       const action = stateObj.attributes.hvac_action;
@@ -297,7 +308,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   updated(): void {
-    this.hold.verify();
+    this.#hold.verify();
     this.toggleAttribute("compact", this.compact);
   }
 
@@ -315,7 +326,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     const dormant = kind === "media" && stateObj.state === "off" && !(Number(stateObj.attributes.supported_features ?? 0) & MEDIA_TURN_ON);
     const glyph = userIcon
       ? html`<ha-icon .icon=${userIcon} style="--mdc-icon-size: 22px; width: 22px; height: 22px; display: block"></ha-icon>`
-      : icon(kind === "run" && Date.now() < this.doneUntil ? "check" : dormant ? "tv" : domainIcon(hass, stateObj, state));
+      : icon(kind === "run" && Date.now() < this.#doneUntil ? "check" : dormant ? "tv" : domainIcon(hass, stateObj, state));
     const body = kind === "readonly" || stateObj.state === "unavailable" ? nothing : this.compact && kind === "blinds" ? "more" : "body";
     const more = !this.compact && !dormant && (kind === "toggle" || kind === "media") && hasDetails(stateObj) && stateObj.state !== "unavailable";
     const media = kind === "media" && stateObj.state !== "off" && state !== "off" && !!stateObj.attributes.media_title;
@@ -323,7 +334,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     const lines = media
       ? html`<div class="l2${this.pending ? " pending" : ""}">${String(stateObj.attributes.media_title ?? "")}</div><div class="l3${this.pending ? " pending" : ""}">${String(stateObj.attributes.media_artist ?? "")}</div>`
       : this.value(hass, stateObj, kind, state);
-    const held = this.holds && stateObj.state !== "unavailable" ? stateObj.entity_id : nothing;
+    const held = this.#holds && stateObj.state !== "unavailable" ? stateObj.entity_id : nothing;
     const bar = held === nothing ? nothing : html`<i class="hbar"></i>`;
     if (this.compact) {
       return html`<div class="tile compact ${this.tone(stateObj, kind, state)}" data-press=${body} data-hold=${held} ?data-long=${more || kind === "blinds"}>

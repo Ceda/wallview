@@ -307,26 +307,19 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   private runScene(id: string): void {
     const hass = this.hass;
     if (!hass || this.disconnected || this.running.has(id) || hass.states[id]?.state === "unavailable") return;
-    const timer = window.setTimeout(() => {
+    const end = (map: Map<string, number>, ms: number) => {
+      if (this.running.get(id) !== timer) return;
+      window.clearTimeout(timer);
       this.running.delete(id);
-      this.flash(this.failedScene, id, 4000);
-    }, 5000);
+      this.flash(map, id, ms);
+    };
+    const timer = window.setTimeout(() => end(this.failedScene, 4000), 5000);
     this.running.set(id, timer);
     this.requestUpdate();
     hass
       .callService(domainOf(id), "turn_on", {}, { entity_id: id })
-      .then(() => {
-        if (!this.running.has(id)) return;
-        window.clearTimeout(this.running.get(id));
-        this.running.delete(id);
-        this.flash(this.done, id, DONE_MS);
-      })
-      .catch(() => {
-        if (!this.running.has(id)) return;
-        window.clearTimeout(this.running.get(id));
-        this.running.delete(id);
-        this.flash(this.failedScene, id, 4000);
-      });
+      .then(() => end(this.done, DONE_MS))
+      .catch(() => end(this.failedScene, 4000));
   }
 
   private flash(map: Map<string, number>, id: string, ms: number): void {
