@@ -179,7 +179,7 @@ mod tests {
             for situation in [Situation::default(), Situation { signed_out_help: true, ..Situation::default() }] {
                 for time in [time(), None] {
                     for dark_room in [false, true] {
-                        for style in [ClockStyle::Digits, ClockStyle::Analog] {
+                        for style in ClockStyle::ALL {
                             let expected = surface(screen, &situation, time, dark_room, style);
                             assert_eq!(
                                 plan(screen, &situation, time, dark_room, style, false),

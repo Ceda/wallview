@@ -97,15 +97,17 @@ pub enum ClockStyle {
     #[default]
     Digits,
     Analog,
+    Beam,
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 2] = [ClockStyle::Digits, ClockStyle::Analog];
+    pub const ALL: [ClockStyle; 3] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam];
 
     pub fn label(self) -> &'static str {
         match self {
             ClockStyle::Digits => "Digits",
             ClockStyle::Analog => "Analog",
+            ClockStyle::Beam => "Beam",
         }
     }
 
@@ -117,6 +119,7 @@ impl ClockStyle {
         match self {
             ClockStyle::Digits => "digits",
             ClockStyle::Analog => "analog",
+            ClockStyle::Beam => "beam",
         }
     }
 
@@ -962,6 +965,8 @@ mod tests {
         for style in ClockStyle::ALL {
             assert_eq!(ClockStyle::from_label(style.label()), Some(style));
             assert_eq!(ClockStyle::from_key(style.key()), Some(style));
+            let settings = Settings::default().with(Change::Style(style));
+            assert_eq!(Settings::parse(&settings.render()), (settings, Vec::new()));
         }
         assert_eq!(ClockStyle::from_label("digits"), None);
         assert_eq!(ClockStyle::from_label("Roman"), None);

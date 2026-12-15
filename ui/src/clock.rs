@@ -2,10 +2,18 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tiny_skia::Pixmap;
+use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
-pub use crate::analog::Sweeper;
-use crate::screens::LocalTime;
+mod beam;
+mod steps;
+
+pub use steps::Sweeper;
+
+use crate::analog;
+use crate::paint::{rgb, Canvas};
+use crate::screens::{pixel_shift, LocalTime, View};
+use crate::text::Style;
+use crate::{svgpath, voice_screen};
 
 pub const ANALOG_STEP: Duration = Duration::from_millis(50);
 
@@ -14,15 +22,17 @@ pub enum ClockStyle {
     #[default]
     Digits,
     Analog,
+    Beam,
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 2] = [ClockStyle::Digits, ClockStyle::Analog];
+    pub const ALL: [ClockStyle; 3] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam];
 
     pub fn key(self) -> &'static str {
         match self {
             ClockStyle::Digits => "digits",
             ClockStyle::Analog => "analog",
+            ClockStyle::Beam => "beam",
         }
     }
 
@@ -32,6 +42,8 @@ impl ClockStyle {
             (Self::Digits, true) => "night clock",
             (Self::Analog, false) => "analog clock",
             (Self::Analog, true) => "night analog clock",
+            (Self::Beam, false) => "beam clock",
+            (Self::Beam, true) => "night beam clock",
         }
     }
 
@@ -41,7 +53,8 @@ impl ClockStyle {
 
     pub fn start(self, base: Pixmap, time: LocalTime, minute: u64, second: f32) -> Sweeper {
         match self {
-            Self::Analog => Sweeper::new(base, time, minute, second),
+            Self::Analog => Sweeper::Analog(analog::Sweeper::new(base, time, minute, second)),
+            Self::Beam => Sweeper::stepped(self, base, time, minute, second),
             Self::Digits => unreachable!("a stationary face has no timer"),
         }
     }
@@ -49,13 +62,55 @@ impl ClockStyle {
     pub fn next_step(self, now: Instant, previous: Option<Instant>) -> Instant {
         match self {
             Self::Analog => next_sweep(now, previous),
+            Self::Beam => aligned(beam::STEP_MS),
             Self::Digits => unreachable!("a stationary face has no timer"),
         }
     }
 
     pub fn sweeps(self, night: bool) -> bool {
-        self == ClockStyle::Analog && !night
+        !night && matches!(self, Self::Analog | Self::Beam)
     }
+}
+
+pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool) {
+    let Some(time) = view.time else {
+        return;
+    };
+    let (x, y) = pixel_shift(time);
+    canvas.shift(x, y);
+    let centre = (240 + x, 240 + y);
+    match style {
+        ClockStyle::Beam => beam::dial(canvas, time, centre, night),
+        _ => unreachable!("the face has its own drawing function"),
+    }
+    canvas.shift(0, 0);
+    voice_screen::badge_over_clock(canvas, view.overlay, night);
+    if let Some(second) = time.second.filter(|_| style.sweeps(night)) {
+        steps::initial(style, &mut canvas.pixmap, centre, second as f32);
+    }
+}
+
+type Centre = (i32, i32);
+
+fn solid(color: u32) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color(rgb(color));
+    paint
+}
+
+fn label(canvas: &mut Canvas, text: &str, style: &Style, x: f32, y: f32, color: u32) {
+    if let Some(ink) = canvas.fonts.ink_box(text, style) {
+        canvas.pixel_text(text, style, x - ink.left - ink.width() / 2.0, y - ink.top - ink.height() / 2.0, rgb(color));
+    }
+}
+
+fn hand(pixmap: &mut Pixmap, centre: Centre, degrees: f32, data: &str, color: u32, edge: Option<(u32, f32)>) {
+    let path = svgpath::parse(data).expect("a clock hand");
+    let transform = Transform::from_translate(centre.0 as f32, centre.1 as f32).pre_rotate(degrees);
+    if let Some((outline, width)) = edge {
+        pixmap.stroke_path(&path, &solid(outline), &Stroke { width, ..Stroke::default() }, transform, None);
+    }
+    pixmap.fill_path(&path, &solid(color), FillRule::Winding, transform, None);
 }
 
 fn next_sweep(now: Instant, previous: Option<Instant>) -> Instant {
@@ -107,10 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_analog_day_clock_moves_between_minutes() {
+    fn motion_is_day_only() {
         assert!(ClockStyle::Analog.sweeps(false));
         assert!(!ClockStyle::Analog.sweeps(true));
         assert!(!ClockStyle::Digits.sweeps(false));
         assert!(!ClockStyle::Digits.sweeps(true));
+        assert!(ClockStyle::Beam.sweeps(false));
+        assert!(ClockStyle::ALL.iter().all(|style| !style.sweeps(true)));
     }
 }

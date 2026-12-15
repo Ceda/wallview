@@ -2,9 +2,9 @@ mod analog;
 #[cfg(target_os = "linux")]
 mod centre;
 mod clock;
-mod damage;
 mod control;
 mod control_view;
+mod damage;
 mod facts;
 #[cfg(any(target_os = "linux", test))]
 mod fade;
@@ -385,6 +385,16 @@ fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
         ),
     ];
     fixtures.extend(analog_fixtures(&facts));
+    let clock = |name, style, night, hour, minute, second| {
+        let time = Some(LocalTime { hour, minute, second: Some(second), weekday: 2, day: 30, month: 11 });
+        (name, Kind::Clock { night, style }, facts.clone(), time)
+    };
+    fixtures.extend([
+        clock("screensaver-beam", ClockStyle::Beam, false, 10, 8, 22),
+        clock("screensaver-beam-night", ClockStyle::Beam, true, 10, 8, 22),
+        clock("screensaver-beam-midnight", ClockStyle::Beam, false, 0, 0, 0),
+        clock("screensaver-beam-overlap", ClockStyle::Beam, false, 3, 16, 8),
+    ]);
     fixtures
 }
 
@@ -534,6 +544,10 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         }
         match surface {
             Surface::Frame(kind) => {
+                let time = match kind {
+                    Kind::Clock { style: ClockStyle::Beam, night: false } => time.map(|t| LocalTime { second: Some(0), ..t }),
+                    _ => time,
+                };
                 let view = View { kind, facts: current, strings: current.language(language).strings(), time, overlay: &Overlay::NONE };
                 save(&draw(&fonts, &view).0, png)?;
             }
