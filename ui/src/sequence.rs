@@ -253,10 +253,15 @@ fn dashboard(fonts: &Fonts) -> Vec<u8> {
 }
 
 fn clock_picture(fonts: &Fonts) -> Vec<u8> {
-    let time = Some(LocalTime { hour: 14, minute: 27, weekday: 0, day: 1, month: 11 });
+    let time = Some(LocalTime { hour: 14, minute: 27, second: None, weekday: 0, day: 1, month: 11 });
     let facts = crate::sample();
-    let view =
-        View { kind: Kind::Clock { night: false }, facts: &facts, strings: Language::ENGLISH.strings(), time, overlay: &Overlay::NONE };
+    let view = View {
+        kind: Kind::Clock { night: false, style: crate::clock::ClockStyle::Digits },
+        facts: &facts,
+        strings: Language::ENGLISH.strings(),
+        time,
+        overlay: &Overlay::NONE,
+    };
     let pixmap = crate::draw(fonts, &view).0;
     let mut bytes = vec![0; BUFFER_BYTES];
     for (target, source) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
