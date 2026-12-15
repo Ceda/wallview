@@ -318,14 +318,17 @@ def exception_rows(run, low, high):
             row["longest_wait"] = max(row["longest_wait"], wait)
         row["refetched"] += handler["refetched"]
         row["again"] += bool(handler["again"])
-        row["exposure"] += handler["exposure"]
+        if None in (row["exposure"], handler["exposure"]):
+            row["exposure"] = None
+        else:
+            row["exposure"] += handler["exposure"]
         row["to"][handler["to"]] += 1
         if handler["behind"]:
             chains[f"{handler['exc']} behind {handler['behind']['exc']}"] += 1
         if handler["outer"]:
             nested[f"{handler['exc']} in {handler['outer']['exc']}"] += 1
     for row in kinds.values():
-        row.update({key: round(value, 2) for key, value in row.items() if key != "to"})
+        row.update({key: round(value, 2) for key, value in row.items() if key != "to" and value is not None})
     return {"exceptions": kinds, "chains": chains, "nested": nested,
             "exception_cycles": round(sum(row[part] for row in kinds.values()
                                           for part in ("entry", "body", "return")), 2)}
@@ -845,7 +848,8 @@ def summary(records):
         "exception_cycles": both([record["exception_cycles"] for record in whole]),
         "exceptions": {exc: summed([r["exceptions"].get(exc, {}) for r in whole],
                                    lambda row: {key: row[key] for key in ("n", "entry", "body", "return", "wait",
-                                                                          "refetched", "again", "exposure") if row})
+                                                                          "refetched", "again", "exposure")
+                                                  if row.get(key) is not None})
                        for exc in kinds},
         "returns_to": {exc: summed([r["exceptions"].get(exc, {}) for r in whole], lambda row: row.get("to", {}))
                        for exc in kinds},

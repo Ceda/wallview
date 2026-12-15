@@ -151,6 +151,31 @@ class Judging(unittest.TestCase):
                                          f"vendor has not"])
 
 
+class ExceptionRows(unittest.TestCase):
+    @staticmethod
+    def handler(begin, exposure):
+        return {"exc": 19, "begin": begin, "end": begin + 300, "resumed": begin + 340, "entry": 3, "arrival": None,
+                "refetched": 0, "again": False, "exposure": exposure, "to": "rom", "behind": None, "outer": None}
+
+    def rows(self, *exposures):
+        run = {"cycle_ps": 10, "log": {"handlers": [self.handler(1000 * k, e) for k, e in enumerate(exposures)]}}
+        return hostsweep.exception_rows(run, 0, 10 ** 6)["exceptions"]["19"]
+
+    def test_the_exposures_of_the_word_model_are_summed(self):
+        self.assertEqual(self.rows(2, 3)["exposure"], 5)
+
+    def test_a_model_without_an_exposure_gives_none_and_the_summary_leaves_it_out(self):
+        row = self.rows(None, None)
+        self.assertIsNone(row["exposure"])
+        self.assertEqual(row["n"], 2)
+        self.assertIsNone(self.rows(2, None)["exposure"])
+        kind = {key: value for key, value in record(0)["exceptions"]["20"].items()}
+        kind["exposure"] = None
+        totals = hostsweep.summary([record(0, exceptions={"20": kind}), record(1, exceptions={"20": kind})])
+        self.assertNotIn("exposure", totals["exceptions"]["20"])
+        self.assertEqual(totals["exceptions"]["20"]["n"], 6)
+
+
 class Points(unittest.TestCase):
     CALL = {"from": 1000, "to": 5000, "starts": [1000, 1200, 1400, 1600, 1900, 2100, 2300],
             "ends": [1190, 1390, 1590, 1790, 2090, 2290, 2490], "cb": [1200, 1400, 1600, 1800, 2100, 2300, 2500],
