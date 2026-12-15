@@ -539,21 +539,20 @@ settle
 expect_no_call "wallview-boot reboot" 930
 teardown
 
-setup "failed storage is a display reboot reason from 10 min"
+setup "failed storage is reported without a reboot"
 wifi_ok
 rm "$ROOT/run/wallview/storage-ready"
 echo read > "$ROOT/run/wallview/storage-failed"
 : > "$ROOT/proc/mounts"
 at 100
 at 599
-grep -q "storage failed" "$ROOT/run/wallview/health.log" && fail "storage reason before 10 min"
+logged "storage failed (read), running degraded" || fail "missing storage warning"
 at 600
 at 899
 expect_no_call "wallview-boot reboot" 899
 at 900
 settle
-expect_call "wallview-boot reboot --health 1 --reset-tries storage failed (read)" 900
-expect_call "wallview-boot confirm" 900
+expect_no_call "wallview-boot reboot" 900
 teardown
 
 setup "missing storage flags alone are not a reboot reason (rcK removes them at shutdown)"
@@ -736,6 +735,18 @@ alive_at 300
 expect_no_call "userspace-up" 300
 expect_no_call "mark-good" 300
 expect_no_call "wallview-boot confirm" 300
+teardown
+
+setup "A/B trial with a storage failure cannot mark good"
+ab_slot trial 0
+trial_ready
+start_guard
+alive_at 90
+echo fsck > "$ROOT/run/wallview/storage-failed"
+alive_at 150
+alive_at 240
+expect_no_call "wallview-state mark-good" 240
+logged "storage unavailable" || fail "trial ignored storage failure"
 teardown
 
 setup "A/B trial: mark-good after 60 s of health, then SIGUSR1 to the guard"

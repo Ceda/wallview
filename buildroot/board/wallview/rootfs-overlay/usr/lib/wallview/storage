@@ -1,0 +1,75 @@
+partition_device() {
+	local entry name parent found
+	found=
+	for entry in "$SYS_CLASS"/mmcblk*p*; do
+		[ -f "$entry/partition" ] || continue
+		[ -r "$entry/uevent" ] || return 1
+		grep -qx "PARTNAME=$1" "$entry/uevent" || continue
+		[ -z "$found" ] || return 1
+		name=${entry##*/}
+		parent=${name%p*}
+		grep -qx "DEVNAME=$name" "$entry/uevent" || return 1
+		[ "$(cat "$SYS_CLASS/$parent/device/type")" = MMC ] || return 1
+		[ "$(cat "$entry/start")" = "$2" ] && [ "$(cat "$entry/size")" = "$3" ] || return 1
+		found=/dev/$name
+	done
+	[ -n "$found" ] || return 1
+	echo "$found"
+}
+
+probe_hex() {
+	local text
+	text=$(od -An -v -tx1 -j "$2" -N "$3" "$1" 2>/dev/null) || return 1
+	text=$(printf '%s' "$text" | tr -d ' \n') || return 1
+	[ "${#text}" = $(($3 * 2)) ] || return 1
+	case $text in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	PROBED=$text
+}
+
+little_endian() {
+	local rest b0 b1 b2 b3
+	b0=${1%??????}
+	rest=${1#??}
+	b1=${rest%????}
+	rest=${rest#??}
+	b2=${rest%??}
+	b3=${rest#??}
+	VALUE=$((0x$b3$b2$b1$b0))
+}
+
+identify_volume() {
+	local copy magic label blocks block_size
+	copy=$RUN/$LABEL-superblock
+	rm -f "$copy"
+	timeout 10 dd if="$1" of="$copy" bs=1024 skip=1 count=1 2>/dev/null || return 2
+	[ "$(wc -c < "$copy" 2>/dev/null)" -eq 1024 ] || return 2
+	probe_hex "$copy" 56 2 || return 2
+	magic=$PROBED
+	[ "$magic" = 53ef ] || { rm -f "$copy"; return 1; }
+	probe_hex "$copy" 120 16 || return 2
+	label=$PROBED
+	while [ "${label%00}" != "$label" ]; do
+		label=${label%00}
+	done
+	probe_hex "$copy" 4 4 || return 2
+	little_endian "$PROBED"
+	blocks=$VALUE
+	probe_hex "$copy" 24 4 || return 2
+	little_endian "$PROBED"
+	probe_hex "$copy" 96 1 || return 2
+	[ $((0x$PROBED & 64)) -ne 0 ] || return 3
+	probe_hex "$copy" 336 4 || return 2
+	[ "$PROBED" = 00000000 ] || return 3
+	probe_hex "$copy" 90 2 || return 2
+	[ "$PROBED" = 0000 ] || return 3
+	rm -f "$copy"
+	case $VALUE in
+	0) [ "$LABEL" = wallview-data ] || return 3; block_size=1024 ;;
+	2) block_size=4096 ;;
+	*) return 3 ;;
+	esac
+	[ "$label" = "$LABEL_HEX" ] || return 3
+	[ "$blocks" -gt 0 ] && [ "$blocks" -eq $(($2 / block_size)) ] || return 3
+}
