@@ -370,6 +370,7 @@ pub fn bench(fonts: &Path) -> Result<(), String> {
     report("every frame", &all);
     clock_bench(&fonts, ClockStyle::Analog, 1200);
     clock_bench(&fonts, ClockStyle::Beam, 750);
+    clock_bench(&fonts, ClockStyle::Split, 0);
     Ok(())
 }
 

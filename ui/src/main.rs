@@ -394,6 +394,11 @@ fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
         clock("screensaver-beam-night", ClockStyle::Beam, true, 10, 8, 22),
         clock("screensaver-beam-midnight", ClockStyle::Beam, false, 0, 0, 0),
         clock("screensaver-beam-overlap", ClockStyle::Beam, false, 3, 16, 8),
+        clock("screensaver-split", ClockStyle::Split, false, 20, 48, 36),
+        clock("screensaver-split-night", ClockStyle::Split, true, 20, 48, 36),
+        clock("screensaver-split-narrow", ClockStyle::Split, false, 11, 11, 0),
+        clock("screensaver-split-midnight", ClockStyle::Split, false, 0, 0, 0),
+        clock("screensaver-split-morning", ClockStyle::Split, false, 7, 5, 0),
     ]);
     fixtures
 }
@@ -448,6 +453,18 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
             }
             if !LONG_VALUE_FIXTURES.contains(&name) {
                 problems.extend(shortened.into_iter().map(|text| at(text, "shortened")));
+            }
+        }
+        for style in [ClockStyle::Split] {
+            for (hour, minute, night) in [(0, 0, false), (11, 11, false), (12, 0, true), (20, 48, false)] {
+                let time = Some(LocalTime { hour, minute, second: Some(37), weekday: 2, day: 30, month: 11 });
+                let kind = Kind::Clock { night, style };
+                let view = View { kind, facts: &sample(), strings: language.strings(), time, overlay: &Overlay::NONE };
+                let mut canvas = Canvas::new(&fonts, screens::background());
+                clock::draw(&mut canvas, &view, style, night, true);
+                let name = format!("screensaver-{}-12h-{hour:02}{minute:02}", style.key());
+                save(&canvas.pixmap, &directory.join(format!("{name}.png")))?;
+                problems.extend(canvas.clipped.into_iter().map(|text| format!("{}/{name}: clipped: {text}", language.code())));
             }
         }
         save(&black(), &directory.join("display-off.png"))?;

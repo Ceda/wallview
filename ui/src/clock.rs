@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
 mod beam;
+mod split;
 mod steps;
 
 pub use steps::Sweeper;
@@ -23,16 +24,18 @@ pub enum ClockStyle {
     Digits,
     Analog,
     Beam,
+    Split,
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 3] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam];
+    pub const ALL: [ClockStyle; 4] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split];
 
     pub fn key(self) -> &'static str {
         match self {
             ClockStyle::Digits => "digits",
             ClockStyle::Analog => "analog",
             ClockStyle::Beam => "beam",
+            ClockStyle::Split => "split",
         }
     }
 
@@ -42,6 +45,8 @@ impl ClockStyle {
             (Self::Digits, true) => "night clock",
             (Self::Analog, false) => "analog clock",
             (Self::Analog, true) => "night analog clock",
+            (Self::Split, false) => "split clock",
+            (Self::Split, true) => "night split clock",
             (Self::Beam, false) => "beam clock",
             (Self::Beam, true) => "night beam clock",
         }
@@ -55,7 +60,7 @@ impl ClockStyle {
         match self {
             Self::Analog => Sweeper::Analog(analog::Sweeper::new(base, time, minute, second)),
             Self::Beam => Sweeper::stepped(self, base, time, minute, second),
-            Self::Digits => unreachable!("a stationary face has no timer"),
+            Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
 
@@ -63,7 +68,7 @@ impl ClockStyle {
         match self {
             Self::Analog => next_sweep(now, previous),
             Self::Beam => aligned(beam::STEP_MS),
-            Self::Digits => unreachable!("a stationary face has no timer"),
+            Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
 
@@ -72,7 +77,22 @@ impl ClockStyle {
     }
 }
 
-pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Reading {
+    hour: u32,
+    minute: u32,
+    period: Option<&'static str>,
+}
+
+impl Reading {
+    fn new(time: LocalTime, twelve_hour: bool) -> Self {
+        let hour = if twelve_hour { (time.hour + 11) % 12 + 1 } else { time.hour };
+        let period = twelve_hour.then_some(if time.hour < 12 { "AM" } else { "PM" });
+        Self { hour, minute: time.minute, period }
+    }
+}
+
+pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool, twelve_hour: bool) {
     let Some(time) = view.time else {
         return;
     };
@@ -81,6 +101,7 @@ pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool) {
     let centre = (240 + x, 240 + y);
     match style {
         ClockStyle::Beam => beam::dial(canvas, time, centre, night),
+        ClockStyle::Split => split::draw(canvas, Reading::new(time, twelve_hour), centre, night),
         _ => unreachable!("the face has its own drawing function"),
     }
     canvas.shift(0, 0);
@@ -162,12 +183,31 @@ mod tests {
     }
 
     #[test]
+    fn digital_clocks_distinguish_midnight_and_noon_in_both_hour_cycles() {
+        for hour in 0..24 {
+            let time = LocalTime { hour, minute: 5, weekday: 0, month: 0, day: 1, second: None };
+            let twelve = Reading::new(time, true);
+            assert_eq!(
+                twelve.hour,
+                match hour {
+                    0 => 12,
+                    1..=12 => hour,
+                    _ => hour - 12,
+                }
+            );
+            assert_eq!(twelve.period, Some(if hour < 12 { "AM" } else { "PM" }));
+            assert_eq!(Reading::new(time, false), Reading { hour, minute: 5, period: None });
+        }
+    }
+
+    #[test]
     fn motion_is_day_only() {
         assert!(ClockStyle::Analog.sweeps(false));
         assert!(!ClockStyle::Analog.sweeps(true));
         assert!(!ClockStyle::Digits.sweeps(false));
         assert!(!ClockStyle::Digits.sweeps(true));
         assert!(ClockStyle::Beam.sweeps(false));
+        assert!(!ClockStyle::Split.sweeps(false));
         assert!(ClockStyle::ALL.iter().all(|style| !style.sweeps(true)));
     }
 }
