@@ -492,6 +492,10 @@ impl Writer {
         Some(Placement { start, trim: start + lead - reach, gap: (reach as i64 - end) as usize, delay: reach - lead })
     }
 
+    fn word_audible(&self) -> bool {
+        self.filler.as_ref().is_some_and(|word| word.at < word.audible)
+    }
+
     fn hold_answer(&mut self, mut data: Vec<u8>, placement: &Placement) {
         data.drain(..placement.trim * 2);
         let thinking = if self.gap > 0 { 0.0 } else { self.gain.gain() };
@@ -511,7 +515,7 @@ impl Writer {
         let Some(held) = self.held.take() else {
             return Output::default();
         };
-        self.filler_cut |= self.filler.is_some();
+        self.filler_cut |= self.word_audible();
         self.hand_over();
         let mut output = Output { stream: self.mix(held.data.clone()), answer: held.data, filler: false };
         if self.input_closed {
@@ -539,14 +543,16 @@ impl Writer {
             self.ended = Some(Ended::Answer);
             let placement = self.placement(&data).filter(|_| matches!(self.state, State::Prelude));
             if let Some(placement) = &placement {
-                self.filler_gap = Some(placement.gap);
-                self.filler_delay = Some(placement.delay);
+                if placement.start > 0 || self.filler.is_some() {
+                    self.filler_gap = Some(placement.gap);
+                    self.filler_delay = Some(placement.delay);
+                }
                 if placement.start > 0 {
                     self.hold_answer(data, placement);
                     return Output::default();
                 }
             }
-            self.filler_cut |= self.filler.is_some();
+            self.filler_cut |= self.word_audible();
             self.hand_over();
         }
         Output { stream: self.mix(data.clone()), answer: data, filler: false }
@@ -563,7 +569,7 @@ impl Writer {
             Feed::EndWith(tone) => {
                 if self.paced() {
                     self.ended = Some(Ended::Error);
-                    self.filler_cut |= self.filler.is_some();
+                    self.filler_cut |= self.word_audible();
                     self.held = None;
                     self.hand_over();
                 }
@@ -1555,6 +1561,29 @@ mod tests {
         let clip = word(AUDIBLE, 2 * FILLER_GAP);
         let played = play(clip, 10, &reply(0, 1600), 0);
         assert_eq!(played.answer_start, played.word_start + AUDIBLE + FILLER_GAP);
+    }
+
+    #[test]
+    fn a_word_whose_silent_tail_is_all_that_is_left_is_not_reported_cut() {
+        let now = Instant::now();
+        let mut writer = started(now);
+        writer.feed(Feed::Filler(word(AUDIBLE, 2 * FILLER_GAP)), 0);
+        rendered(&mut writer, now, FILLER_HOLD + AUDIBLE + FILLER_GAP + 2 * BLOCK);
+        writer.feed(Feed::Answer(reply(0, 1600)), 0);
+        assert!(!writer.filler_cut);
+    }
+
+    #[test]
+    fn a_queued_device_does_not_shorten_the_gap() {
+        let clip = word(AUDIBLE, 0);
+        for blocks_in in positions(clip.len()) {
+            let played = play(clip.clone(), blocks_in, &reply(3000, 1600), 700);
+            let quiet = samples(&played.answer).iter().take_while(|&&sample| sample == 0).count();
+            let audible = played.answer_start + quiet;
+            let word_end = played.word_start + AUDIBLE;
+            assert!(audible - word_end >= FILLER_GAP.min(audible), "{blocks_in}");
+            assert_eq!(samples(&played.answer)[quiet..], [REPLY; 1600], "{blocks_in}");
+        }
     }
 
     #[test]
