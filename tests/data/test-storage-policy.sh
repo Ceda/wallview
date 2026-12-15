@@ -8,16 +8,9 @@ export WALLVIEW_DATA_RUN=$work WALLVIEW_USERDATA_RUN=$work WALLVIEW_DATA_KMSG=$w
 for script in "$overlay"/etc/init.d/S05wallview-data "$overlay"/etc/init.d/S08wallview-userdata; do
 	(
 		. "$script"
-		mountpoint() { return 1; }
-		loop_mounted() { return 1; }
-		timeout() { return "$status"; }
-		bounded() { return "$status"; }
 		status=0
 		while [ "$status" -le 255 ]; do
-			case "$script" in
-			*/S05*) run_fsck -p ;;
-			*) try_fsck -p ;;
-			esac > /dev/null
+			preen_status "$status"
 			result=$?
 			case $status in
 			0 | 1) expected=0 ;;
@@ -45,6 +38,13 @@ partition_device cache 573440 786433 && exit 1
 echo SD > "$SYS_CLASS/mmcblk0/device/type"
 partition_device cache 573440 786432 && exit 1
 echo MMC > "$SYS_CLASS/mmcblk0/device/type"
+for bad in mmcblk0p4 mmcblk0p6; do
+	mkdir "$SYS_CLASS/$bad"
+	touch "$SYS_CLASS/$bad/partition"
+	mkdir "$SYS_CLASS/$bad/uevent"
+	partition_device cache 573440 786432 2>/dev/null && exit 1
+	rm -rf "$SYS_CLASS/$bad"
+done
 cp -R "$part" "$SYS_CLASS/mmcblk0p6"
 partition_device cache 573440 786432 && exit 1
 
@@ -71,6 +71,7 @@ for LABEL in wallview-data wallview-user; do
 			area_extent_ok() { return 0; }
 			device_bytes() { echo 67108864; }
 			mountpoint() { return 1; }
+			unmounted() { return 0; }
 			DEVICE=$image
 			MOUNT=$work
 			timeout() {

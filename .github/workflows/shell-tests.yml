@@ -60,6 +60,8 @@ jobs:
       - name: Data partition
         run: |
           dash tests/data/test-storage-policy.sh
+          dash tests/data/test-preen.sh
+          dash tests/health/test-storage-trial.sh
           sudo TEST_SHELL=dash sh tests/data/test-data.sh
       - name: Browser file system on userdata
         run: sudo TEST_SHELL=dash sh tests/userdata/test-userdata.sh
@@ -75,5 +77,7 @@ jobs:
       - name: Storage with BusyBox ash
         run: |
           busybox ash tests/data/test-storage-policy.sh
+          busybox ash tests/data/test-preen.sh
+          busybox ash tests/health/test-storage-trial.sh
           sudo TEST_SHELL="sh tests/data/ash-under-test.sh" TEST_BUSYBOX=1 sh tests/data/test-data.sh
           sudo TEST_SHELL="sh tests/data/ash-under-test.sh" TEST_BUSYBOX=1 sh tests/userdata/test-userdata.sh

@@ -71,26 +71,18 @@ device_bytes() {
 }
 
 try_fsck() {
-	local code line
-	mountpoint -q "$MOUNT" && return 2
-	bounded "$FSCK_SECONDS" e2fsck "$@" "$DEVICE" > "$FSCK_OUT" 2>&1 < /dev/null
-	code=$?
-	head -n 20 "$FSCK_OUT" | while IFS= read -r line; do log "e2fsck: $line"; done
-	log "e2fsck $* exited $code"
-	if grep -qE "Input/output error|Error reading block" "$FSCK_OUT"; then
-		rm -f "$FSCK_OUT"
-		return 2
-	fi
-	rm -f "$FSCK_OUT"
-	case $code in
-	0 | 1) return 0 ;;
-	2 | 3) return 1 ;;
-	esac
-	return 2
+	preen "$RUN/userdata-restart" "$DEVICE" bounded
+}
+
+publish_ready() {
+	userdata_mounted && printf '%s\n' "$DEVICE" > "$READY.new" && mv "$READY.new" "$READY" && return 0
+	rm -f "$READY.new" "$READY"
+	REASON=mount
+	return 1
 }
 
 mount_userdata() {
-	mountpoint -q "$MOUNT" && return 1
+	unmounted "$DEVICE" || return 1
 	timeout 30 mount -t ext4 -o "$MOUNT_OPTIONS" "$DEVICE" "$MOUNT" 2>/dev/null || return 1
 	userdata_mounted
 }
@@ -126,7 +118,7 @@ format_userdata() {
 use_after_fsck() {
 	case $1 in
 	0) mount_userdata && return 0; REASON=mount ;;
-	1) touch "$RUN/userdata-restart"; REASON=restart ;;
+	1) REASON=restart ;;
 	*) REASON=fsck ;;
 	esac
 	return 1
@@ -143,7 +135,7 @@ check_userdata() {
 	if [ -z "$DEVICE" ]; then
 		DEVICE=$(find_partition) || { REASON=partition; return 1; }
 	fi
-	if [ -b "$DEVICE" ] && grep -q "^$DEVICE " /proc/mounts; then
+	if ! unmounted "$DEVICE"; then
 		REASON=mount
 		return 1
 	fi
@@ -169,11 +161,11 @@ format() {
 		DEVICE=$(find_partition) || { echo "no single userdata partition" >&2; return 1; }
 	fi
 	REASON=
-	grep -q "^$DEVICE " /proc/mounts && return 1
+	unmounted "$DEVICE" || return 1
 	[ ! -e "$RUN/userdata-restart" ] || return 1
 	format_userdata "on request" || { echo "format failed (${REASON:-unknown})" >&2; return 1; }
 	rm -f "$FAILED"
-	touch "$READY"
+	publish_ready || { echo "$REASON" > "$FAILED"; return 1; }
 }
 
 wait_for_boot() {
@@ -187,8 +179,7 @@ run_check() {
 		echo $$ > "$PIDFILE"
 		wait_for_boot
 	fi
-	if check_userdata; then
-		touch "$READY"
+	if check_userdata && publish_ready; then
 		log "mounted on $MOUNT"
 	else
 		echo "${REASON:-unknown}" > "$FAILED"

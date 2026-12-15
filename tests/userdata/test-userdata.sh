@@ -357,7 +357,7 @@ EOF
 	stop
 	start
 	failed_with restart || fail "service restart bypassed restart requirement"
-	rm -f "$WORK/run/userdata-restart"
+	rmdir "$WORK/run/userdata-restart"
 	start
 	ready || fail "not ready after the restart: $(cat "$WORK/kmsg")"
 	kept || fail "profile lost"

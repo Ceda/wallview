@@ -37,6 +37,9 @@ setup() {
 	export WALLVIEW_DATA_FSCK_SECONDS=60
 	mkdir -p "$WORK/mnt" "$WORK/run" "$WORK/bin"
 	PATH=$ORIGINAL_PATH
+	if ! command -v fsync > /dev/null; then
+		stub fsync 'exec sync "$1"'
+	fi
 }
 
 teardown() {
@@ -335,7 +338,11 @@ for status in 4 5 6 7 8 12 16 32 64 124 128 137; do
 	start && fail "start succeeded after e2fsck exit $status"
 	failed_with fsck || fail "expected storage-failed fsck, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
 	grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
-	PATH=$ORIGINAL_PATH
+	rm -f "$WORK/bin/e2fsck"
+	if [ "$status" -ge 128 ]; then
+		start && fail "reused interrupted volume"
+		rmdir "$WORK/run/storage-restart" || fail "interlock missing"
+	fi
 	start || fail "start with the real e2fsck failed: $(cat "$WORK/out")"
 	ready || fail "not ready"
 	intact

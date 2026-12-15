@@ -77,45 +77,23 @@ area_extent_ok() {
 }
 
 detach() {
-	[ -n "$LOOP" ] && ! loop_mounted && losetup -d "$LOOP" 2>/dev/null
+	[ -n "$LOOP" ] && unmounted "$LOOP" && losetup -d "$LOOP" 2>/dev/null
 	LOOP=
 }
 
-loop_mounted() {
-	grep -q "^$LOOP " /proc/mounts
-}
-
 mount_data() {
-	loop_mounted && return 1
+	unmounted "$LOOP" || return 1
 	mkdir -p "$MOUNT" 2>/dev/null
 	timeout 30 mount -t ext4 -o "$MOUNT_OPTIONS" "$LOOP" "$MOUNT" 2>/dev/null || return 1
 	mountpoint -q "$MOUNT"
 }
 
 run_fsck() {
-	local run line code
-	loop_mounted && return 2
-	run=$RUN/data-fsck.run
-	timeout "$FSCK_SECONDS" e2fsck "$@" "$LOOP" > "$run" 2>&1 < /dev/null
-	code=$?
-	{ echo "e2fsck $* exited $code"; cat "$run"; } >> "$FSCK_OUT"
-	head -n 20 "$run" | while IFS= read -r line; do log "e2fsck: $line"; done
-	log "e2fsck $* exited $code"
-	if grep -qE "Input/output error|Error reading block" "$run"; then
-		rm -f "$run"
-		return 2
-	fi
-	rm -f "$run"
-	case $code in
-	0) return 0 ;;
-	1) echo preen > "$REPAIRED"; return 0 ;;
-	2 | 3) return 1 ;;
-	esac
-	return 2
+	preen "$RUN/storage-restart" "$LOOP" timeout
 }
 
 make_file_system() {
-	loop_mounted && return 1
+	unmounted "$LOOP" || return 1
 	timeout 120 mke2fs -q -F -t ext4 -b "$BLOCK_SIZE" -I 256 -g 4096 -e remount-ro \
 		-E lazy_itable_init=0,lazy_journal_init=0 -L "$LABEL" "$LOOP" < /dev/null
 }
@@ -134,7 +112,7 @@ start_once() {
 	run_fsck -p
 	case $? in
 	0) mount_data && writable_mount && return 0; REASON=mount ;;
-	1) touch "$RUN/storage-restart"; REASON=restart ;;
+	1) REASON=restart ;;
 	*) REASON=fsck ;;
 	esac
 	return 1
@@ -155,8 +133,10 @@ succeed() {
 				mv "$MOUNT/wallview/fsck.log.new" "$MOUNT/wallview/fsck.log"
 		fi
 	fi
+	timeout 10 sh -c '. "$1"; settings_probe "$2"' sh "${WALLVIEW_STORAGE_LIB:-/usr/lib/wallview/storage}" "$MOUNT/wallview" || return 1
+	writable_mount || return 1
 	rm -f "$FAILED" "$FSCK_OUT"
-	touch "$READY"
+	printf '%s\n' "$LOOP" > "$READY.new" && mv "$READY.new" "$READY"
 }
 
 retryable() {
@@ -240,7 +220,7 @@ format() {
 	[ ! -e "$RUN/storage-restart" ] || return 1
 	attach || { echo "cannot attach the data area" >&2; return 1; }
 	area_extent_ok || { echo "the data area must be exactly $AREA_SIZE bytes" >&2; return 1; }
-	loop_mounted && { echo "the data area is mounted elsewhere" >&2; return 1; }
+	unmounted "$LOOP" || { echo "cannot confirm the data area is unmounted" >&2; return 1; }
 	if [ "$2" = provision ]; then
 		local digest
 		digest=$(timeout 120 sha256sum "$LOOP") || return 1
