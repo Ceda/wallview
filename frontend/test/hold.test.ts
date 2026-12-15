@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../src/index";
 import "../src/details/index";
 import type { HassEntity, HomeAssistant } from "../src/hass";
-import { blockHolds } from "../src/press";
 import { fakeHass } from "./fake-hass";
 
 type Element$ = HTMLElement & { hass: HomeAssistant; overlay: boolean; setConfig(config: unknown): void; setActive(active: boolean): void; updateComplete: Promise<boolean> };
@@ -95,6 +94,18 @@ describe("a hold in a detail view", () => {
     press(holdTarget(lock));
     vi.advanceTimersByTime(700);
     lock.hass = withState(hass, "lock.front", "unlocked");
+    await settleRender(lock);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["entity", "state"])("rejects a stale lock button before rendering a new %s", async (change) => {
+    const { hass, calls } = make();
+    const config = { type: "custom:wallview-tile", entity: "lock.front" };
+    const lock = await mount("wallview-lock-impl", config, hass);
+    if (change === "entity") lock.setConfig({ ...config, entity: "lock.back" });
+    else lock.hass = withState(hass, config.entity, "open");
+    press(holdTarget(lock));
     await settleRender(lock);
     vi.advanceTimersByTime(2000);
     expect(calls).toEqual([]);
@@ -199,12 +210,10 @@ describe("a hold in a detail view", () => {
 });
 
 describe("holds while they are blocked", () => {
-  afterEach(() => blockHolds(false));
-
   it("does not start one", async () => {
     const { hass, calls } = make();
     const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
-    blockHolds(true);
+    lock.toggleAttribute("data-display-off", true);
     press(holdTarget(lock));
     expect(holdTarget(lock).hasAttribute("data-holding")).toBe(false);
     vi.advanceTimersByTime(2000);
@@ -216,7 +225,7 @@ describe("holds while they are blocked", () => {
     const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
     press(holdTarget(lock));
     vi.advanceTimersByTime(500);
-    blockHolds(true);
+    lock.toggleAttribute("data-display-off", true);
     vi.advanceTimersByTime(2000);
     expect(calls).toEqual([]);
   });
