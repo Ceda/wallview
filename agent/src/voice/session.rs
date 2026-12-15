@@ -360,9 +360,24 @@ impl MicrophonePermission {
         current && voice.mode() != Mode::Off && !control.stopping() && !voice.muted() && self == Self::current(voice)
     }
 
-    fn send(self, sender: &Sender, voice: &Voice, control: &Arc<Control>, stream: Vec<u8>) -> io::Result<()> {
+    fn send(self, sender: &Sender, voice: &Voice, control: &Arc<Control>, speech: Option<SpeechRun>, stream: Vec<u8>) -> io::Result<()> {
         let audio = VoiceAssistantAudio { data: stream, end: false, ..Default::default() };
-        sender.send_if(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec(), || self.valid(voice, control))
+        sender.send_if(message_type::VOICE_ASSISTANT_AUDIO, &audio.encode_to_vec(), || {
+            self.valid(voice, control) && speech.is_none_or(|run| !run.stop_pending(voice))
+        })
+    }
+}
+
+struct SpeechRun {
+    id: u64,
+    follows: Option<u64>,
+}
+
+impl SpeechRun {
+    fn stop_pending(&self, voice: &Voice) -> bool {
+        voice.shared.ui.lock().unwrap().stops.iter().any(|&(run, confirmed)| {
+            accepts_stop(run, self.id, confirmed != Some(self.id), self.follows)
+        })
     }
 }
 
@@ -1032,7 +1047,11 @@ impl Worker {
                     if treatment.reported && self.device.voice.levels_wanted() && Microphone::of(self.pipeline.speech_starting(), self.pipeline.streaming_stage()) == Some(Microphone::Speech) {
                         self.device.voice.report_in_level(levels::level_of(&stream));
                     }
-                    permission.send(&self.sender, &self.device.voice, &self.control, stream)?;
+                    let run = self.run.as_ref().filter(|_| speech).map(|run| SpeechRun {
+                        id: run.id(),
+                        follows: if self.pipeline.follow_up_run() { self.last_ended } else { None },
+                    });
+                    permission.send(&self.sender, &self.device.voice, &self.control, run, stream)?;
                 }
                 Ok(actions)
             }
@@ -2252,13 +2271,55 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_the_writer_is_busy_blocks_only_the_applicable_speech() {
+        use crate::voice::commands::{Command, Input};
+
+        for (stop, confirmed, blocked) in [(7, true, true), (6, false, true), (6, true, false), (5, false, false)] {
+            let voice = Voice::unmuted();
+            voice.choose_mode(Mode::Button);
+            let control = Arc::new(Control::default());
+            voice.replace_session(control.clone());
+            let (sender, mut client) = Sender::connected_for_test();
+            let permission = MicrophonePermission::current(&voice);
+            let (entered, waiting) = mpsc::channel();
+            let (release, stalled) = mpsc::channel();
+            let (admitted, ready) = mpsc::channel();
+            thread::scope(|scope| {
+                let writer = sender.clone();
+                scope.spawn(move || writer.send_if(1, &[], || {
+                    entered.send(()).unwrap();
+                    stalled.recv().unwrap();
+                    false
+                }).unwrap());
+                waiting.recv().unwrap();
+                scope.spawn(|| {
+                    assert!(permission.valid(&voice, &control));
+                    admitted.send(()).unwrap();
+                    permission.send(&sender, &voice, &control, Some(SpeechRun { id: 7, follows: Some(6) }), vec![7; 4]).unwrap();
+                });
+                ready.recv().unwrap();
+                if confirmed {
+                    voice.command(Input::Command(1, Command::Shown { run: Some(7), microphone: Microphone::Speech, badge: None }));
+                }
+                voice.command(Input::Command(1, Command::Stop(stop)));
+                release.send(()).unwrap();
+            });
+            sender.close();
+            let mut wire = Vec::new();
+            std::io::Read::read_to_end(&mut client, &mut wire).unwrap();
+            assert_eq!(wire.is_empty(), blocked, "stop {stop}, confirmed {confirmed}");
+            assert_eq!(voice.take_stops(), vec![(stop, confirmed.then_some(7))]);
+        }
+    }
+
+    #[test]
     fn only_a_current_microphone_block_reaches_the_connection() {
         let voice = Voice::unmuted();
         voice.choose_mode(Mode::Button);
         let control = Arc::new(Control::default());
         voice.replace_session(control.clone());
         let (sender, mut client) = Sender::connected_for_test();
-        let send = |permission: MicrophonePermission, marker| permission.send(&sender, &voice, &control, vec![marker; 4]).unwrap();
+        let send = |permission: MicrophonePermission, marker| permission.send(&sender, &voice, &control, None, vec![marker; 4]).unwrap();
 
         let (inbox, messages) = Inbox::new();
         let chunk = Chunk { wake: WakeChunk(vec![0; 4]), stream: vec![2; 4], captured: Instant::now() };
@@ -2268,7 +2329,7 @@ mod tests {
         send(before_mute, 1);
         voice.choose_mute(false);
         let Inbound::Microphone(_, queued, chunk) = messages.try_recv().unwrap() else { panic!() };
-        queued.send(&sender, &voice, &control, chunk.stream).unwrap();
+        queued.send(&sender, &voice, &control, None, chunk.stream).unwrap();
 
         let before_off = MicrophonePermission::current(&voice);
         voice.choose_mode(Mode::Off);
@@ -2286,7 +2347,7 @@ mod tests {
         let replaced = Arc::new(Control::default());
         voice.replace_session(replaced.clone());
         voice.replace_session(Arc::new(Control::default()));
-        live.send(&sender, &voice, &replaced, vec![7; 4]).unwrap();
+        live.send(&sender, &voice, &replaced, None, vec![7; 4]).unwrap();
         sender.close();
         let mut wire = Vec::new();
         std::io::Read::read_to_end(&mut client, &mut wire).unwrap();
