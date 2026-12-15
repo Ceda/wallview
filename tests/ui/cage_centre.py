@@ -13,6 +13,7 @@ SWITCH = "data/wallview/control-centre"
 OUTPUT = "480x480"
 CLOSE = (240, 447)
 CYCLES = 50
+WIFI_GRACE = 20
 OFFLINE_AFTER = 24
 MAPPING_LIMIT = 4
 
@@ -302,6 +303,17 @@ def parity(scene, label):
     check(wait(screen_is(scene.alive, "dashboard"), 5), f"{label}: the clock disappears")
     check(wait(lambda: scene.ui_view() is None, 5), f"{label}: the UI's toplevel is gone after the clock")
     snap("clock gone")
+    analog = {"sleep": "clock", "clock_style": "analog"}
+    scene.send("dashboard", display=analog, clock="UTC0")
+    check(wait(screen_is(scene.alive, "screensaver"), 5), f"{label}: the analog clock appears")
+    check(wait(lambda: scene.count("analog clock") > 0, 5), f"{label}: the UI draws the analog clock")
+    time.sleep(2.2)
+    check(scene.ui.poll() is None and screen_is(scene.alive, "screensaver")(), f"{label}: the analog clock is still showing after a few seconds")
+    snap("analog clock")
+    scene.send("dashboard", display={"sleep": "none", "clock_style": "analog"}, clock="UTC0")
+    check(wait(screen_is(scene.alive, "dashboard"), 5), f"{label}: the analog clock disappears")
+    check(wait(lambda: scene.ui_view() is None, 5), f"{label}: the UI's toplevel is gone after the analog clock")
+    snap("analog clock gone")
     scene.send("dashboard")
     scene.raw(VOICE_LISTENING)
     check(wait(screen_is(scene.alive, "voice"), 5), f"{label}: the voice screen appears")
@@ -538,17 +550,15 @@ def native_screens(scene):
     check(scene.open() and scene.close_by_tap(), "a pull still works after that, so the sheet buffers were not stuck busy")
 
     scene.send("dashboard", wifi_connected=False)
-    time.sleep(OFFLINE_AFTER - 22)
+    time.sleep(WIFI_GRACE - 2.5)
     scene.down(0, 240, 3)
     for y in range(6, 300, 3):
         scene.move(0, 240, y)
         time.sleep(0.02)
     check(wait(lambda: scene.count("control-centre: pull after") > 0, 1), "the pull is under way when the offline screen falls due")
-    time.sleep(1.5)
-    check(not screen_is(scene.alive, "offline")(), "the offline screen waits while the sheet follows the finger")
+    check(wait(screen_is(scene.alive, "offline"), 5), "the offline screen is chosen while the sheet follows the finger")
     scene.up()
-    check(wait(screen_is(scene.alive, "offline"), 5), "the offline screen is chosen once the sheet rests")
-    check(scene.covering(1) and scene.layers()[1]["buffer"], "the sheet stays on top of it")
+    check(scene.covering(2) and scene.layers()[1]["buffer"], "the sheet opens on top of the offline screen")
     check(scene.close_by_tap(), "Close closes the sheet over the offline screen")
     check(scene.covering(1), "the offline screen is showing")
     scene.send("dashboard")
