@@ -17,7 +17,7 @@ Setup connections handle Hello, device identity and versions, keepalive and disc
 The agent reports `home_assistant.pairing` on the native UI socket. The existing `api_key` field is true only for `paired`.
 
 - `paired` means the panel loaded a valid, nonzero 32-byte key. Home Assistant keeps using its existing key.
-- `unprovisioned` means local confirmation opened a single-use window on ready, writable storage. It closes after 120 seconds, the first successful key installation or a restart.
+- `unprovisioned` means local confirmation opened a single-use window on ready, writable storage. It closes after 120 seconds, the first installation attempt from that window or a restart. Confirmation applies only to the same mounted settings directory. Initial enrollment creates a key only if the name is still free. If a repair restores a key during setup, enrollment fails and the panel reloads the restored key once storage is ready. Only an authenticated session can rotate an existing key.
 - `locked` keeps the ESPHome listener and its mDNS advertisement off. The UI socket remains available. Missing, unreadable and damaged keys stay locked, including after a reset of the settings volume. The agent retries loading a valid key every five seconds. See [Recover ESPHome pairing](recovery.md#recover-esphome-pairing).
 
 To move the panel to another Home Assistant, remove the ESPHome device while connected and remove its WallView entry in the original Home Assistant. See [Automatic WallView integration](#automatic-wallview-integration-recommended).

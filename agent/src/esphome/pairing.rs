@@ -1,5 +1,7 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -31,9 +33,8 @@ impl Pairing {
 const SETUP_WINDOW: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, PartialEq)]
 enum Startup {
-    SetupUntil(Instant),
+    SetupUntil(Instant, File),
     WaitingForStorage,
     Ready,
     Locked,
@@ -53,8 +54,49 @@ fn settings_directory(path: &Path) -> io::Result<&Path> {
     Ok(directory)
 }
 
-fn check_writable(directory: &Path) -> io::Result<()> {
-    OpenOptions::new().write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(directory)?;
+fn pin_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(settings_directory(path)?)
+}
+
+fn mount_id(directory: &File) -> io::Result<u64> {
+    fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing mount identity"))
+}
+
+fn temporary_key(directory: &File) -> io::Result<File> {
+    OpenOptions::new().write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+fn enroll(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<()> {
+    let verify = || {
+        let visible = pin_directory(path)?;
+        let expected = directory.metadata()?;
+        let actual = visible.metadata()?;
+        if !ready() || expected.dev() != actual.dev() || expected.ino() != actual.ino() || mount_id(directory)? != mount_id(&visible)? {
+            return Err(io::Error::other("settings volume changed during setup"));
+        }
+        Ok(())
+    };
+    verify()?;
+    let mut temporary = temporary_key(directory)?;
+    writeln!(temporary, "{}", base64::engine::general_purpose::STANDARD.encode(key))?;
+    temporary.sync_all()?;
+    let source = CString::new(format!("/proc/self/fd/{}", temporary.as_raw_fd()))?;
+    let name = CString::new(path.file_name().ok_or_else(|| io::Error::other("missing key name"))?.as_encoded_bytes())?;
+    verify()?;
+    if Instant::now() >= until {
+        return Err(io::Error::other("setup expired"));
+    }
+    if unsafe { libc::linkat(libc::AT_FDCWD, source.as_ptr(), directory.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    directory.sync_all().or_else(|_| directory.sync_all())?;
+    verify()?;
+    if read_key(path)? != Some(key) {
+        return Err(io::Error::other("enrollment key changed"));
+    }
     Ok(())
 }
 
@@ -116,10 +158,10 @@ impl KeyStore {
 
     fn read_from_volume(&self) {
         let mut startup = self.access.startup.lock().unwrap();
-        if matches!(*startup, Startup::Ready | Startup::SetupUntil(_)) {
+        if matches!(*startup, Startup::Ready | Startup::SetupUntil(..)) {
             return;
         }
-        let first = *startup == Startup::WaitingForStorage;
+        let first = matches!(*startup, Startup::WaitingForStorage);
         *startup = Startup::Locked;
         match read_key(Path::new(&self.path)) {
             Ok(Some(key)) => {
@@ -135,7 +177,7 @@ impl KeyStore {
     pub fn pairing(&self) -> Pairing {
         match *self.access.startup.lock().unwrap() {
             Startup::Ready => Pairing::Paired,
-            Startup::SetupUntil(until) if Instant::now() < until => Pairing::Unprovisioned,
+            Startup::SetupUntil(until, _) if Instant::now() < until => Pairing::Unprovisioned,
             _ => Pairing::Locked,
         }
     }
@@ -145,7 +187,7 @@ impl KeyStore {
             storage::wait_until_ready("ESPHome");
             self.read_from_volume();
             let startup = self.access.startup.lock().unwrap();
-            if matches!(*startup, Startup::Ready | Startup::SetupUntil(_)) {
+            if matches!(*startup, Startup::Ready | Startup::SetupUntil(..)) {
                 return;
             }
             drop(self.access.changed.wait_timeout(startup, RETRY).unwrap());
@@ -163,22 +205,35 @@ impl KeyStore {
 
     pub(super) fn expire_setup(&self, now: Instant) {
         let mut startup = self.access.startup.lock().unwrap();
-        if matches!(*startup, Startup::SetupUntil(until) if now >= until) {
+        if matches!(*startup, Startup::SetupUntil(until, _) if now >= until) {
             *startup = Startup::Locked;
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
     pub(super) fn install(&self, session: KeySession, key: [u8; 32]) -> io::Result<()> {
+        self.install_when(session, key, storage::ready)
+    }
+
+    fn install_when(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<()> {
         let mut startup = self.access.startup.lock().unwrap();
-        match (*startup, session.key) {
-            (Startup::Ready, Some(_)) => {}
-            (Startup::SetupUntil(until), None) if Instant::now() < until => {}
-            _ => return Err(io::Error::other("pairing is closed")),
+        match (&*startup, session.key) {
+            (Startup::Ready, Some(_)) => self.store(session, key),
+            (Startup::SetupUntil(until, directory), None) => {
+                let mut current = self.key.lock().unwrap();
+                self.check(session)?;
+                let result = enroll(Path::new(&self.path), directory, *until, key, ready);
+                *startup = if result.is_ok() {
+                    *current = Some(key);
+                    Startup::Ready
+                } else {
+                    Startup::Locked
+                };
+                self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                result
+            }
+            _ => Err(io::Error::other("pairing is closed")),
         }
-        self.store(session, key)?;
-        *startup = Startup::Ready;
-        Ok(())
     }
 
     pub(super) fn remove_pairing(&self, device: &Device, session: KeySession) -> io::Result<()> {
@@ -204,13 +259,19 @@ impl KeyStore {
 
     fn open_setup(&self, ready: bool, reset: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut startup = self.access.startup.lock().unwrap();
-        if !ready || *startup != Startup::Locked || read_key(Path::new(&self.path))?.is_some() {
+        if !ready || !matches!(*startup, Startup::Locked) {
             return Err(io::Error::other("setup requires ready storage and an absent key"));
         }
-        check_writable(settings_directory(Path::new(&self.path))?)?;
+        let path = Path::new(&self.path);
+        let directory = pin_directory(path)?;
+        if read_key(path)?.is_some() {
+            return Err(io::Error::other("setup requires an absent key"));
+        }
+        mount_id(&directory)?;
+        temporary_key(&directory)?;
         reset()?;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *startup = Startup::SetupUntil(Instant::now() + SETUP_WINDOW);
+        *startup = Startup::SetupUntil(Instant::now() + SETUP_WINDOW, directory);
         self.access.changed.notify_all();
         Ok(())
     }
@@ -317,6 +378,69 @@ mod tests {
     }
 
     #[test]
+    fn restored_key_wins_over_enrollment_and_rotation_still_requires_a_fresh_session() {
+        let directory = scratch("restored");
+        let path = directory.join("api.key");
+        let load = || KeyStore::load(path.to_str().unwrap());
+        let keys = load();
+        keys.open_setup(true, || Ok(())).unwrap();
+        let stale = keys.snapshot();
+        let restored = base64::engine::general_purpose::STANDARD.encode([7; 32]);
+        storage::write_private_durably(&path, restored.as_bytes()).unwrap();
+        assert!(keys.install_when(stale, [8; 32], || true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), restored);
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert_ne!(keys.generation(), stale.generation);
+        keys.read_from_volume();
+        assert_eq!(keys.current(), Some([7; 32]));
+        assert_eq!(load().current(), keys.current());
+        assert!(keys.install(stale, [8; 32]).is_err());
+        keys.install(keys.snapshot(), [9; 32]).unwrap();
+        assert_eq!(load().current(), Some([9; 32]));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lost_readiness_after_publication_locks_until_verified_reload() {
+        let directory = scratch("published");
+        let path = directory.join("api.key");
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        let stale = keys.snapshot();
+        assert!(keys.install_when(stale, [8; 32], || !path.exists()).is_err());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert_eq!(keys.current(), None);
+        assert_ne!(keys.generation(), stale.generation);
+        assert!(keys.open_setup(true, || panic!()).is_err());
+        keys.read_from_volume();
+        assert_eq!(keys.current(), Some([8; 32]));
+        assert_eq!(KeyStore::load(path.to_str().unwrap()).current(), keys.current());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replacement_directory_and_lost_readiness_revoke_confirmation() {
+        let root = scratch("replacement");
+        let directory = root.join("settings");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("api.key");
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        assert!(keys.install_when(keys.snapshot(), [8; 32], || false).is_err());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert!(!path.exists());
+        keys.open_setup(true, || Ok(())).unwrap();
+        fs::rename(&directory, root.join("old")).unwrap();
+        fs::create_dir(&directory).unwrap();
+        assert!(keys.install_when(keys.snapshot(), [8; 32], || true).is_err());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert!(!path.exists());
+        assert!(!root.join("old/api.key").exists());
+        assert_eq!(KeyStore::load(path.to_str().unwrap()).pairing(), Pairing::Locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_one_concurrent_setup_can_commit() {
         let directory = scratch("single");
         let path = directory.join("api.key");
@@ -325,7 +449,7 @@ mod tests {
         let session = keys.snapshot();
         let attempts = [8, 9].map(|marker| {
             let keys = keys.clone();
-            std::thread::spawn(move || keys.install(session, [marker; 32]))
+            std::thread::spawn(move || keys.install_when(session, [marker; 32], || true))
         });
         assert_eq!(attempts.map(|attempt| attempt.join().unwrap()).iter().filter(|result| result.is_ok()).count(), 1);
         assert_eq!(keys.pairing(), Pairing::Paired);
