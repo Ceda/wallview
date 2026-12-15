@@ -296,7 +296,7 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   private holdClaim(id: string | undefined): HoldClaim | undefined {
     if (!id || this.disconnected || this.running.has(id) || !(this.config.hold_scenes ?? []).includes(id)) return undefined;
     if (!this.hass?.states[id] || this.hass.states[id].state === "unavailable") return undefined;
-    return { key: id, action: id, ms: HOLD_MS };
+    return { key: `${id}|${this.hass.states[id].state}`, action: id, ms: HOLD_MS };
   }
 
   protected onLongPress(): void {}

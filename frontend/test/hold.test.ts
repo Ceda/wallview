@@ -197,6 +197,152 @@ describe("a hold in a detail view", () => {
   });
 });
 
+describe("every other way a hold can end", () => {
+  const lockHold = async () => {
+    const made = make();
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, made.hass);
+    const button = holdTarget(lock);
+    press(button);
+    vi.advanceTimersByTime(700);
+    return { ...made, lock, button };
+  };
+
+  it("is cancelled by another contact outside the view", async () => {
+    const { calls } = await lockHold();
+    document.body.dispatchEvent(pointer("pointerdown", { pointerId: 2, isPrimary: false }));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("is cancelled by another primary pointer outside the view", async () => {
+    const { calls } = await lockHold();
+    document.body.dispatchEvent(pointer("pointerdown", { pointerId: 7, pointerType: "mouse" }));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not start from a secondary mouse button", async () => {
+    const { hass, calls } = make();
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
+    press(holdTarget(lock), { button: 2, pointerType: "mouse" });
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("is cancelled when the finger crosses the edge of the control within the slop", async () => {
+    const { hass, calls } = make();
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, hass);
+    const button = holdTarget(lock);
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50 } as DOMRect);
+    press(button, { clientX: 98, clientY: 25 });
+    vi.advanceTimersByTime(300);
+    button.dispatchEvent(pointer("pointermove", { clientX: 96, clientY: 25 }));
+    vi.advanceTimersByTime(300);
+    expect(button.hasAttribute("data-holding")).toBe(true);
+    button.dispatchEvent(pointer("pointermove", { clientX: 104, clientY: 25 }));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+    expect(button.hasAttribute("data-holding")).toBe(false);
+  });
+
+  it("is cancelled when the pointer capture is lost", async () => {
+    const { button, calls } = await lockHold();
+    button.dispatchEvent(pointer("lostpointercapture"));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("is cancelled when the browser cancels the pointer anywhere", async () => {
+    const { button, calls } = await lockHold();
+    document.body.dispatchEvent(pointer("pointercancel"));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+    expect(button.hasAttribute("data-holding")).toBe(false);
+  });
+
+  it("is cancelled when the finger is released outside the view", async () => {
+    const { button, calls } = await lockHold();
+    document.body.dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+    expect(button.hasAttribute("data-holding")).toBe(false);
+  });
+
+  it("is cancelled when the page loses the foreground or a panel reset arrives", async () => {
+    for (const end of [() => document.dispatchEvent(new Event("visibilitychange")), () => window.dispatchEvent(new Event("wallview-gesture-reset"))]) {
+      const { calls } = await lockHold();
+      end();
+      vi.advanceTimersByTime(2000);
+      expect(calls).toEqual([]);
+      document.body.replaceChildren();
+    }
+  });
+
+  it("is cancelled when the control is still disabled at the end, with no render in between", async () => {
+    const { button, calls } = await lockHold();
+    button.setAttribute("disabled", "");
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("is cancelled when the state changes and changes back", async () => {
+    const { hass, lock, calls } = await lockHold();
+    lock.hass = withState(hass, "lock.front", "locked");
+    await settleRender(lock);
+    lock.hass = hass;
+    await settleRender(lock);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not finish after the view is removed and attached again", async () => {
+    const { lock, calls } = await lockHold();
+    lock.remove();
+    document.body.append(lock);
+    await settleRender(lock);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("is cancelled when a garage button loses its feature during the hold", async () => {
+    const { hass, calls } = make();
+    const cover = await mount("wallview-cover-impl", { type: "custom:wallview-tile", entity: "cover.garage" }, hass);
+    const open = cover.shadowRoot!.querySelector("[data-hold][data-action=open]") as HTMLElement;
+    press(open);
+    vi.advanceTimersByTime(700);
+    cover.hass = withState(hass, "cover.garage", "closed", { supported_features: 2 });
+    await settleRender(cover);
+    expect(open.hasAttribute("disabled")).toBe(true);
+    cover.hass = hass;
+    await settleRender(cover);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("does not let a late failure of an earlier hold clear a newer one", async () => {
+    const made = make();
+    const rejects: (() => void)[] = [];
+    made.hass.callService = (async () => new Promise<void>((_resolve, reject) => rejects.push(() => reject(new Error("late"))))) as HomeAssistant["callService"];
+    const lock = await mount("wallview-lock-impl", { type: "custom:wallview-tile", entity: "lock.front" }, made.hass);
+    const expectation = (lock as unknown as { expect: { has(key: string): boolean } }).expect;
+    press(holdTarget(lock));
+    vi.advanceTimersByTime(1600);
+    expect(rejects.length).toBe(1);
+    lock.hass = withState(made.hass, "lock.front", "locked");
+    await settleRender(lock);
+    expect(expectation.has("hold")).toBe(false);
+    holdTarget(lock).dispatchEvent(pointer("pointerup"));
+    press(holdTarget(lock));
+    vi.advanceTimersByTime(1600);
+    expect(rejects.length).toBe(2);
+    expect(expectation.has("hold")).toBe(true);
+    rejects[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(expectation.has("hold")).toBe(true);
+  });
+});
+
 describe("a held scene on Home", () => {
   const home = async (hass: HomeAssistant) => mount("wallview-home", { type: "custom:wallview-home", scenes: ["scene.evening", "scene.morning"], hold_scenes: ["scene.evening"] }, hass, false);
 
@@ -255,6 +401,76 @@ describe("a held scene on Home", () => {
     await settleRender(card);
     vi.advanceTimersByTime(2000);
     expect(calls).toEqual([]);
+  });
+
+  it("never leaves the fill behind when the hold ends early", async () => {
+    const endings: [string, (node: HTMLElement) => void][] = [
+      ["lift", (node) => node.dispatchEvent(pointer("pointerup"))],
+      ["swipe", (node) => node.dispatchEvent(pointer("pointermove", { clientX: 120 }))],
+      ["second finger", () => document.body.dispatchEvent(pointer("pointerdown", { pointerId: 2, isPrimary: false }))],
+      ["browser cancel", (node) => node.dispatchEvent(pointer("pointercancel"))],
+    ];
+    for (const [, end] of endings) {
+      const { hass } = make();
+      const card = await home(hass);
+      const node = scene(card, "scene.evening");
+      press(node);
+      expect(node.hasAttribute("data-holding")).toBe(true);
+      vi.advanceTimersByTime(300);
+      end(node);
+      expect(node.hasAttribute("data-holding")).toBe(false);
+      document.body.replaceChildren();
+    }
+  });
+
+  it("does not run an ordinary scene that takes the slot of the held one, released before or after the threshold", async () => {
+    for (const wait of [100, 700]) {
+      const { hass, calls } = make();
+      const card = await home(hass);
+      const node = scene(card, "scene.evening");
+      press(node);
+      vi.advanceTimersByTime(400);
+      card.setConfig({ type: "custom:wallview-home", scenes: ["scene.morning"], hold_scenes: [] });
+      await settleRender(card);
+      vi.advanceTimersByTime(wait);
+      node.dispatchEvent(pointer("pointerup"));
+      vi.advanceTimersByTime(300);
+      expect(calls).toEqual([]);
+      document.body.replaceChildren();
+    }
+  });
+
+  it("still runs an ordinary scene on a tap", async () => {
+    const { hass, calls } = make();
+    const card = await home(hass);
+    const node = scene(card, "scene.morning");
+    node.dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(50);
+    node.dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(100);
+    expect(calls).toEqual([{ domain: "scene", service: "turn_on", target: { entity_id: "scene.morning" } }]);
+  });
+
+  it("does not run when another client activates the scene during the hold", async () => {
+    const { hass, calls } = make();
+    const card = await home(hass);
+    press(scene(card, "scene.evening"));
+    vi.advanceTimersByTime(500);
+    card.hass = withState(hass, "scene.evening", "2026-12-02T00:05:00Z");
+    await settleRender(card);
+    vi.advanceTimersByTime(2000);
+    expect(calls).toEqual([]);
+  });
+
+  it("goes on when only an attribute changes", async () => {
+    const { hass, calls } = make();
+    const card = await home(hass);
+    press(scene(card, "scene.evening"));
+    vi.advanceTimersByTime(500);
+    card.hass = withState(hass, "scene.evening", hass.states["scene.evening"].state, { friendly_name: "Evening" });
+    await settleRender(card);
+    vi.advanceTimersByTime(600);
+    expect(calls.length).toBe(1);
   });
 
   it("does not run when the scene becomes unavailable", async () => {

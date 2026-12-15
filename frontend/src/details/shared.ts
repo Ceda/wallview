@@ -100,9 +100,14 @@ export class Expect {
     this.update();
   }
 
-  fail(key: string): void {
+  catcher(key: string): () => void {
     const item = this.items.get(key);
-    if (!item) return;
+    return () => this.fail(key, item);
+  }
+
+  fail(key: string, only?: Expected): void {
+    const item = this.items.get(key);
+    if (!item || (only && item !== only)) return;
     window.clearTimeout(item.timer);
     this.items.delete(key);
     this.failedExpected = item.expected;
@@ -292,6 +297,10 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
     }
     this.config = config;
     this.requestUpdate();
+  }
+
+  protected updated(): void {
+    this.hold.verify();
   }
 
   protected willUpdate(changed: PropertyValues): void {
