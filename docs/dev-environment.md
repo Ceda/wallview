@@ -49,6 +49,9 @@ Sources (in `~/src` inside the VM):
 
 ## Test image through the vendor U-Boot
 
+> [!WARNING]
+> **Do not write this image to a stock panel.** The old single-boot experiment predates the two-stage loader. Without a prepared slot the loader reboots before Wi-Fi or SSH starts ([#251](https://github.com/bzumik1/wallview/issues/251)). See [read-only backup and boot history](bring-up-guide.md).
+
 `tools/build-recovery.sh` (run inside the VM) builds:
 
 1. the kernel `Image` and `kernel/dts/px30-itead-nspanel-pro.dts`,
@@ -58,8 +61,6 @@ Sources (in `~/src` inside the VM):
 Kernel patches in `kernel/patches/` are applied to the kernel tree by the build script (skipped if already applied). Currently: the panel driver `panel-itead-nspanel-pro`, Hynitron CST226SE touch support, a `hynitron_cstxxx` fix (acknowledge a touch read even when its check byte is wrong, as the vendor driver does), a Bluetooth quirk for the RTL8723DS (`btrtl`: like the RTL8723CS it reports a second page of local extended features but rejects its commands; without the quirk `Read Synchronization Train Parameters` fails with `Opcode 0x0c77 failed: -56`, the controller never powers on and BlueZ sees no adapter), and `dw_wdt` starting the hardware watchdog at probe with `dw_wdt.start_at_boot=1` (`0009`, see the bring-up guide). `kernel/config/wallview.config` also builds in device mapper and dm-verity, which RAUC needs for its verity bundles (OTA design, #54).
 
 Kernel configuration: `defconfig` plus the fragment `kernel/config/wallview.config`, merged by the build script. Notable: `RESET_GPIO=y` (needed by `mmc-pwrseq-simple` for the Wi-Fi reset), `RTW88_8723DS=y`, `CFG80211`/`MAC80211` built in, so no modules are needed in the initramfs. `ROCKCHIP_SARADC=y` lets Linux read the BOOT key (SARADC channel 2, `/sys/bus/iio/devices/*/in_voltage2_raw`) for the open boot chain work (#133); `KEYBOARD_ADC` is off, so `adc-keys` has no driver and the key sends no input events. `IPV6=y` with `IPV6_ROUTER_PREF`, `IPV6_ROUTE_INFO` and `IPV6_MROUTE` for the Thread border router (`defconfig` has IPv6 as a module, and the rootfs carries no modules); IPv6 stays disabled at boot by `/etc/sysctl.d/wallview-ipv6.conf` until Radio mode Thread runs ([radio modes](radio-modes.md#thread-border-router)).
-
-How to boot and iterate on the panel is described in the [bring-up guide](bring-up-guide.md). In short: write `recovery` once, boot it with BOOT + phone charger, then use `tools/kexec-panel.sh <panel-ip>` for every new build.
 
 **Never** boot a mainline DTB through the vendor U-Boot's own DTB selection (BCB `boot-recovery` in `misc`); the vendor U-Boot hangs on it. See the [incident report](incident-2026-11-11-recovery-boot.md).
 

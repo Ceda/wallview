@@ -1,5 +1,8 @@
 # Documentation index
 
+> [!WARNING]
+> **On original firmware, stop before writing to the panel.** The first boot cannot reach login ([#251](https://github.com/bzumik1/wallview/issues/251)). A full development image can erase Android data. Only the [inventory and backup](bring-up-guide.md#step-1-full-backup) are provided for stock panels.
+
 Every document under `docs/`, grouped by topic; HTML mockups and prototypes under `design/` are linked from the documents they belong to. Read the [architecture overview](architecture.md) first. A note in brackets gives a document's status where it is a design, a study or history.
 
 ## Start here
@@ -11,11 +14,11 @@ Every document under `docs/`, grouped by topic; HTML mockups and prototypes unde
 
 ## Owners: install, recovery and Home Assistant
 
-- [Bring-up guide](bring-up-guide.md): backing up a stock panel, booting mainline Linux on it without a serial console, autoboot and its fallbacks, going back to stock.
-- [Recovery](recovery.md): from a symptom to the step that fixes it, and what to have before anything goes wrong.
+- [Stock panel](bring-up-guide.md) — Read-only backup, what each layout overwrites and why installation and restoration are on hold.
+- [Recovery](recovery.md) — For existing WallView panels, find a symptom, check the layout and see when to stop.
 - [Home Assistant integration](home-assistant.md): adding the panel, entities, the kiosk sign-in, diagnostics, Bluetooth proxy, Zigbee and Thread.
 - [Home Assistant dashboard](ha-dashboard.md): the WallView dashboard and cards shown on the panel (design; its status line says implementation in progress, PR #75 with the integration's dashboard is merged).
-- [Incident 2026-11-11](incident-2026-11-11-recovery-boot.md): the first development panel stuck booting a test image, and the recovery plan (historical).
+- [Incident 2026-11-11](incident-2026-11-11-recovery-boot.md): loss of Loader mode and the unsuccessful UART search on the first unit.
 
 ## OS and boot
 

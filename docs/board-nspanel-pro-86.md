@@ -52,7 +52,7 @@ The small gold dots along the eMMC package edge are package solder, not test poi
 
 U1–U5 match the "GND / VCC / DM / DP / UBOOT" group that The Roboverse documented on the 120 board. U6–U9 looked like the best candidates for the SoC debug UART (UART2), and the lower average on U8 like a TX line with traffic. Listening on panel 1 found no text on any of them (see [Debug console](#debug-console)), so either they are not the console or the SoC does not print anything.
 
-The logic level of these pads is about 3 V. The Roboverse reports a 1.8 V console on the 120 board, but on this 86 board a 3.3 V adapter is the right choice.
+The measurements above apply only to the exposed pads. The Roboverse reports a 1.8 V console on the 120 board. The console voltage on the 86 is unknown.
 
 ### Near the RK809 PMIC
 
@@ -87,6 +87,8 @@ No accessible pad sits at 1.8 V, so no eMMC data, command or clock line is expos
 
 ## Debug console
 
+**No usable console was found on the pads tested outside the shield on 12 December** ([measurements](#search-on-panel-1-2026-12-12)). [Issue #446](https://github.com/bzumik1/wallview/issues/446) reports pads labelled GND, RX and TX under a clipped-on SoC shield on the 86. Their voltage, connection to the boot console and use for recovery are unconfirmed. Do not apply the measurements below to those pads.
+
 Labels: **[P]** proven on panel 1, **[S]** stated by vendor code or source code, **[A]** assumed.
 
 ### Pins and speed
@@ -113,6 +115,6 @@ So either the SoC does not start, or its console is on pads we did not reach (un
 
 ### Adapter requirements
 
-- 3.3 V logic; the pads idle at about 2.9 V.
+- The adapter used in the search had 3.3 V logic. The ten pads we listened to outside the shield measured 2.6–2.9 V.
 - Must support 1 500 000 baud (CH340, CH343 or FTDI; the original CP2102 tops out at 1 Mbaud).
 - Connect only GND and the adapter RX first (listen only), never the adapter's VCC.

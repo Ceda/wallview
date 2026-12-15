@@ -427,6 +427,9 @@ The kernel keeps its log in a RAM region that survives a panic reboot and a watc
 
 ## Building and installing a full slot
 
+> [!WARNING]
+> **Stop if the panel is stock or its layout is unknown.** These commands assume an existing legacy installation ([#251](https://github.com/bzumik1/wallview/issues/251)). Starting a full development image can [format Android `userdata`](#browser-file-system-userdata) even with WebKit selected. See [what each path changes](bring-up-guide.md#what-changes-on-the-panel).
+
 The install commands below (`install-panel.sh <ip> primary`, `install-panel.sh <ip> golden`, `wallview-boot promote`) are for the legacy layout only; they would bypass the state record, and nothing in the tools refuses them on an A/B panel yet (#237 covers `install-panel.sh <ip> primary` and `wallview-boot promote`). On the A/B layout updates are RAUC bundles installed through the update entity ([OTA](ota.md)), and `golden` is written only by `wallview-state write-golden`.
 
 ```
