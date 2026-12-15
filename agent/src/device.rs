@@ -11,6 +11,7 @@ use crate::command;
 use crate::dark_room::DarkRoom;
 use crate::engine::Engine;
 use crate::kiosk::{self, Restart, Running};
+use crate::kiosk_browser::KioskBrowser;
 use crate::language::{Choice, Language};
 use crate::backlight_sign::{forget_level, remember_level, restore_level, Sign, LEVEL_FILE};
 use crate::brightness::{Backlight, Brightness, Curve};
@@ -95,6 +96,7 @@ pub struct Device {
     pub update: Update,
     pub engine: Engine,
     pub tokens: Tokens,
+    pub kiosk_browser: KioskBrowser,
 }
 
 fn valid_pairing_secret(secret: &str) -> bool {
@@ -189,6 +191,7 @@ impl Device {
             update,
             engine: Engine::default(),
             tokens: Tokens::default(),
+            kiosk_browser: KioskBrowser::default(),
         }
     }
 

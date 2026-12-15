@@ -9,6 +9,7 @@ on:
       - "buildroot/board/wallview/rootfs-overlay/usr/lib/wallview/**"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S07wallview-log"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S08wallview-userdata"
+      - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S99wallview-kiosk"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S10wallview-bluetooth-firmware"
       - "buildroot/board/wallview/rootfs-overlay/etc/e2fsck.conf"
       - "initramfs/wallview-boot"
@@ -17,6 +18,7 @@ on:
       - "tests/shutdown/**"
       - "tests/logging/**"
       - "tests/userdata/**"
+      - "tests/kiosk/**"
       - "tests/bluetooth/**"
       - ".github/workflows/shell-tests.yml"
   pull_request:
@@ -25,6 +27,7 @@ on:
       - "buildroot/board/wallview/rootfs-overlay/usr/lib/wallview/**"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S07wallview-log"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S08wallview-userdata"
+      - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S99wallview-kiosk"
       - "buildroot/board/wallview/rootfs-overlay/etc/init.d/S10wallview-bluetooth-firmware"
       - "buildroot/board/wallview/rootfs-overlay/etc/e2fsck.conf"
       - "initramfs/wallview-boot"
@@ -33,6 +36,7 @@ on:
       - "tests/shutdown/**"
       - "tests/logging/**"
       - "tests/userdata/**"
+      - "tests/kiosk/**"
       - "tests/bluetooth/**"
       - ".github/workflows/shell-tests.yml"
 
@@ -51,6 +55,8 @@ jobs:
         run: TEST_SHELL=dash sh tests/shutdown/test-inittab.sh
       - name: Browser file system on userdata
         run: sudo sh tests/userdata/test-userdata.sh
+      - name: Kiosk service lock
+        run: sudo env TEST_SHELL=dash sh tests/kiosk/test-s99.sh
       - name: Bluetooth firmware from the vendor partition
         run: sudo TEST_SHELL=dash sh tests/bluetooth/test-bluetooth-firmware.sh
       - name: Bluetooth firmware with BusyBox applets
