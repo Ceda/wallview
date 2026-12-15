@@ -3,7 +3,7 @@ import type { HassEntity, HomeAssistant } from "../hass";
 import { t } from "../i18n";
 import { icon, type IconName } from "../icons";
 import { entityName } from "../names";
-import { PressController } from "../press";
+import { type HoldClaim, HoldController, PressController } from "../press";
 import { background, disabledOpacity, tokens } from "../tokens";
 
 export const SEND_INTERVAL_MS = 250;
@@ -151,63 +151,6 @@ export class Expect {
   }
 }
 
-export class HoldController {
-  private timer = 0;
-  private target?: HTMLElement;
-  private x = 0;
-  private y = 0;
-
-  constructor(
-    private readonly host: HTMLElement,
-    private readonly done: (target: HTMLElement) => void,
-    private readonly allowed: (target: HTMLElement) => boolean,
-  ) {}
-
-  attach(): void {
-    this.host.addEventListener("pointerdown", this.down);
-    this.host.addEventListener("pointermove", this.move);
-    this.host.addEventListener("pointerup", this.cancel);
-    this.host.addEventListener("pointercancel", this.cancel);
-    this.host.addEventListener("pointerleave", this.cancel);
-  }
-
-  detach(): void {
-    this.host.removeEventListener("pointerdown", this.down);
-    this.host.removeEventListener("pointermove", this.move);
-    this.host.removeEventListener("pointerup", this.cancel);
-    this.host.removeEventListener("pointercancel", this.cancel);
-    this.host.removeEventListener("pointerleave", this.cancel);
-    this.cancel();
-  }
-
-  private down = (event: PointerEvent): void => {
-    if (!event.isPrimary || this.target) return;
-    const target = event.composedPath().find((n) => n instanceof HTMLElement && n.dataset.hold) as HTMLElement | undefined;
-    if (!target || target.hasAttribute("disabled") || !this.allowed(target)) return;
-    this.target = target;
-    this.x = event.clientX;
-    this.y = event.clientY;
-    target.toggleAttribute("data-holding", true);
-    this.timer = window.setTimeout(() => {
-      const t = this.target;
-      this.reset();
-      if (t) this.done(t);
-    }, Number(target.dataset.hold) || HOLD_MS);
-  };
-
-  private move = (event: PointerEvent): void => {
-    if (this.target && Math.hypot(event.clientX - this.x, event.clientY - this.y) > SLOP) this.cancel();
-  };
-
-  private cancel = (): void => this.reset();
-
-  private reset(): void {
-    window.clearTimeout(this.timer);
-    this.target?.removeAttribute("data-holding");
-    this.target = undefined;
-  }
-}
-
 const INACTIVE_CONTROLS = ".btn,.chip,.round,.power,.cbtn,.sw,.mode,.row,.r,.pill,.dial,.win,.door,.ctl,.vol,.art,.trk,.prog,.val,.state,.target,.vals,.tcap,.hint";
 
 const whenInactive = (selector: string) => unsafeCSS([":host([offline])", ":host([unavailable])"].map((host) => `${host} ${selector}`).join(","));
@@ -263,13 +206,10 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
     tap: (target) => this.tap(target),
     pressed: (target, on) => target.toggleAttribute("data-pressed", on && this.answers(target)),
   });
-  private hold = new HoldController(
-    this,
-    (target) => {
-      if (!this.inactive) this.onHold(target.dataset.action ?? "", target);
-    },
-    (target) => this.answers(target),
-  );
+  private hold = new HoldController(this, {
+    claim: (target) => this.holdClaim(target),
+    done: (target, claim) => this.onHold(claim.action, target),
+  });
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -302,6 +242,7 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   setActive(active: boolean): void {
     if (active === this.isActive) return;
     this.isActive = active;
+    if (!active) this.hold.cancel();
     this.activeChanged();
   }
 
@@ -333,7 +274,14 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   protected flushPending(): void {}
 
   protected resetState(): void {
+    this.hold.cancel();
     this.expect.clear();
+  }
+
+  private holdClaim(target: HTMLElement): HoldClaim | undefined {
+    if (!this.answers(target)) return undefined;
+    const action = target.dataset.action ?? "";
+    return { key: `${this.config.entity}|${action}|${this.stateObj?.state}`, action, ms: Number(target.dataset.hold) || HOLD_MS };
   }
 
   setConfig(config: C): void {
@@ -348,6 +296,7 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
+    this.hold.verify();
     if (this.hass) this.expect.check(this.hass);
     this.toggleAttribute("unavailable", this.unavailable);
     if (!this.overlay) this.toggleAttribute("offline", this.disconnected);
