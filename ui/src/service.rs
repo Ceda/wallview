@@ -754,6 +754,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     presenter.show_strip(centre.frame())?;
                 } else if presenter.striped() {
                     presenter.unmap()?;
+                    touches = Touches::default();
                 }
             }
         }

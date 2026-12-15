@@ -335,12 +335,6 @@ impl Presenter {
         let sheet = layer();
         sheet.subsurface.place_above(&scrim.surface);
         drawer.layers = Some(Layers { scrim, sheet });
-        drawer.current = None;
-        drawer.attach = None;
-        drawer.version = None;
-        drawer.scrim_level = None;
-        drawer.committed = None;
-        drawer.pending = None;
     }
 
     pub fn map(&mut self) -> Result<(), String> {
@@ -728,15 +722,18 @@ impl Presenter {
             window.surface.set_input_region(Some(&input));
             input.destroy();
         }
-        drawer.serial += 1;
-        layers.sheet.surface.frame(&self.handle, SheetSerial(drawer.serial));
-        if let Some(presentation) = &self.presentation {
-            presentation.feedback(&layers.sheet.surface, &self.handle, SheetSerial(drawer.serial));
+        let shows = drawer.current.is_some();
+        if shows {
+            drawer.serial += 1;
+            layers.sheet.surface.frame(&self.handle, SheetSerial(drawer.serial));
+            if let Some(presentation) = &self.presentation {
+                presentation.feedback(&layers.sheet.surface, &self.handle, SheetSerial(drawer.serial));
+            }
         }
         layers.scrim.surface.commit();
         layers.sheet.surface.commit();
         window.surface.commit();
-        drawer.pending = Some((drawer.serial, now_ns()));
+        drawer.pending = shows.then(|| (drawer.serial, now_ns()));
         drawer.committed = Some((frame, covering));
         self.window = Some(window);
         self.queue.flush().map_err(|error| format!("wayland: {error}"))
