@@ -16,16 +16,18 @@ The panel identifies itself honestly: manufacturer "WallView", model "Sonoff NSP
 
 ## Handing over a panel
 
-Keep the panel and the old Home Assistant online on a trusted network. In **Settings → Devices & services** on the old instance, remove the entries for this panel in order.
+Keep the panel and the old Home Assistant online on a trusted network. In **Settings → Devices & services** on the old instance, remove the entries for this panel in order. If either side is offline or the API key was supplied manually, read the exceptions below before starting.
 
-1. Remove the panel's **WallView** entry first, if present. This revokes its recorded refresh token and lets WallView restore the previous page over ESPHome if the WallView dashboard is still selected. Check the log for restoration warnings while the panel is connected. Revoke any separate manual login on the old user's **Profile → Security** page.
+1. Remove the panel's **WallView** entry first, if present. This revokes its recorded refresh token and lets WallView restore the previous page over ESPHome if the WallView dashboard is still selected. Check the log for restoration warnings while the panel is connected. For a manual sign-in, open **Profile → Security** as the person who signed in on the panel and revoke that browser session. Repeat for each personal account used on the panel.
 2. Remove the panel's **ESPHome** entry. Home Assistant opens an encrypted connection and asks the panel to clear the key that Home Assistant provisioned.
-3. Verify both results. The kiosk must restart signed out and the panel must advertise that it is ready for key provisioning again (`api_provisioning=zero-psk` in its ESPHome discovery record). A missing entry in Home Assistant alone proves neither. Once the key is clear, the first client to provision one controls the panel.
+3. For a key provisioned by Home Assistant, verify both results. The kiosk must restart signed out and the panel must advertise that it is ready for key provisioning again (look for `api_provisioning=zero-psk` in the ESPHome service record with an mDNS browser). A missing entry in Home Assistant alone proves neither. Once the key is clear, the first client to provision one controls the panel. It can point a signed-out kiosk at another origin through **Dashboard URL**. The [design that reserves the origin for pairing](panel-ui.md#home-assistant-entities) is planned.
 4. Before giving the panel to someone else, confirm that the old sessions have been revoked and securely erase the previous owner's local data, including browser profiles, saved credentials, Wi-Fi settings, dashboard URLs and any radio network keys. Removing the entries does not erase all of this data. If you cannot verify removal, keep the panel. For a move between your own instances, [add the panel](#adding-the-panel) on the intended network and check its Dashboard URL before approving kiosk sign-in.
 
 **If either side is offline**, revoke the old sessions as soon as the old instance is available. If ESPHome was removed while the panel was unreachable, the old instance keeps its provisioned key. Add the panel back to ESPHome there and repeat the removal with the panel connected.
 
-**For a manually supplied key**, arrange an authenticated key reset. Home Assistant only clears keys it provisioned itself. Never delete the key file by hand. Keep the panel isolated until you can verify revocation, key clearing and local cleanup.
+**For a manually supplied key**, Home Assistant cannot clear the key on removal. The [key-reset prompt](panel-ui.md#confirmation-prompts) is planned. Current builds require owner access over SSH for this fallback.
+
+If you own the panel and are keeping it, revoke the old sessions first. On a trusted, isolated network, with no update or radio operation in progress, follow [SSH recovery](recovery.md#no-network-or-ssh) to clear the key and restart the agent. This bypasses normal sign-out and leaves local credentials in place. After adding the panel to ESPHome on the new server, press **Sign in again** to clear the agent's saved sign-in. Verify **Dashboard URL** before approving kiosk sign-in. If the old sessions or local cleanup cannot be verified, keep the panel isolated and do not transfer it.
 
 ## Dashboard
 
