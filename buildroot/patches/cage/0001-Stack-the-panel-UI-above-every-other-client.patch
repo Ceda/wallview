@@ -28,10 +28,10 @@ Upstream: N/A WallView specific
  seat.c      | 32 +++++++++++++++++++++++++++++---
  seat.h      |  2 ++
  server.h    |  6 ++++++
- view.c      | 28 +++++++++++++++++++++-------
+ view.c      | 32 +++++++++++++++++++++++++-------
  view.h      |  1 +
  xdg_shell.c |  4 ++++
- 7 files changed, 105 insertions(+), 10 deletions(-)
+ 7 files changed, 109 insertions(+), 10 deletions(-)
 
 diff --git a/cage.c b/cage.c
 index 9b7c510..b903277 100644
@@ -239,7 +239,7 @@ index 00c2a61..8b1f905 100644
  
  #endif
 diff --git a/view.c b/view.c
-index 8cbeb5e..f90534e 100644
+index 8cbeb5e..7da8925 100644
 --- a/view.c
 +++ b/view.c
 @@ -91,6 +91,15 @@ view_center(struct cg_view *view, struct wlr_box *layout_box)
@@ -249,7 +249,7 @@ index 8cbeb5e..f90534e 100644
 +	if (view->is_ui) {
 +		view->lx = 0;
 +		view->ly = 0;
-+		if (view->scene_tree) {
++		if (view->wlr_surface) {
 +			wlr_scene_node_set_position(&view->scene_tree->node, 0, 0);
 +		}
 +		return;
@@ -279,7 +279,7 @@ index 8cbeb5e..f90534e 100644
  	if (!view->scene_tree) {
  		wl_resource_post_no_memory(surface->resource);
  		return;
-@@ -158,12 +170,14 @@ view_destroy(struct cg_view *view)
+@@ -158,12 +170,18 @@ view_destroy(struct cg_view *view)
  
  	view->impl->destroy(view);
  
@@ -288,6 +288,10 @@ index 8cbeb5e..f90534e 100644
 -	if (!empty) {
 -		struct cg_view *prev = wl_container_of(server->views.next, prev, link);
 -		seat_set_focus(server->seat, prev);
++	if (seat_get_focus(server->seat)) {
++		return;
++	}
++
 +	struct cg_view *next;
 +	wl_list_for_each (next, &server->views, link) {
 +		if (!next->is_ui) {
