@@ -56,7 +56,37 @@ pub fn slider_area(slider: Slider) -> Area {
     }
 }
 
-pub fn target_at(x: f64, y: f64) -> Target {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    cuts: Option<[f64; SEGMENTS - 1]>,
+}
+
+impl Default for Layout {
+    fn default() -> Layout {
+        let third = VOICE.width / SEGMENTS as f64;
+        Layout { cuts: Some([VOICE.x + third, VOICE.x + 2.0 * third]) }
+    }
+}
+
+impl Layout {
+    pub fn segments(cells: [Area; SEGMENTS]) -> Layout {
+        let cut = |left: Area, right: Area| (left.x + left.width + right.x) / 2.0;
+        Layout { cuts: Some([cut(cells[0], cells[1]), cut(cells[1], cells[2])]) }
+    }
+
+    pub fn without_segments() -> Layout {
+        Layout { cuts: None }
+    }
+
+    fn segment_at(&self, x: f64) -> Target {
+        match self.cuts {
+            Some(cuts) => Target::Segment(cuts.iter().filter(|cut| x >= **cut).count()),
+            None => Target::Nothing,
+        }
+    }
+}
+
+pub fn target_at(layout: &Layout, x: f64, y: f64) -> Target {
     if BRIGHTNESS.contains(x, y) {
         Target::Slider(Slider::Brightness)
     } else if VOLUME.contains(x, y) {
@@ -64,7 +94,7 @@ pub fn target_at(x: f64, y: f64) -> Target {
     } else if AUTO.contains(x, y) {
         Target::Auto
     } else if VOICE.contains(x, y) {
-        Target::Segment(((x - VOICE.x) / (VOICE.width / SEGMENTS as f64)) as usize)
+        layout.segment_at(x)
     } else if MUTE.contains(x, y) {
         Target::Mute
     } else if DISPLAY_OFF.contains(x, y) {
@@ -84,6 +114,8 @@ mod tests {
 
     #[test]
     fn every_control_is_found_at_its_centre_and_the_gaps_are_nothing() {
+        let layout = Layout::default();
+        let target_at = |x, y| target_at(&layout, x, y);
         let centre = |area: Area| (area.x + area.width / 2.0, area.y + area.height / 2.0);
         let found = |area: Area| target_at(centre(area).0, centre(area).1);
         assert_eq!(found(BRIGHTNESS), Target::Slider(Slider::Brightness));
@@ -115,5 +147,24 @@ mod tests {
                 assert!(apart, "{area:?} overlaps {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn segments_are_found_by_the_edges_the_painter_used() {
+        let cell = |x: f64, width: f64| Area::new(x, 177.0, width, 38.0);
+        let layout = Layout::segments([cell(17.0, 60.0), cell(81.0, 120.0), cell(205.0, 90.0)]);
+        let at = |x: f64| target_at(&layout, x, 190.0);
+        assert_eq!(at(17.0), Target::Segment(0));
+        assert_eq!(at(78.9), Target::Segment(0));
+        assert_eq!(at(79.1), Target::Segment(1));
+        assert_eq!(at(202.9), Target::Segment(1));
+        assert_eq!(at(203.1), Target::Segment(2));
+        assert_eq!(at(300.0), Target::Segment(2));
+    }
+
+    #[test]
+    fn a_muted_row_has_no_segments() {
+        assert_eq!(target_at(&Layout::without_segments(), 160.0, 190.0), Target::Nothing);
+        assert_eq!(target_at(&Layout::without_segments(), 160.0, 140.0), Target::Slider(Slider::Volume));
     }
 }

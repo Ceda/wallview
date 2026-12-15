@@ -1,6 +1,6 @@
 use tiny_skia::{Color, Pixmap};
 
-use crate::control::{self, Area, SHEET};
+use crate::control::{self, Area, Layout, SHEET};
 use crate::paint::{rgb, rgba, Canvas, Frame, Icon, SIZE};
 use crate::strings::Strings;
 use crate::text::{plain, Align, Fonts, Style, Weight};
@@ -123,12 +123,12 @@ fn header(canvas: &mut Canvas, controls: &Controls, strings: &Strings) {
     with_icon(canvas, &AUTO, 16.0, strings.cc_auto, chip, label(Weight::Medium, 14.0), colour);
 }
 
-fn voice(canvas: &mut Canvas, controls: &Controls, strings: &Strings) {
+fn voice(canvas: &mut Canvas, controls: &Controls, strings: &Strings) -> Layout {
     let area = control::VOICE;
     if controls.muted {
         canvas.rounded_rect(area.x as f32, area.y as f32, area.width as f32, area.height as f32, RADIUS, blend(ERROR, 0.10), None);
         with_icon(canvas, &MIC_OFF, 20.0, strings.cc_mic_off, area, label(Weight::Medium, 14.0), rgb(ERROR_PALE));
-        return;
+        return Layout::without_segments();
     }
     track(canvas, area);
     let names = [strings.cc_off, strings.cc_button, strings.cc_wake_word];
@@ -148,9 +148,11 @@ fn voice(canvas: &mut Canvas, controls: &Controls, strings: &Strings) {
     let inner = area.width - 10.0 - 4.0 * (names.len() as f64 - 1.0);
     let share = (inner - natural.iter().sum::<f64>()) / names.len() as f64;
     let mut left = area.x + 5.0;
+    let mut cells = [area; control::SEGMENTS];
     for (index, name) in names.iter().enumerate() {
         let width = natural[index] + share;
         let cell = Area { x: left, y: area.y + 5.0, width, height: area.height - 10.0 };
+        cells[index] = cell;
         left += width + 4.0;
         let weight = if index == active { Weight::SemiBold } else { Weight::Medium };
         if index == active {
@@ -159,6 +161,7 @@ fn voice(canvas: &mut Canvas, controls: &Controls, strings: &Strings) {
         let colour = if index == active { rgb(TEXT) } else { rgb(TEXT_2) };
         centred(canvas, name, cell, label(weight, 14.0), colour);
     }
+    Layout::segments(cells)
 }
 
 fn blend(color: u32, alpha: f32) -> Color {
@@ -192,19 +195,26 @@ fn foot(canvas: &mut Canvas, strings: &Strings) {
     canvas.icon(&INFO, 288.0, 288.0, ICON, rgb(TEXT_3), 1.6);
 }
 
-pub fn draw(fonts: &Fonts, strings: &Strings, controls: &Controls) -> (Pixmap, Vec<String>, Vec<String>) {
+pub struct Sheet {
+    pub pixmap: Pixmap,
+    pub layout: Layout,
+    pub clipped: Vec<String>,
+    pub shortened: Vec<String>,
+}
+
+pub fn draw(fonts: &Fonts, strings: &Strings, controls: &Controls) -> Sheet {
     let mut canvas = Canvas::new(fonts, rgb(SURFACE));
     header(&mut canvas, controls, strings);
     slider(&mut canvas, control::BRIGHTNESS, controls.brightness, &SUN);
     value(&mut canvas, control::BRIGHTNESS, controls.brightness);
     slider(&mut canvas, control::VOLUME, controls.volume, &SPEAKER);
     value(&mut canvas, control::VOLUME, controls.volume);
-    voice(&mut canvas, controls, strings);
+    let layout = voice(&mut canvas, controls, strings);
     buttons(&mut canvas, controls, strings);
     foot(&mut canvas, strings);
     let edge = rgba(BORDER, 1.0);
     canvas.rounded_rect(0.0, SHEET as f32 - 1.0, 480.0 / 1.5, 1.0, 0.0, edge, None);
-    (canvas.pixmap, canvas.clipped, canvas.shortened)
+    Sheet { pixmap: canvas.pixmap, layout, clipped: canvas.clipped, shortened: canvas.shortened }
 }
 
 #[cfg(target_os = "linux")]

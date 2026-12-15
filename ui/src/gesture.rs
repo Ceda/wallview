@@ -1,4 +1,4 @@
-use crate::control::{self, Slider, Target, SHEET, STRIP};
+use crate::control::{self, Layout, Slider, Target, SHEET, STRIP};
 use crate::touch::Contact;
 
 pub const SCALE: f64 = 1.5;
@@ -99,11 +99,12 @@ pub struct Recognizer {
     history: Vec<(f64, f64)>,
     anchor: Option<Anchor>,
     outputs: Vec<Output>,
+    layout: Layout,
 }
 
 impl Default for Recognizer {
     fn default() -> Self {
-        Recognizer { mode: Mode::Idle, edge: 0.0, history: Vec::new(), anchor: None, outputs: Vec::new() }
+        Recognizer { mode: Mode::Idle, edge: 0.0, history: Vec::new(), anchor: None, outputs: Vec::new(), layout: Layout::default() }
     }
 }
 
@@ -123,6 +124,10 @@ impl Recognizer {
     pub fn frame(&self) -> Frame {
         let edge = (self.edge * SCALE).round().clamp(0.0, SHEET * SCALE) as i32;
         Frame { edge, full: edge >= 1 || !matches!(self.mode, Mode::Idle | Mode::Dead { .. }) }
+    }
+
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.layout = layout;
     }
 
     pub fn animating(&self) -> bool {
@@ -244,7 +249,7 @@ impl Recognizer {
             }
             Mode::Open => {
                 self.begin(x, y, now);
-                self.mode = match control::target_at(x, y) {
+                self.mode = match control::target_at(&self.layout, x, y) {
                     Target::Slider(slider) => Mode::Slider { id, slider, x, y, dragging: false },
                     target => Mode::Pressed { id, x, y, target },
                 };
@@ -721,6 +726,44 @@ mod tests {
         trace.up(1);
         assert!(trace.outputs().is_empty());
         assert_eq!(trace.recognizer.frame(), OPEN);
+    }
+
+    #[test]
+    fn a_cancelled_press_or_slider_drag_keeps_the_sheet_open() {
+        let mut trace = Trace::opened();
+        trace.down(1, 100.0, 250.0);
+        trace.recognizer.touch(Contact::Cancel, trace.now);
+        assert!(trace.outputs().is_empty());
+        trace.wait(500.0);
+        assert_eq!(trace.recognizer.frame(), OPEN);
+        assert!(!trace.recognizer.holding());
+
+        trace.down(1, 100.0, 80.0);
+        trace.to(1, 140.0, 82.0, 60.0);
+        trace.outputs();
+        trace.recognizer.touch(Contact::Cancel, trace.now);
+        assert!(matches!(trace.outputs().last(), Some(Output::Slider { phase: Phase::End, .. })));
+        trace.wait(500.0);
+        assert_eq!(trace.recognizer.frame(), OPEN);
+    }
+
+    #[test]
+    fn a_segment_is_taken_from_the_edges_the_painter_used() {
+        let mut trace = Trace::opened();
+        let cell = |x: f64, width: f64| control::Area { x, y: 177.0, width, height: 38.0 };
+        trace.recognizer.set_layout(Layout::segments([cell(17.0, 60.0), cell(81.0, 120.0), cell(205.0, 90.0)]));
+        trace.down(1, 70.0, 200.0);
+        trace.up(1);
+        trace.down(1, 90.0, 200.0);
+        trace.up(1);
+        trace.down(1, 210.0, 200.0);
+        trace.up(1);
+        let targets: Vec<Target> = trace
+            .outputs()
+            .into_iter()
+            .filter_map(|output| if let Output::Tap { target, .. } = output { Some(target) } else { None })
+            .collect();
+        assert_eq!(targets, vec![Target::Segment(0), Target::Segment(1), Target::Segment(2)]);
     }
 
     #[test]
