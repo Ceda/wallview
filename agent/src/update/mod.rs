@@ -160,8 +160,16 @@ pub fn read_status() -> Option<Status> {
     command::output(STATE_TOOL, &["status"], TOOL_LIMIT).map(|text| Status::parse(&text))
 }
 
-fn read_pending() -> Option<Pending> {
-    fs::read_to_string(PENDING_FILE).ok().and_then(|text| Pending::parse(&text))
+fn read_record<T>(path: &str, parse: impl FnOnce(&str) -> Option<T>) -> std::io::Result<Option<T>> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(&text).map(Some).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid record in {path}"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_pending() -> std::io::Result<Option<Pending>> {
+    read_record(PENDING_FILE, Pending::parse)
 }
 
 fn write_pending(pending: &Pending) -> Result<(), String> {
@@ -200,16 +208,19 @@ fn forget_switch(status: Option<&Status>) {
     }
 }
 
-fn commit_result(outcome: &Outcome, hold: Option<&Hold>, switched: Option<Slot>, pending: bool) -> std::io::Result<()> {
+fn commit_result(outcome: &Outcome, pending: bool) -> std::io::Result<()> {
     if !storage::ready() {
         return Err(std::io::Error::other("/data is not ready"));
     }
-    if let Some(hold) = hold {
+    if pending && read_pending()?.is_some_and(|record| record.id != outcome.id) {
+        return Err(std::io::Error::other("the pending update id changed"));
+    }
+    if let Some(hold) = &outcome.hold {
         let text = format!("version={}\nreason={}\n", hold.version, outcome::one_line(&hold.reason));
         storage::write_durably(HOLD_FILE, text.as_bytes())?;
     }
     storage::write_durably(RESULT_FILE, outcome.format().as_bytes())?;
-    if let Some(slot) = switched {
+    if let Some(slot) = outcome.switched {
         storage::write_durably(SWITCHED_FILE, format!("{}\n", slot.letter()).as_bytes())?;
     }
     if pending {
@@ -237,7 +248,7 @@ fn ready_for_change() -> Result<Slot, String> {
         return Err("/data is not ready".into());
     }
     let booted = read_status().ok_or("cannot read the A/B state")?.ready_for_change()?;
-    if read_pending().is_some() {
+    if read_pending().map_err(|_| "cannot read the pending update")?.is_some() {
         return Err("an earlier update has not finished".into());
     }
     Ok(booted)
@@ -489,6 +500,10 @@ impl Update {
             crate::log_notice!("update: an update is already running, the command is ignored");
             return None;
         }
+        if !matches!(read_pending(), Ok(None)) {
+            crate::log_notice!("update: waiting for the earlier update record");
+            return None;
+        }
         state.busy = true;
         self.shared.changing.store(true, Ordering::SeqCst);
         drop(state);
@@ -570,7 +585,7 @@ impl Update {
                 if failure.written {
                     release_reboots();
                 }
-                let id = (recorded || read_pending().as_ref() == Some(&pending)).then_some(pending.id);
+                let id = (recorded || read_pending().ok().flatten().as_ref() == Some(&pending)).then_some(pending.id);
                 self.conclude(Finished { result: failure.result, version, reason: failure.reason, hold: None, switched: None, id });
             }
         }
@@ -594,7 +609,7 @@ impl Update {
         };
         let pending = new_pending(Kind::Previous, &version, &running, target);
         if let Err(reason) = write_pending(&pending) {
-            let id = (read_pending().as_ref() == Some(&pending)).then_some(pending.id);
+            let id = (read_pending().ok().flatten().as_ref() == Some(&pending)).then_some(pending.id);
             return self.conclude(Finished { id, ..failed(&version, reason) });
         }
         if !command::run(BOOT_TOOL, &["hold", REBOOT_HOLD_SECONDS], TOOL_LIMIT) {
@@ -629,28 +644,34 @@ impl Update {
     }
 
     fn conclude(&self, finished: Finished) {
+        let pending = finished.id.is_some();
         let outcome = Outcome {
             result: finished.result,
             version: finished.version,
             reason: outcome::one_line(&finished.reason),
-            id: finished.id.clone().unwrap_or_else(|| format!("{:016x}", random_number())),
+            id: finished.id.unwrap_or_else(|| format!("{:016x}", random_number())),
             stored: false,
+            hold: finished.hold,
+            switched: finished.switched,
         };
-        if let Some(hold) = &finished.hold {
+        self.save_result(outcome, pending);
+    }
+
+    fn save_result(&self, outcome: Outcome, pending: bool) {
+        if let Some(hold) = &outcome.hold {
             let _store = self.shared.store.lock().unwrap();
             let mut state = self.shared.state.lock().unwrap();
             state.hold = Some(hold.clone());
             state.saving_hold = true;
         }
-        let pending = finished.id.is_some();
         let mut delay = START_POLL;
         loop {
             let store = self.shared.store.lock().unwrap();
-            let result = commit_result(&outcome, finished.hold.as_ref(), finished.switched, pending);
+            let result = commit_result(&outcome, pending);
             drop(store);
             let Err(error) = result else { break };
             crate::log_warning!("update: cannot store the update result: {error}");
-            if !pending && finished.switched.is_none() {
+            if !pending && outcome.switched.is_none() {
                 break;
             }
             self.show(Live::new(Phase::Unknown, &outcome.version, "waiting to save the update result on /data", None));
@@ -679,13 +700,25 @@ impl Update {
         self.changed();
     }
 
-    fn load_result(&self) {
-        let stored = fs::read_to_string(RESULT_FILE).ok().and_then(|text| Outcome::parse(&text));
-        let mut state = self.shared.state.lock().unwrap();
-        if state.outcome.is_none() && stored.is_some() {
-            state.outcome = stored;
-            drop(state);
-            self.changed();
+    fn recovery_records(&self) -> (Option<Pending>, Option<Outcome>) {
+        let mut delay = START_POLL;
+        loop {
+            let records = read_pending().and_then(|pending| {
+                let stored = read_record(RESULT_FILE, Outcome::parse);
+                if pending.is_none() {
+                    return Ok((None, stored.ok().flatten()));
+                }
+                Ok((pending, stored?))
+            });
+            match records {
+                Ok(records) => return records,
+                Err(error) => {
+                    crate::log_warning!("update: cannot read the update records: {error}");
+                    self.show(Live::new(Phase::Unknown, "", "waiting to read the update records on /data", None));
+                    thread::sleep(delay);
+                    delay = (delay * 2).min(WAIT_INTERVAL);
+                }
+            }
         }
     }
 
@@ -697,8 +730,25 @@ impl Update {
             }
             state.busy = true;
         }
+        let (pending, stored) = self.recovery_records();
+        if let Some(outcome) = stored {
+            match &pending {
+                Some(record) if record.id == outcome.id => {
+                    self.save_result(outcome, true);
+                    return None;
+                }
+                None => {
+                    let mut state = self.shared.state.lock().unwrap();
+                    if state.outcome.is_none() {
+                        state.outcome = Some(outcome);
+                        drop(state);
+                        self.changed();
+                    }
+                }
+                _ => {}
+            }
+        }
         let status = read_status();
-        let pending = read_pending();
         forget_switch(status.as_ref());
         let writing = pending.as_ref().is_some_and(still_writing);
         let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported_switch(), os_release::version_or_unknown(), writing);
@@ -842,9 +892,6 @@ pub fn run(update: Update) {
 pub fn watch(update: Update) {
     install::unmount();
     storage::wait_until_ready("the update result");
-    if read_pending().is_none() {
-        update.load_result();
-    }
     while let Some(interval) = update.settle(false) {
         thread::sleep(interval);
     }

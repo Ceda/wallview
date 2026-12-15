@@ -212,6 +212,50 @@ class Panel:
         return await self.last_update(phase, timeout, fields(RESULT).get("reason"))
 
 
+async def recover_records(panel, check):
+    set_running("2026.12.0")
+    set_status(b=("bad", "trial-failed", "2026.11.0"))
+    write_pending()
+    with open(RESULT, "w") as file:
+        file.write("result=refused\nversion=2026.12.1\nreason=pre-install refused\nid=00000000000000aa\n")
+    await panel.start()
+    await panel.wait(lambda: not os.path.exists(PENDING) and panel.text(LAST_UPDATE), 5)
+    check("a stored refusal wins over a stale trial failure", fields(RESULT).get("result") == "refused" and not os.path.exists(PENDING)
+          and not os.path.exists(HOLD) and panel.text(LAST_UPDATE) == "refused" and not incident("update_rolled_back"))
+    await panel.stop()
+    set_status()
+    for broken, identifier in [("unreadable", "00000000000000ab"), ("invalid", "00000000000000ac")]:
+        clear_logs()
+        if broken == "unreadable":
+            os.mkdir(PENDING)
+        else:
+            with open(PENDING, "w") as file:
+                file.write("kind=install\n")
+        before = read(RESULT)
+        await panel.start()
+        await panel.wait(lambda: panel.text(LAST_UPDATE), 5)
+        panel.client.button_command(PREVIOUS_VERSION)
+        await asyncio.sleep(0.5)
+        check(f"an {broken} pending record blocks changes and earlier results", panel.text(LAST_UPDATE) == "unknown"
+              and read(RESULT) == before and not panel.events and "wallview-ab" not in read(CALLS) and "reboot" not in read(CALLS))
+        if os.path.isdir(PENDING):
+            os.rmdir(PENDING)
+        write_pending(identifier=identifier)
+        check(f"the watcher retries the {broken} record with its own id", await panel.wait(lambda: not os.path.exists(PENDING)
+              and fields(RESULT).get("id") == identifier and fields(RESULT).get("result") == "failed", 10))
+        await panel.stop()
+    write_pending(identifier="00000000000000ad")
+    with open(RESULT, "w") as file:
+        file.write("result=good\nversion=2026.12.1\nreason=\nid=00000000000000ad\nhold_version=2026.12.0\nhold_reason=left\nswitched=A\n")
+    await panel.start()
+    check("recovery finishes the saved hold and switch before clearing pending", await panel.wait(lambda: not os.path.exists(PENDING))
+          and fields(HOLD) == {"version": "2026.12.0", "reason": "left"} and read(SWITCHED).strip() == "A" and fields(RESULT).get("result") == "good")
+    await panel.stop()
+    for path in (PENDING, RESULT, HOLD, SWITCHED):
+        if os.path.exists(path):
+            os.remove(path)
+
+
 async def main():
     results = []
 
@@ -219,6 +263,7 @@ async def main():
         results.append((name, bool(passed)))
 
     panel = Panel()
+    await recover_records(panel, check)
     set_running("2026.12.0")
     set_status()
     await panel.start()

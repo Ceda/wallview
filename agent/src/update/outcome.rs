@@ -162,6 +162,8 @@ pub struct Outcome {
     pub reason: String,
     pub id: String,
     pub stored: bool,
+    pub hold: Option<Hold>,
+    pub switched: Option<Slot>,
 }
 
 impl Outcome {
@@ -174,11 +176,23 @@ impl Outcome {
             reason: field(text, "reason").unwrap_or_default().into(),
             id: id.into(),
             stored: true,
+            hold: field(text, "hold_version").map(|version| Hold {
+                version: version.into(),
+                reason: field(text, "hold_reason").unwrap_or_default().into(),
+            }),
+            switched: field(text, "switched").and_then(Slot::parse),
         })
     }
 
     pub fn format(&self) -> String {
-        format!("result={}\nversion={}\nreason={}\nid={}\n", self.result.text(), self.version, one_line(&self.reason), self.id)
+        let mut text = format!("result={}\nversion={}\nreason={}\nid={}\n", self.result.text(), self.version, one_line(&self.reason), self.id);
+        if let Some(hold) = &self.hold {
+            text.push_str(&format!("hold_version={}\nhold_reason={}\n", hold.version, one_line(&hold.reason)));
+        }
+        if let Some(slot) = self.switched {
+            text.push_str(&format!("switched={}\n", slot.letter()));
+        }
+        text
     }
 
     pub fn detail(&self) -> String {
@@ -367,7 +381,15 @@ mod tests {
 
     #[test]
     fn records_survive_a_round_trip() {
-        let outcome = Outcome { result: Phase::RolledBack, version: "2026.12.1".into(), reason: "it\nfailed".into(), id: "0123abcd".into(), stored: false };
+        let outcome = Outcome {
+            result: Phase::RolledBack,
+            version: "2026.12.1".into(),
+            reason: "it\nfailed".into(),
+            id: "0123abcd".into(),
+            stored: false,
+            hold: Some(Hold { version: "2026.12.1".into(), reason: "trial".into() }),
+            switched: Some(Slot::A),
+        };
         let parsed = Outcome::parse(&outcome.format()).unwrap();
         assert_eq!(parsed, Outcome { reason: "it failed".into(), stored: true, ..outcome });
         assert_eq!(Outcome::parse("result=downloading\nid=1\n"), None);
