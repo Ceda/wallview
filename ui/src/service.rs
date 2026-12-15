@@ -1057,7 +1057,9 @@ pub fn run(options: Options) -> Result<(), String> {
         if agent_ready {
             for line in agent.read(Instant::now()) {
                 if let Some(new) = Facts::parse(&line) {
-                    centre.state(Reported::parse(&line));
+                    if control_centre {
+                        centre.state(if new.api_key { Reported::parse(&line) } else { None });
+                    }
                     facts = Some(new);
                     agent.stated = true;
                     heard = Instant::now();

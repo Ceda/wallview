@@ -73,13 +73,17 @@ impl Reported {
             "perceptual" => Curve::Perceptual,
             _ => return None,
         };
-        let level = percent(&value, "/display/auto_level");
-        let direction = value.pointer("/display/adjustment").and_then(Value::as_str);
+        let level = match value.pointer("/display/auto_level")? {
+            Value::Null => None,
+            _ => Some(percent(&value, "/display/auto_level")?),
+        };
+        let direction = value.pointer("/display/adjustment")?.as_str()?;
         let brightness = percent(&value, "/display/brightness")?;
         let adjusted = match direction {
-            Some("up") if level.is_some_and(|level| level != brightness) => Adjusted::Up,
-            Some("down") if level.is_some_and(|level| level != brightness) => Adjusted::Down,
-            _ => Adjusted::No,
+            "up" if level.is_some_and(|level| level != brightness) => Adjusted::Up,
+            "down" if level.is_some_and(|level| level != brightness) => Adjusted::Down,
+            "none" | "up" | "down" => Adjusted::No,
+            _ => return None,
         };
         let (minimum, maximum) = (percent(&value, "/display/minimum")?, percent(&value, "/display/maximum")?);
         Some(Reported {
@@ -135,7 +139,14 @@ mod tests {
 
     #[test]
     fn a_line_without_every_control_shows_nothing() {
-        for cut in ["\"auto\":true,", "\"curve\":\"linear\"", "\"volume\":32", "\"muted\":false,"] {
+        for cut in [
+            "\"auto\":true,",
+            "\"auto_level\":30,",
+            "\"adjustment\":\"none\",",
+            "\"curve\":\"linear\"",
+            "\"volume\":32",
+            "\"muted\":false,",
+        ] {
             let broken = LINE.replace(cut, "");
             assert_eq!(Reported::parse(&broken), None, "without {cut}");
         }

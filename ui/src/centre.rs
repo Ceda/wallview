@@ -9,7 +9,7 @@ use crate::fade;
 use crate::gesture::{Frame, Output, Recognizer};
 use crate::paint::Canvas;
 use crate::reported::Reported;
-use crate::sheetmath::{joined, Rows};
+use crate::sheetmath::joined;
 use crate::strings::Language;
 use crate::text::Fonts;
 use crate::touch::Contact;
@@ -46,16 +46,11 @@ pub struct Centre {
     layout: Layout,
     timing: Timing,
     master: Option<Pixmap>,
-    painted: Option<(Controls, u64)>,
-    unflushed: Option<Rows>,
+    painted: Option<(Controls, Language)>,
 }
 
 fn now() -> Duration {
     Duration::from_nanos(wayland::now_ns())
-}
-
-fn version(language: Language) -> u64 {
-    language.code().bytes().fold(1, |version, byte| version * 256 + u64::from(byte))
 }
 
 fn log(message: impl std::fmt::Display) {
@@ -70,7 +65,12 @@ impl Centre {
     pub fn state(&mut self, reported: Option<Reported>) {
         match reported {
             Some(reported) => self.model.state(reported),
-            None => self.model.disconnected(),
+            None => {
+                self.model.disconnected();
+                if self.reset() {
+                    log("closed at once without a complete authorised state");
+                }
+            }
         }
     }
 
@@ -83,41 +83,34 @@ impl Centre {
     }
 
     pub fn paint(&mut self, presenter: &mut Presenter, fonts: &Fonts, language: Language) {
-        let moment = now();
-        self.model.advance(moment);
-        let Some(controls) = self.model.controls(moment) else {
+        let Some(controls) = self.model.controls(now()) else {
             return;
         };
-        let wanted = version(language);
-        let parts: Vec<_> = match &self.painted {
-            Some((old, shown)) if *shown == wanted && self.master.is_some() => {
-                PARTS.into_iter().filter(|part| old.differs(&controls, *part)).collect()
-            }
-            _ => PARTS.to_vec(),
-        };
-        if !parts.is_empty() {
+        let mut dirty = None;
+        let previous = self.painted.filter(|(_, shown)| *shown == language && self.master.is_some());
+        if previous.is_none_or(|(old, _)| old != controls) {
             let pixmap = self.master.take().unwrap_or_else(|| control_view::blank(fonts).pixmap);
             let mut canvas = Canvas::over(fonts, pixmap);
-            for part in parts {
+            for part in PARTS {
+                if previous.is_some_and(|(old, _)| !old.differs(&controls, part)) {
+                    continue;
+                }
                 if let Some(layout) = control_view::paint(&mut canvas, part, language.strings(), &controls) {
                     self.layout = layout;
                     self.recognizer.set_layout(layout);
                 }
-                self.unflushed = joined(self.unflushed, Some(part.rows()));
+                dirty = joined(dirty, Some(part.rows()));
             }
             self.master = Some(canvas.pixmap);
         }
-        self.painted = Some((controls, wanted));
+        self.painted = Some((controls, language));
         let Some(master) = &self.master else {
             return;
         };
-        let copied = presenter.sheet_paint(wanted, self.unflushed, |target, (top, bottom)| {
+        presenter.sheet_paint(dirty, |target, (top, bottom)| {
             let (from, to) = (top as usize * ROW_BYTES, bottom as usize * ROW_BYTES);
             fade::premultiply(&master.data()[from..to], 255, &mut target[from..to]);
         });
-        if copied {
-            self.unflushed = None;
-        }
     }
 
     pub fn frame(&self) -> Frame {
@@ -131,11 +124,6 @@ impl Centre {
     pub fn step(&mut self, now_ns: u64) {
         let moment = Duration::from_nanos(now_ns);
         self.recognizer.advance(now_ns as f64 / 1e6);
-        self.model.touched(match self.recognizer.touched() {
-            Some(Target::Slider(slider)) => Touch::Slider(slider),
-            Some(target) => Touch::Press(target),
-            None => Touch::None,
-        });
         for output in self.recognizer.drain() {
             match output {
                 Output::PullStarted { after_ms } => {
@@ -156,6 +144,11 @@ impl Centre {
                 Output::Slider { slider, phase, from, x } => self.model.slider(slider, phase, from, x, moment),
             }
         }
+        self.model.touched(match self.recognizer.touched() {
+            Some(Target::Slider(slider)) => Touch::Slider(slider),
+            Some(target) => Touch::Press(target),
+            None => Touch::None,
+        });
         self.model.advance(moment);
     }
 

@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::control::{self, Slider, Target};
@@ -12,7 +11,6 @@ const NOTE: Duration = Duration::from_secs(4);
 const LIMIT_HOLD: Duration = Duration::from_millis(1500);
 const BRIGHTNESS_INTERVAL: Duration = Duration::from_millis(34);
 const VOLUME_INTERVAL: Duration = Duration::from_millis(125);
-const TOGGLE_INTERVAL: Duration = Duration::from_millis(500);
 const WAKE_FLOOR: Duration = Duration::from_millis(1);
 const VOICES: [Voice; control::SEGMENTS] = [Voice::Off, Voice::Button, Voice::WakeWord];
 
@@ -37,22 +35,6 @@ impl Message {
             Message::Voice(voice) => format!(r#"{{"type":"set","control":"voice_mode","value":"{}"}}"#, voice.key()),
         }
     }
-
-    fn lane(&self) -> Lane {
-        match self {
-            Message::Auto(_) => Lane::Auto,
-            _ => Lane::Voice,
-        }
-    }
-
-    fn control(&self) -> u8 {
-        match self {
-            Message::Auto(_) => 0,
-            Message::Mute(_) => 1,
-            Message::Voice(_) => 2,
-            Message::Slider { .. } => 3,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,12 +42,6 @@ pub enum Touch {
     None,
     Slider(Slider),
     Press(Target),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Lane {
-    Auto,
-    Voice,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,15 +66,13 @@ struct Track {
     note_until: Option<Duration>,
 }
 
-#[derive(Default)]
-struct Queue {
-    sent_at: Option<Duration>,
-    waiting: VecDeque<Message>,
-}
-
-impl Queue {
-    fn ready(&self, now: Duration) -> bool {
-        self.sent_at.is_none_or(|at| now >= at + TOGGLE_INTERVAL)
+impl Track {
+    fn deadline(&self, interval: Duration) -> Option<Duration> {
+        match self.drag {
+            Some(Drag { value, sent: Some((last, at)), .. }) if value != last => Some(at + interval),
+            Some(_) => None,
+            None => self.pending.map(|pending| pending.since + CONFIRM).or(self.note_until),
+        }
     }
 }
 
@@ -109,10 +83,16 @@ struct LimitNote {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Request<T> {
-    target: T,
+struct AutoRequest {
+    target: bool,
     clears_adjustment: bool,
     since: Duration,
+}
+
+impl AutoRequest {
+    fn matches(self, reported: Reported) -> bool {
+        reported.auto == self.target && (!self.clears_adjustment || reported.adjusted == Adjusted::No)
+    }
 }
 
 #[derive(Default)]
@@ -120,7 +100,7 @@ pub struct Model {
     reported: Option<Reported>,
     brightness: Track,
     volume: Track,
-    auto: Option<Request<bool>>,
+    auto: Option<AutoRequest>,
     auto_note: Option<Duration>,
     voice: Option<Pending<Voice>>,
     voice_note: Option<Duration>,
@@ -128,8 +108,6 @@ pub struct Model {
     mute_note: Option<Duration>,
     limit: Option<LimitNote>,
     touch: Option<Touch>,
-    auto_queue: Queue,
-    voice_queue: Queue,
     outbox: Vec<Message>,
 }
 
@@ -170,36 +148,25 @@ impl Model {
     }
 
     pub fn disconnected(&mut self) {
-        let touch = self.touch;
-        let (brightness, volume) = (self.brightness.drag, self.volume.drag);
-        *self = Model::default();
-        self.touch = touch;
-        self.brightness.drag = brightness;
-        self.volume.drag = volume;
+        *self = Self::default();
     }
 
     pub fn state(&mut self, reported: Reported) {
-        self.reported = Some(reported);
-        self.settle();
-    }
-
-    fn settle(&mut self) {
-        let Some(reported) = self.reported else { return };
+        let Some(previous) = self.reported.replace(reported) else { return };
         for slider in [Slider::Brightness, Slider::Volume] {
-            if self.track(slider).pending.is_some_and(|pending| confirmed_slider(&reported, slider, pending.target)) {
+            if self.track(slider).pending.is_some_and(|pending| {
+                confirmed_slider(&reported, slider, pending.target) && !confirmed_slider(&previous, slider, pending.target)
+            }) {
                 self.track_mut(slider).pending = None;
             }
         }
-        if self
-            .auto
-            .is_some_and(|request| reported.auto == request.target && (!request.clears_adjustment || reported.adjusted == Adjusted::No))
-        {
+        if self.auto.is_some_and(|request| request.matches(reported) && !request.matches(previous)) {
             self.auto = None;
         }
-        if self.voice.is_some_and(|pending| reported.voice == pending.target) {
+        if previous.voice != reported.voice && self.voice.is_some_and(|pending| reported.voice == pending.target) {
             self.voice = None;
         }
-        if self.mute.is_some_and(|pending| reported.muted == pending.target) {
+        if previous.muted != reported.muted && self.mute.is_some_and(|pending| reported.muted == pending.target) {
             self.mute = None;
         }
     }
@@ -307,7 +274,9 @@ impl Model {
         let due = drag.sent.is_none_or(|(value, at)| value != drag.value && now >= at + interval);
         if due {
             self.outbox.push(Message::Slider { slider, value: drag.value, end: false });
-            if let Some(drag) = &mut self.track_mut(slider).drag {
+            let track = self.track_mut(slider);
+            track.pending = Some(Pending { target: drag.value, since: now });
+            if let Some(drag) = &mut track.drag {
                 drag.sent = Some((drag.value, now));
             }
         }
@@ -325,8 +294,9 @@ impl Model {
         if slider == Slider::Brightness {
             self.auto_note = None;
         }
-        self.track_mut(slider).pending = Some(Pending { target: value, since: now });
-        self.settle();
+        let matches = self.reported.is_some_and(|state| confirmed_slider(&state, slider, value));
+        let track = self.track_mut(slider);
+        track.pending = (!matches || track.pending.is_some()).then_some(Pending { target: value, since: now });
     }
 
     pub fn finish(&mut self, now: Duration) {
@@ -344,28 +314,27 @@ impl Model {
             Target::Auto => {
                 let clears = reported.auto && reported.adjusted != Adjusted::No && self.auto.is_none();
                 let target = clears || !self.requested_auto().unwrap_or(false);
-                self.auto = Some(Request { target, clears_adjustment: clears, since: now });
+                self.auto = Some(AutoRequest { target, clears_adjustment: clears, since: now });
                 self.auto_note = None;
                 self.brightness.note_until = None;
-                self.queue(Message::Auto(target), now);
+                self.outbox.push(Message::Auto(target));
             }
             Target::Segment(index) => {
                 let voice = VOICES[index.min(VOICES.len() - 1)];
                 if self.requested_voice() != Some(voice) {
                     self.voice = Some(Pending { target: voice, since: now });
                     self.voice_note = None;
-                    self.queue(Message::Voice(voice), now);
+                    self.outbox.push(Message::Voice(voice));
                 }
             }
             Target::Mute => {
                 let target = !self.requested_mute().unwrap_or(false);
                 self.mute = Some(Pending { target, since: now });
                 self.mute_note = None;
-                self.queue(Message::Mute(target), now);
+                self.outbox.push(Message::Mute(target));
             }
             Target::DisplayOff | Target::Close | Target::Info | Target::Nothing => {}
         }
-        self.settle();
     }
 
     fn tap_slider(&mut self, slider: Slider, x: f64, now: Duration) {
@@ -382,39 +351,14 @@ impl Model {
         self.request_slider(slider, value, now);
     }
 
-    fn queue(&mut self, message: Message, now: Duration) {
-        let lane = message.lane();
-        let queue = if lane == Lane::Auto { &mut self.auto_queue } else { &mut self.voice_queue };
-        if message == Message::Mute(true) {
-            queue.waiting.retain(|waiting| *waiting != Message::Mute(false));
-            queue.sent_at = Some(now);
-            self.outbox.push(message);
-            return;
-        }
-        if queue.waiting.back().is_some_and(|waiting| waiting.control() == message.control()) {
-            queue.waiting.pop_back();
-        }
-        queue.waiting.push_back(message);
-        self.flush_queue(lane, now);
-    }
-
-    fn flush_queue(&mut self, lane: Lane, now: Duration) {
-        let queue = if lane == Lane::Auto { &mut self.auto_queue } else { &mut self.voice_queue };
-        if queue.ready(now) {
-            if let Some(message) = queue.waiting.pop_front() {
-                queue.sent_at = Some(now);
-                self.outbox.push(message);
-            }
-        }
-    }
-
     pub fn advance(&mut self, now: Duration) {
+        let Some(reported) = self.reported else { return };
         for slider in [Slider::Brightness, Slider::Volume] {
             if let Some(pending) = self.track(slider).pending {
-                if now >= pending.since + CONFIRM {
+                if self.track(slider).drag.is_none() && now >= pending.since + CONFIRM {
                     let track = self.track_mut(slider);
                     track.pending = None;
-                    track.note_until = Some(pending.since + CONFIRM + NOTE);
+                    track.note_until = (!confirmed_slider(&reported, slider, pending.target)).then_some(pending.since + CONFIRM + NOTE);
                 }
             }
             if self.track(slider).note_until.is_some_and(|until| until <= now) {
@@ -425,19 +369,19 @@ impl Model {
         if let Some(request) = self.auto {
             if now >= request.since + CONFIRM {
                 self.auto = None;
-                self.auto_note = Some(request.since + CONFIRM + NOTE);
+                self.auto_note = (!request.matches(reported)).then_some(request.since + CONFIRM + NOTE);
             }
         }
         if let Some(pending) = self.voice {
             if now >= pending.since + CONFIRM {
                 self.voice = None;
-                self.voice_note = Some(pending.since + CONFIRM + NOTE);
+                self.voice_note = (reported.voice != pending.target).then_some(pending.since + CONFIRM + NOTE);
             }
         }
         if let Some(pending) = self.mute {
             if now >= pending.since + CONFIRM {
                 self.mute = None;
-                self.mute_note = Some(pending.since + CONFIRM + NOTE);
+                self.mute_note = (reported.muted != pending.target).then_some(pending.since + CONFIRM + NOTE);
             }
         }
         for note in [&mut self.auto_note, &mut self.voice_note, &mut self.mute_note] {
@@ -448,33 +392,24 @@ impl Model {
         if self.limit.is_some_and(|note| note.until.is_some_and(|until| until <= now)) {
             self.limit = None;
         }
-        self.flush_queue(Lane::Auto, now);
-        self.flush_queue(Lane::Voice, now);
     }
 
     pub fn next_wake(&self, now: Duration) -> Option<Duration> {
-        let mut deadlines = Vec::new();
-        for (slider, interval) in [(Slider::Brightness, BRIGHTNESS_INTERVAL), (Slider::Volume, VOLUME_INTERVAL)] {
-            let track = self.track(slider);
-            deadlines.extend(track.pending.map(|pending| pending.since + CONFIRM));
-            deadlines.extend(track.note_until);
-            if let Some(Drag { value, sent: Some((last, at)), .. }) = track.drag {
-                if value != last {
-                    deadlines.push(at + interval);
-                }
-            }
-        }
-        deadlines.extend(self.auto.map(|request| request.since + CONFIRM));
-        deadlines.extend(self.voice.map(|pending| pending.since + CONFIRM));
-        deadlines.extend(self.mute.map(|pending| pending.since + CONFIRM));
-        deadlines.extend([self.auto_note, self.voice_note, self.mute_note].into_iter().flatten());
-        deadlines.extend(self.limit.and_then(|note| note.until));
-        for queue in [&self.auto_queue, &self.voice_queue] {
-            if let (false, Some(at)) = (queue.waiting.is_empty(), queue.sent_at) {
-                deadlines.push(at + TOGGLE_INTERVAL);
-            }
-        }
-        deadlines.into_iter().min().map(|deadline| deadline.saturating_sub(now).max(WAKE_FLOOR))
+        [
+            self.brightness.deadline(BRIGHTNESS_INTERVAL),
+            self.volume.deadline(VOLUME_INTERVAL),
+            self.auto.map(|request| request.since + CONFIRM),
+            self.voice.map(|pending| pending.since + CONFIRM),
+            self.mute.map(|pending| pending.since + CONFIRM),
+            self.auto_note,
+            self.voice_note,
+            self.mute_note,
+            self.limit.and_then(|note| note.until),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|deadline| deadline.saturating_sub(now).max(WAKE_FLOOR))
     }
 
     pub fn take_messages(&mut self) -> Vec<Message> {
@@ -485,8 +420,12 @@ impl Model {
         let reported = self.reported?;
         let brightness = self.shown(Slider::Brightness)?;
         let volume = self.shown(Slider::Volume)?;
-        let unsaved =
-            Unsaved { volume: active(self.volume.note_until, now), voice: active(self.voice_note, now), mute: active(self.mute_note, now) };
+        let muted = reported.muted && self.mute.is_none();
+        let unsaved = Unsaved {
+            volume: active(self.volume.note_until, now),
+            voice: !muted && active(self.voice_note, now),
+            mute: active(self.mute_note, now),
+        };
         let header = if active(self.brightness.note_until, now) || active(self.auto_note, now) {
             Header::NotSaved
         } else {
@@ -494,10 +433,6 @@ impl Model {
                 Some(note) if note.until.is_none_or(|until| until > now) => Header::Limit(note.kind),
                 _ => Header::Plain,
             }
-        };
-        let muted = match self.mute {
-            Some(Pending { target: false, .. }) => false,
-            _ => reported.muted,
         };
         let pressed = match self.touch {
             Some(Touch::Slider(Slider::Brightness)) if self.brightness.drag.is_none() => Some(Pressed::Brightness),
@@ -512,7 +447,7 @@ impl Model {
             brightness,
             curve: reported.curve,
             auto: self.auto.map_or(reported.auto, |request| request.target),
-            adjusted: reported.adjusted,
+            adjusted: if self.auto.is_none() && reported.auto { reported.adjusted } else { Adjusted::No },
             volume,
             voice: self.voice.map_or(reported.voice, |pending| pending.target),
             muted,
@@ -570,6 +505,50 @@ mod tests {
 
     fn texts(model: &mut Model) -> Vec<String> {
         model.take_messages().iter().map(Message::json).collect()
+    }
+
+    #[test]
+    fn a_quick_close_never_strands_the_last_choice_behind_the_screen_change() {
+        let mut model = model_with(reported());
+        model.tap(Target::Segment(2), 280.0, at(0));
+        model.tap(Target::Auto, 260.0, at(0));
+        assert_eq!(model.take_messages(), [Message::Voice(Voice::WakeWord), Message::Auto(true)]);
+        model.state(Reported { voice: Voice::WakeWord, auto: true, ..reported() });
+        model.tap(Target::Segment(0), 30.0, at(100));
+        model.tap(Target::Auto, 260.0, at(100));
+        let shown = model.controls(at(100)).unwrap();
+        assert_eq!((shown.voice, shown.auto), (Voice::Off, false));
+        model.tap(Target::Close, 160.0, at(200));
+        model.advance(at(350));
+        assert_eq!(model.take_messages(), [Message::Voice(Voice::Off), Message::Auto(false)]);
+        model.advance(at(500));
+        assert!(model.take_messages().is_empty());
+    }
+
+    #[test]
+    fn reversing_before_the_first_echo_does_not_confirm_against_the_old_snapshot() {
+        let mut model = model_with(reported());
+        model.tap(Target::Segment(2), 280.0, at(0));
+        model.take_messages();
+        model.tap(Target::Segment(1), 150.0, at(70));
+        model.state(Reported { volume: 35, ..reported() });
+        model.state(Reported { voice: Voice::WakeWord, ..reported() });
+        assert_eq!(model.controls(at(120)).unwrap().voice, Voice::Button);
+        model.advance(at(3100));
+        let shown = model.controls(at(3100)).unwrap();
+        assert_eq!((shown.voice, shown.unsaved.voice), (Voice::WakeWord, true));
+    }
+
+    #[test]
+    fn an_adjustment_changes_the_brightness_band_and_the_auto_action() {
+        let mut model = model_with(Reported { auto: true, ..reported() });
+        let before = model.controls(at(0)).unwrap();
+        model.state(Reported { auto: true, adjusted: Adjusted::Up, ..reported() });
+        let after = model.controls(at(100)).unwrap();
+        assert!(before.differs(&after, crate::control_view::Part::Brightness));
+        model.tap(Target::Auto, 260.0, at(110));
+        assert_eq!(model.take_messages(), [Message::Auto(true)]);
+        assert_eq!(model.controls(at(110)).unwrap().adjusted, Adjusted::No);
     }
 
     #[test]
@@ -642,6 +621,29 @@ mod tests {
         assert!(matches!(messages[0], Message::Slider { slider: Slider::Brightness, end: true, .. }));
         model.finish(at(12));
         assert!(model.take_messages().is_empty());
+    }
+
+    #[test]
+    fn a_drag_reversed_before_its_first_echo_still_waits_for_the_end_value() {
+        let mut model = model_with(reported());
+        drag(&mut model, Slider::Volume, 100.0, &[(125.0, 0), (100.0, 60)]);
+        model.finish(at(70));
+        model.state(Reported { volume: 50, ..reported() });
+        assert_eq!(model.controls(at(100)).unwrap().volume, 40);
+        model.state(reported());
+        assert_eq!(model.next_wake(at(200)), None);
+    }
+
+    #[test]
+    fn a_drag_confirmed_under_the_finger_needs_no_duplicate_echo_or_timer() {
+        let mut model = model_with(reported());
+        drag(&mut model, Slider::Volume, 100.0, &[(125.0, 0)]);
+        let volume = model.controls(at(0)).unwrap().volume;
+        model.state(Reported { volume, ..reported() });
+        model.finish(at(200));
+        assert_eq!(model.next_wake(at(200)), None);
+        model.state(reported());
+        assert_eq!(model.controls(at(300)).unwrap().volume, 40);
     }
 
     #[test]
@@ -719,6 +721,30 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_mute_outweighs_both_failure_notes() {
+        let mut model = model_with(Reported { muted: true, ..reported() });
+        model.tap(Target::Mute, 40.0, at(0));
+        model.tap(Target::Segment(2), 280.0, at(10));
+        model.advance(at(3010));
+        let shown = model.controls(at(3010)).unwrap();
+        assert!(shown.muted);
+        assert!(shown.unsaved.mute);
+        assert!(!shown.unsaved.voice);
+    }
+
+    #[test]
+    fn reversing_an_unmute_never_claims_privacy_from_the_preceding_snapshot() {
+        let mut model = model_with(Reported { muted: true, ..reported() });
+        model.tap(Target::Mute, 40.0, at(0));
+        model.tap(Target::Mute, 40.0, at(70));
+        assert!(!model.controls(at(80)).unwrap().muted);
+        model.state(reported());
+        assert!(!model.controls(at(100)).unwrap().muted);
+        model.state(Reported { muted: true, ..reported() });
+        assert!(model.controls(at(150)).unwrap().muted);
+    }
+
+    #[test]
     fn muting_is_never_shown_before_the_agent_says_so() {
         let mut model = model_with(reported());
         model.tap(Target::Mute, 40.0, at(0));
@@ -756,29 +782,45 @@ mod tests {
     }
 
     #[test]
-    fn muting_skips_the_waiting_line_and_drops_a_waiting_unmute() {
+    fn all_toggles_reach_the_agent_in_tap_order_so_mute_can_cancel_a_waiting_unmute() {
         let mut model = model_with(Reported { muted: true, ..reported() });
-        model.tap(Target::Segment(0), 30.0, at(0));
-        model.tap(Target::Mute, 40.0, at(100));
-        assert_eq!(texts(&mut model), [r#"{"type":"set","control":"voice_mode","value":"off"}"#]);
+        model.tap(Target::Mute, 40.0, at(0));
+        model.tap(Target::Segment(0), 30.0, at(100));
         model.tap(Target::Mute, 40.0, at(200));
-        assert_eq!(texts(&mut model), [r#"{"type":"set","control":"microphone_mute","value":true}"#]);
+        assert_eq!(model.take_messages(), [Message::Mute(false), Message::Voice(Voice::Off), Message::Mute(true)]);
         model.advance(at(1000));
-        assert!(texts(&mut model).is_empty());
+        assert!(model.take_messages().is_empty());
     }
 
     #[test]
-    fn toggles_keep_two_a_second_and_their_order() {
+    fn a_return_to_the_starting_value_without_any_echo_is_quiet() {
         let mut model = model_with(reported());
-        model.tap(Target::Segment(0), 30.0, at(0));
-        model.tap(Target::Segment(2), 280.0, at(100));
-        model.tap(Target::Segment(1), 150.0, at(150));
-        assert_eq!(texts(&mut model), [r#"{"type":"set","control":"voice_mode","value":"off"}"#]);
-        model.advance(at(499));
-        assert!(model.take_messages().is_empty());
-        assert_eq!(model.next_wake(at(499)), Some(at(1)));
-        model.advance(at(500));
-        assert_eq!(texts(&mut model), [r#"{"type":"set","control":"voice_mode","value":"button"}"#]);
+        for (index, ms) in [(2, 0), (1, 70)] {
+            model.tap(Target::Segment(index), 150.0, at(ms));
+            model.tap(Target::Auto, 260.0, at(ms));
+            model.tap(Target::Mute, 40.0, at(ms));
+        }
+        model.advance(at(3070));
+        assert_eq!(model.controls(at(3070)), model_with(reported()).controls(at(3070)));
+        assert_eq!(model.next_wake(at(3070)), None);
+    }
+
+    #[test]
+    fn late_slider_auto_and_mute_echoes_do_not_win_over_a_reversal() {
+        let mut model = model_with(reported());
+        for (x, ms) in [(290.0, 0), (30.0, 70)] {
+            model.tap(Target::Slider(Slider::Volume), x, at(ms));
+            model.tap(Target::Auto, 260.0, at(ms));
+            model.tap(Target::Mute, 40.0, at(ms));
+        }
+        model.state(Reported { volume: 45, auto: true, muted: true, ..reported() });
+        let shown = model.controls(at(120)).unwrap();
+        assert_eq!((shown.volume, shown.auto, shown.muted), (40, false, false));
+        model.state(reported());
+        assert_eq!(model.next_wake(at(150)), None);
+        model.state(Reported { volume: 60, auto: true, muted: true, ..reported() });
+        let shown = model.controls(at(160)).unwrap();
+        assert_eq!((shown.volume, shown.auto, shown.muted), (60, true, true));
     }
 
     #[test]
@@ -852,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_agent_forgets_everything_but_the_finger() {
+    fn losing_the_agent_drops_the_active_drag_as_well_as_outstanding_choices() {
         let mut model = model_with(reported());
         model.tap(Target::Mute, 40.0, at(0));
         model.tap(Target::Slider(Slider::Volume), 300.0, at(10));
@@ -864,6 +906,8 @@ mod tests {
         assert!(model.take_messages().is_empty());
         assert_eq!(model.next_wake(at(30)), None);
         model.state(Reported { muted: false, volume: 77, ..reported() });
+        model.finish(at(40));
+        assert!(model.take_messages().is_empty());
         let controls = model.controls(at(40)).expect("a state");
         assert_eq!((controls.volume, controls.muted, controls.unsaved), (77, false, Unsaved::default()));
     }

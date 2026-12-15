@@ -126,6 +126,11 @@ impl Recognizer {
     }
 
     pub fn set_layout(&mut self, layout: Layout) {
+        if let Mode::Pressed { id, target: target @ Target::Segment(_), x, y } = self.mode {
+            if control::target_at(&layout, x, y) != target {
+                self.mode = Mode::Dead { id };
+            }
+        }
         self.layout = layout;
     }
 
@@ -751,6 +756,18 @@ mod tests {
         trace.recognizer.touch(Contact::Cancel, trace.now);
         assert!(matches!(trace.outputs().last(), Some(Output::Slider { phase: Phase::End, .. })));
         trace.wait(500.0);
+        assert_eq!(trace.recognizer.frame(), OPEN);
+    }
+
+    #[test]
+    fn a_segment_replaced_during_a_press_cannot_fire_on_lift() {
+        let mut trace = Trace::opened();
+        trace.down(1, 200.0, 200.0);
+        trace.recognizer.set_layout(Layout::without_segments());
+        assert_eq!(trace.recognizer.touched(), None);
+        trace.recognizer.set_layout(Layout::default());
+        trace.up(1);
+        assert!(trace.outputs().is_empty());
         assert_eq!(trace.recognizer.frame(), OPEN);
     }
 

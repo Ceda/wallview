@@ -31,6 +31,8 @@ const SUN: Icon = Icon(&[
     "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41",
 ]);
 const AUTO: Icon = Icon(&["circle 12 12 9", "M9 16l3-8 3 8M10.1 13.5h3.8"]);
+const UP: Icon = Icon(&["M12 20V4M5 11l7-7 7 7"]);
+const DOWN: Icon = Icon(&["M12 4v16M5 13l7 7 7-7"]);
 const SPEAKER: Icon = Icon(&["M11 5 6 9H2v6h4l5 4V5Z", "M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"]);
 const MIC: Icon = Icon(&["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0Z", "M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"]);
 const MIC_OFF: Icon = Icon(&[
@@ -127,8 +129,8 @@ impl Controls {
                 (self.auto, self.header, self.presses(Pressed::Auto)) != (other.auto, other.header, other.presses(Pressed::Auto))
             }
             Part::Brightness => {
-                (self.brightness, self.curve, self.presses(Pressed::Brightness))
-                    != (other.brightness, other.curve, other.presses(Pressed::Brightness))
+                (self.brightness, self.curve, self.adjusted, self.presses(Pressed::Brightness))
+                    != (other.brightness, other.curve, other.adjusted, other.presses(Pressed::Brightness))
             }
             Part::Volume => {
                 (self.volume, self.unsaved.volume, self.presses(Pressed::Volume))
@@ -193,11 +195,16 @@ fn slider(canvas: &mut Canvas, area: Area, fill: f64, icon: &Icon, pressed: bool
     canvas.icon(icon, x + 16.0, y + (height - ICON) / 2.0, ICON, colour, 1.6);
 }
 
-fn value(canvas: &mut Canvas, area: Area, percent: u8) {
+fn value(canvas: &mut Canvas, area: Area, percent: u8, adjusted: Adjusted) {
     let style = label(Weight::Medium, 16.0).tabular(0.0).align(Align::Right);
     let text = format!("{percent}\u{a0}%");
     let frame =
         Frame::new(area.x as f32 + 16.0, area.y as f32 + (area.height as f32 - style.line_height) / 2.0, area.width as f32 - 32.0, 1);
+    if adjusted != Adjusted::No {
+        let icon = if adjusted == Adjusted::Up { &UP } else { &DOWN };
+        let right = (area.x + area.width) as f32 - 16.0 - canvas.measure(&plain(&text), &style);
+        canvas.icon(icon, right - 19.0, (area.y + area.height / 2.0) as f32 - 8.0, 16.0, rgb(TEXT), 2.0);
+    }
     canvas.text(&plain(&text), style, frame, (rgb(TEXT), rgb(TEXT)));
 }
 
@@ -353,7 +360,7 @@ pub fn paint(canvas: &mut Canvas, part: Part, strings: &Strings, controls: &Cont
         Part::Brightness => {
             let fill = Scale::Brightness(controls.curve).fill(controls.brightness);
             slider(canvas, control::BRIGHTNESS, fill, &SUN, controls.presses(Pressed::Brightness));
-            value(canvas, control::BRIGHTNESS, controls.brightness);
+            value(canvas, control::BRIGHTNESS, controls.brightness, controls.adjusted);
         }
         Part::Volume => {
             let fill = Scale::Volume.fill(controls.volume);
@@ -361,7 +368,7 @@ pub fn paint(canvas: &mut Canvas, part: Part, strings: &Strings, controls: &Cont
             if controls.unsaved.volume {
                 not_saved_value(canvas, control::VOLUME, strings);
             } else {
-                value(canvas, control::VOLUME, controls.volume);
+                value(canvas, control::VOLUME, controls.volume, Adjusted::No);
             }
         }
         Part::Voice => return Some(voice(canvas, controls, strings)),
@@ -399,6 +406,8 @@ pub fn fixtures() -> Vec<(&'static str, Controls)> {
     let manual = Controls { auto: false, brightness: 62, volume: 0, voice: Voice::WakeWord, ..base };
     vec![
         ("control-centre", base),
+        ("control-centre-adjusted-up", Controls { adjusted: Adjusted::Up, ..base }),
+        ("control-centre-adjusted-down", Controls { adjusted: Adjusted::Down, ..base }),
         ("control-centre-manual", manual),
         ("control-centre-muted", Controls { muted: true, brightness: 100, volume: 100, voice: Voice::Off, ..base }),
         ("control-centre-low", Controls { brightness: 1, volume: 1, voice: Voice::Off, ..base }),
