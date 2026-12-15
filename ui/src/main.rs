@@ -1,4 +1,5 @@
 mod control;
+mod control_view;
 mod facts;
 #[cfg(any(target_os = "linux", test))]
 mod fade;
@@ -399,6 +400,13 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
             }
         }
         save(&black(), &directory.join("display-off.png"))?;
+        for (name, controls) in control_view::fixtures() {
+            let (pixmap, clipped, shortened) = control_view::draw(&fonts, language.strings(), &controls);
+            save(&pixmap, &directory.join(format!("{name}.png")))?;
+            let at = |text: String, kind: &str| format!("{}/{name}: {kind}: {text}", language.code());
+            problems.extend(clipped.into_iter().map(|text| at(text, "clipped")));
+            problems.extend(shortened.into_iter().map(|text| at(text, "shortened")));
+        }
     }
     problems.extend(unused.into_iter().map(|name| format!("{name}: listed as a long-value fixture but shortens nothing")));
     if problems.is_empty() {
