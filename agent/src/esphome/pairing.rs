@@ -55,7 +55,13 @@ fn settings_directory(path: &Path) -> io::Result<&Path> {
 }
 
 fn pin_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(settings_directory(path)?)
+    let parent = settings_directory(path)?;
+    let directory = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(parent)?;
+    let volume = File::open(parent.parent().ok_or_else(|| io::Error::other("missing settings volume"))?)?;
+    if mount_id(&directory)? != mount_id(&volume)? {
+        return Err(io::Error::other("settings directory is on a different mount"));
+    }
+    Ok(directory)
 }
 
 fn mount_id(directory: &File) -> io::Result<u64> {
@@ -69,7 +75,7 @@ fn temporary_key(directory: &File) -> io::Result<File> {
     OpenOptions::new().write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-fn enroll(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<()> {
+fn enroll(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: impl Fn() -> bool, opened: impl FnOnce()) -> io::Result<()> {
     let verify = || {
         let visible = pin_directory(path)?;
         let expected = directory.metadata()?;
@@ -94,13 +100,24 @@ fn enroll(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: i
     }
     directory.sync_all().or_else(|_| directory.sync_all())?;
     verify()?;
-    if read_key(path)? != Some(key) {
+    verify_enrollment(path, &temporary, key, opened)
+}
+
+fn verify_enrollment(path: &Path, published: &File, key: [u8; 32], opened: impl FnOnce()) -> io::Result<()> {
+    let read = read_key_with(path, opened)?;
+    let expected = published.metadata()?;
+    let actual = fs::symlink_metadata(path)?;
+    if read != Some(key) || expected.dev() != actual.dev() || expected.ino() != actual.ino() {
         return Err(io::Error::other("enrollment key changed"));
     }
     Ok(())
 }
 
 fn read_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    read_key_with(path, || {})
+}
+
+fn read_key_with(path: &Path, opened: impl FnOnce()) -> io::Result<Option<[u8; 32]>> {
     settings_directory(path)?;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -116,6 +133,7 @@ fn read_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
     if file.metadata()?.mode() & 0o777 != 0o600 {
         storage::make_private(path)?;
     }
+    opened();
     let mut text = String::new();
     file.take(65).read_to_string(&mut text)?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid API key");
@@ -216,13 +234,17 @@ impl KeyStore {
     }
 
     fn install_when(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<()> {
+        self.install_observed(session, key, ready, || {})
+    }
+
+    fn install_observed(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool, opened: impl FnOnce()) -> io::Result<()> {
         let mut startup = self.access.startup.lock().unwrap();
         match (&*startup, session.key) {
             (Startup::Ready, Some(_)) => self.store(session, key),
             (Startup::SetupUntil(until, directory), None) => {
                 let mut current = self.key.lock().unwrap();
                 self.check(session)?;
-                let result = enroll(Path::new(&self.path), directory, *until, key, ready);
+                let result = enroll(Path::new(&self.path), directory, *until, key, ready, opened);
                 *startup = if result.is_ok() {
                     *current = Some(key);
                     Startup::Ready
@@ -267,7 +289,6 @@ impl KeyStore {
         if read_key(path)?.is_some() {
             return Err(io::Error::other("setup requires an absent key"));
         }
-        mount_id(&directory)?;
         temporary_key(&directory)?;
         reset()?;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -375,6 +396,45 @@ mod tests {
         assert!(keys.install(stale, [8; 32]).is_err());
         assert!(!path.exists());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn repair_is_excluded_through_readback_and_restart_loads_the_replacement() {
+        let directory = scratch("repair-lock");
+        let lock = directory.join("agent.lock");
+        let path = directory.join("api.key");
+        let agent = crate::single_instance::acquire(&lock).unwrap();
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        let blocked = || assert_eq!(crate::single_instance::acquire(&lock).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        keys.install_observed(keys.snapshot(), [8; 32], || true, blocked).unwrap();
+        assert_eq!(keys.pairing(), Pairing::Paired);
+        blocked();
+        drop(keys);
+        drop(agent);
+        let repair = crate::single_instance::acquire(&lock).unwrap();
+        blocked();
+        storage::write_private_durably(&path, base64::engine::general_purpose::STANDARD.encode([7; 32]).as_bytes()).unwrap();
+        drop(repair);
+        let _restart = crate::single_instance::acquire(&lock).unwrap();
+        assert_eq!(KeyStore::load(path.to_str().unwrap()).current(), Some([7; 32]));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_name_after_readback_opens_invalidates_the_publication() {
+        let directory = scratch("readback");
+        let path = directory.join("api.key");
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        let session = keys.snapshot();
+        let replace = || storage::write_private_durably(&path, base64::engine::general_purpose::STANDARD.encode([7; 32]).as_bytes()).unwrap();
+        assert!(keys.install_observed(session, [8; 32], || true, replace).is_err());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert_eq!(keys.current(), None);
+        assert_ne!(keys.generation(), session.generation);
+        assert_eq!(KeyStore::load(path.to_str().unwrap()).current(), Some([7; 32]));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

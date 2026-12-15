@@ -73,22 +73,25 @@ SSH runs on every image, but CI and release images have no key built in: it is r
 
 ## Recover ESPHome pairing
 
-If the log says `ESPHome pairing locked`, the native screen still runs and the ESPHome API stays offline. The agent reports `home_assistant.pairing` as `locked` on the UI socket. It waits for the settings volume to become ready. A file that cannot be read, contains an invalid key or decodes to all zeros needs repair. Every five seconds the agent retries a locked volume. Repairing the original mount, permissions or key is sufficient. A restart also reloads the key. An absent key never opens setup, even on a newly created volume.
+If the log says `ESPHome pairing locked`, the native screen still runs and the ESPHome API stays offline. The agent reports `home_assistant.pairing` as `locked` on the UI socket. It waits for the settings volume to become ready. A file that cannot be read, contains an invalid key or decodes to all zeros needs repair. Every five seconds the agent retries a locked volume. Before repairing the mount, permissions or key, stop the agent and hold its exclusive instance lock throughout the repair. The service loop retries startup every five seconds and reloads the key after you release the lock. An absent key never opens setup, even on a newly created volume.
 
-The local UI socket accepts `{"type":"confirm_pairing","sign_out":true}` from the native UI account or root only. The caller must obtain explicit owner confirmation first. This signs the kiosk out and allows one successful enrollment within 120 seconds on ready writable storage with an absent key. It cannot remove a configured key or replace a damaged file. Use a trusted network during this window. The native screen has no confirmation or reset button yet. Without existing administrative access, keep a working pairing until the screen is available. The following repair needs existing SSH access, writable storage and free space.
+The local UI socket accepts `{"type":"confirm_pairing","sign_out":true}` from the native UI account or root only. The caller must obtain explicit owner confirmation first. This requests kiosk sign-out and allows one enrollment attempt within 120 seconds on ready writable storage with an absent key. It cannot remove a configured key or replace a damaged file. Use a trusted network during this window. The native screen has no confirmation or reset button yet. Without existing administrative access, keep a working pairing until the screen is available. The following repair needs existing SSH access, writable storage and free space.
 
-1. With SSH access, check `/run/wallview/storage-ready`, the `/data` mount and the system log. If storage is missing, read-only or reporting errors, recover the volume first. Never write a replacement key to the underlying mount point.
+1. With SSH access, check `/run/wallview/storage-ready`, the `/data` mount and the system log. If storage is missing, read-only or reporting errors, recover the volume first under the same exclusive lock. Never write a replacement key to the underlying mount point.
 2. On a trusted computer, prepare a private file named `api.key` with the original ESPHome encryption key from Home Assistant or a backup. It is a single base64 line encoding 32 bytes. Keep it out of logs and shell history. If the key is lost, generate a fresh one on the computer with `(umask 077 && openssl rand -base64 32 > api.key)` in a new private directory. Home Assistant will need the same replacement key.
-3. On the computer, replace `PANEL` with the panel's SSH host. This copies the key through standard input, replaces the file privately and restarts the agent. Its service loop starts it again.
+3. On the computer, replace `PANEL` with the panel's SSH host. This stops the agent, takes its existing instance lock and replaces the file privately. The stop command alone leaves the service loop running. If the lock is busy, the command exits before writing anything. Retry from the beginning. Never remove the lock file or replace the key under a running agent. The lock is advisory and protects only cooperating writers.
 
    ```sh
    ssh root@PANEL '
        set -eu
+       umask 077
+       exec 9>>/run/wallview-agent.lock
+       /etc/init.d/S60wallview-agent stop || true
+       flock -n 9
        test -f /run/wallview/storage-ready
        grep -q " /data ext4 rw[, ]" /proc/mounts
        test ! -L /data/wallview
        cd /data/wallview
-       umask 077
        temp=$(mktemp ./api-key.XXXXXX)
        trap "rm -f $temp" EXIT
        cat > "$temp"
@@ -96,7 +99,6 @@ The local UI socket accepts `{"type":"confirm_pairing","sign_out":true}` from th
        test ! -d api.key
        mv -f "$temp" api.key
        sync
-       killall wallview-agent
    ' < api.key
    ```
 
