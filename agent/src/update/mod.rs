@@ -195,17 +195,10 @@ fn still_writing(pending: &Pending) -> bool {
     same_boot && install::rauc_busy().unwrap_or(true)
 }
 
-fn reported_switch() -> Option<Slot> {
-    fs::read_to_string(SWITCHED_FILE).ok().and_then(|text| Slot::parse(text.trim()))
-}
-
-fn forget_switch(status: Option<&Status>) {
-    let cleared = status.is_some_and(|status| status.valid && !status.switched_by_golden);
-    if cleared && fs::metadata(SWITCHED_FILE).is_ok() {
-        if let Err(error) = storage::remove_durably(SWITCHED_FILE) {
-            crate::log_warning!("update: cannot remove {SWITCHED_FILE}: {error}");
-        }
-    }
+fn finish_switch(outcome: &Outcome, slot: Slot) -> std::io::Result<()> {
+    storage::write_durably(SWITCHED_FILE, format!("{}\n", slot.letter()).as_bytes())?;
+    let complete = Outcome { switched: None, ..outcome.clone() };
+    storage::write_durably(RESULT_FILE, complete.format().as_bytes())
 }
 
 fn commit_result(outcome: &Outcome, pending: bool) -> std::io::Result<()> {
@@ -221,7 +214,7 @@ fn commit_result(outcome: &Outcome, pending: bool) -> std::io::Result<()> {
     }
     storage::write_durably(RESULT_FILE, outcome.format().as_bytes())?;
     if let Some(slot) = outcome.switched {
-        storage::write_durably(SWITCHED_FILE, format!("{}\n", slot.letter()).as_bytes())?;
+        finish_switch(outcome, slot)?;
     }
     if pending {
         storage::remove_durably(PENDING_FILE)?;
@@ -571,9 +564,9 @@ impl Update {
         };
         let mut recorded = false;
         match install::run(&url, &offer, &progress, || {
-            write_pending(&pending)?;
-            recorded = true;
-            Ok(())
+            let result = write_pending(&pending);
+            recorded = result.is_ok() || self.owns_pending(&pending);
+            result
         }) {
             Ok(()) => self.restart(&version, format!("{version} is written to slot {}, restarting", target.letter()), &format!("update to {version}")),
             Err(failure) if failure.uncertain => {
@@ -585,7 +578,7 @@ impl Update {
                 if failure.written {
                     release_reboots();
                 }
-                let id = (recorded || read_pending().ok().flatten().as_ref() == Some(&pending)).then_some(pending.id);
+                let id = recorded.then_some(pending.id);
                 self.conclude(Finished { result: failure.result, version, reason: failure.reason, hold: None, switched: None, id });
             }
         }
@@ -609,7 +602,7 @@ impl Update {
         };
         let pending = new_pending(Kind::Previous, &version, &running, target);
         if let Err(reason) = write_pending(&pending) {
-            let id = (read_pending().ok().flatten().as_ref() == Some(&pending)).then_some(pending.id);
+            let id = self.owns_pending(&pending).then_some(pending.id);
             return self.conclude(Finished { id, ..failed(&version, reason) });
         }
         if !command::run(BOOT_TOOL, &["hold", REBOOT_HOLD_SECONDS], TOOL_LIMIT) {
@@ -700,26 +693,48 @@ impl Update {
         self.changed();
     }
 
-    fn recovery_records(&self) -> (Option<Pending>, Option<Outcome>) {
+    fn retry_record<T>(&self, mut read: impl FnMut() -> std::io::Result<T>) -> T {
         let mut delay = START_POLL;
         loop {
-            let records = read_pending().and_then(|pending| {
-                let stored = read_record(RESULT_FILE, Outcome::parse);
-                if pending.is_none() {
-                    return Ok((None, stored.ok().flatten()));
-                }
-                Ok((pending, stored?))
-            });
-            match records {
-                Ok(records) => return records,
+            match read() {
+                Ok(value) => return value,
                 Err(error) => {
-                    crate::log_warning!("update: cannot read the update records: {error}");
+                    crate::log_warning!("update: cannot reconcile the update records: {error}");
                     self.show(Live::new(Phase::Unknown, "", "waiting to read the update records on /data", None));
                     thread::sleep(delay);
                     delay = (delay * 2).min(WAIT_INTERVAL);
                 }
             }
         }
+    }
+
+    fn owns_pending(&self, pending: &Pending) -> bool {
+        self.retry_record(read_pending).as_ref() == Some(pending)
+    }
+
+    fn recovery_records(&self) -> (Option<Pending>, Option<Outcome>) {
+        self.retry_record(|| {
+            let pending = read_pending()?;
+            let mut stored = read_record(RESULT_FILE, |text| Outcome::for_pending(text, pending.as_ref()))?.flatten();
+            if pending.is_none() {
+                if let Some(outcome) = stored.as_mut() {
+                    if let Some(slot) = outcome.switched {
+                        finish_switch(outcome, slot)?;
+                        outcome.switched = None;
+                    }
+                }
+            }
+            Ok((pending, stored))
+        })
+    }
+
+    fn reported_switch(&self, status: Option<&Status>) -> Option<Slot> {
+        let reported = self.retry_record(|| read_record(SWITCHED_FILE, |text| Slot::parse(text.trim())));
+        if reported.is_some() && status.is_some_and(|status| status.valid && !status.switched_by_golden) {
+            self.retry_record(|| storage::remove_durably(SWITCHED_FILE));
+            return None;
+        }
+        reported
     }
 
     fn settle(&self, following: bool) -> Option<Duration> {
@@ -749,9 +764,8 @@ impl Update {
             }
         }
         let status = read_status();
-        forget_switch(status.as_ref());
         let writing = pending.as_ref().is_some_and(still_writing);
-        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported_switch(), os_release::version_or_unknown(), writing);
+        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), self.reported_switch(status.as_ref()), os_release::version_or_unknown(), writing);
         let (live, interval) = match resolution {
             Resolution::Nothing => (None, None),
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
