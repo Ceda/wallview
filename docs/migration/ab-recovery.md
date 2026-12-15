@@ -44,10 +44,11 @@ Continue only on `Mounted read-only`. Never retry writable or enable journal rep
 
 1. Confirm damage to the WallView loader in `recovery` and have the repair plan and way back independently reviewed before writing. A failed boot or a different hash alone cannot establish damage. If any read or write fails, a check is inconclusive or USB disconnects, **stop**. Keep the panel connected if safe. [Do not retry, reset or power-cycle](../recovery.md#if-a-write-failed).
 2. Follow the [USB power, inventory and backup steps](../bring-up-guide.md#step-1-full-backup). Never connect mains or the mains base with the panel open. Keep stable USB power from the PC throughout. Check `rkdeveloptool ld` for exactly one device, this panel in `Loader` mode. Stop on MaskROM. Match `rkdeveloptool rfi` and `rkdeveloptool ppt` to the [surveyed layout](../phase0-findings.md#partition-table-gpt) and this panel's records. Verify the A/B layout, intact vendor `boot` and a separate, verified backup of the current eMMC.
-3. You need this panel's [M0 backup](m0-backup.md) of its known-working WallView loader with the vendor device tree at block 13 of the `RSCE` resource. Never substitute stock `recovery`, an OTA image, a new build or another unit's files. On the PC set `M0` to the absolute path of that backup. In a **new, empty, private directory**, use one terminal for all steps. Run one block at a time.
+3. You need this panel's [M0 backup](m0-backup.md) of its known-working WallView loader with the vendor device tree at block 13 of the `RSCE` resource. Never substitute stock `recovery`, an OTA image, a new build or another unit's files. Obtain the original SHA-256 of `recovery.img` from a trusted copy of the M0 manifest kept separately from the image. Stop if it is missing or its provenance is uncertain. On the PC set `M0_SHA256` to those 64 lowercase hex digits and `M0` to the absolute path of that backup. In a **new, empty, private directory**, use one terminal for all steps. Run one block at a time.
 
 ```sh
 umask 077
+readonly M0_SHA256
 stage=checking
 (cd "$M0" && shasum -a 256 -c SHA256SUMS) &&
   test "$(wc -c < "$M0/recovery.img")" -eq 67108864 &&
@@ -59,21 +60,26 @@ stage=checking
   stage=read && echo 'Reads complete'
 ```
 
-Require `Reads complete`, `recovery.img: OK` in the manifest check and a confirmed explanation for the difference between the two images. If identical, stop. Preserve both reads. On the PC, use Python 3 to check the loader against the saved manifest and prepare two 32 KiB files. The two command offsets are 0 and 16384.
+Require `Reads complete`, `recovery.img: OK` in the manifest check and a confirmed explanation for the difference between the two images. If identical, stop. Preserve both reads. On the PC, use Python 3 to check the loader against both the original digest and the saved manifest, save a private copy and prepare two 32 KiB files. The two command offsets are 0 and 16384.
 
 ```sh
-test "$stage" = read && python3 - "$M0" <<'PY' &&
+test "$stage" = read && python3 - "$M0" "$M0_SHA256" <<'PY' &&
 import hashlib
 import sys
 from pathlib import Path
 
 backup = Path(sys.argv[1])
 loader = (backup / 'recovery.img').read_bytes()
-entry = hashlib.sha256(loader).hexdigest() + '  recovery.img'
+digest = hashlib.sha256(loader).hexdigest()
+if digest != sys.argv[2]:
+    sys.exit('Stop. Original M0 digest missing or different.')
+entry = digest + '  recovery.img'
 if len(loader) != 67108864 or entry not in (backup / 'SHA256SUMS').read_text().splitlines():
     sys.exit('Stop. Loader size or checksum mismatch.')
 if loader == Path('loader-before.img').read_bytes():
     sys.exit('Stop. The loader already matches.')
+with open('loader.img', 'xb') as f:
+    f.write(loader)
 half = b'boot-recovery'.ljust(16384, bytes(1))
 with open('clear.img', 'xb') as f:
     f.write(bytes(32768))
@@ -99,14 +105,18 @@ test "$stage" = prepared &&
   stage=clear && echo 'BCB clear'
 ```
 
-Only after `BCB clear`, restore the full 64 MiB `recovery` partition and compare every byte.
+Only after `BCB clear`, verify the private copy, restore the full 64 MiB `recovery` partition and verify the device readback against the same original digest. On failure leave the BCB clear, stay connected in Loader mode and stop. Never write back the suspected damaged loader.
 
 ```sh
+verify_loader() {
+  test "$(wc -c < "$1")" -eq 67108864 &&
+    printf '%s  %s\n' "${M0_SHA256:?Missing original digest}" "$1" | shasum -a 256 -c -
+}
 test "$stage" = clear &&
-  test "$(wc -c < "$M0/recovery.img")" -eq 67108864 &&
-  rkdeveloptool wl 204800 "$M0/recovery.img" &&
+  verify_loader loader.img &&
+  rkdeveloptool wl 204800 loader.img &&
   rkdeveloptool rl 204800 131072 restored.img &&
-  cmp "$M0/recovery.img" restored.img &&
+  verify_loader restored.img &&
   stage=restored && echo 'Loader verified'
 ```
 
@@ -114,6 +124,7 @@ Only after `Loader verified`, re-enable autoboot and verify both BCB copies.
 
 ```sh
 test "$stage" = restored &&
+  verify_loader restored.img &&
   cmp enable.img bcb-before.img &&
   rkdeveloptool wl 32768 enable.img &&
   rkdeveloptool rl 32768 64 enabled.img &&
