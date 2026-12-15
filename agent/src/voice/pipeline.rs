@@ -280,10 +280,7 @@ impl Pipeline {
             Phase::Idle if mode == Mode::WakeWord && self.wake_allowed && now >= self.next_start => self.start(now, Stage::WakeWord),
             Phase::Idle => Vec::new(),
             Phase::Starting { stage, since } | Phase::Confirming { stage, since } if now.duration_since(since) >= START_TIMEOUT => {
-                if stage == Stage::WakeWord {
-                    self.unanswered = self.unanswered.saturating_add(1);
-                }
-                self.abort(now, stage)
+                self.start_timed_out(now, stage)
             }
             Phase::Starting { stage: Stage::WakeWord, .. } | Phase::Confirming { stage: Stage::WakeWord, .. } | Phase::Streaming { stage: Stage::WakeWord, .. }
                 if mode != Mode::WakeWord || !self.wake_allowed =>
@@ -537,6 +534,11 @@ impl Pipeline {
         }
     }
 
+    pub fn answer_failed(&mut self, now: Instant) -> Vec<Action> {
+        self.discard_question();
+        self.playback_finished(now, true)
+    }
+
     pub fn playback_finished(&mut self, now: Instant, answer: bool) -> Vec<Action> {
         if !answer {
             return Vec::new();
@@ -556,10 +558,20 @@ impl Pipeline {
         }
     }
 
+    fn start_timed_out(&mut self, now: Instant, stage: Stage) -> Vec<Action> {
+        if stage == Stage::WakeWord {
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
+        self.abort(now, stage)
+    }
+
     fn confirm(&mut self, now: Instant) -> Vec<Action> {
-        let (Phase::Starting { stage, .. } | Phase::Confirming { stage, .. }) = self.phase else {
+        let (Phase::Starting { stage, since } | Phase::Confirming { stage, since }) = self.phase else {
             return Vec::new();
         };
+        if now.duration_since(since) >= START_TIMEOUT {
+            return self.start_timed_out(now, stage);
+        }
         self.phase = Phase::Streaming { stage, since: now };
         self.previous_run_open = false;
         if stage == Stage::WakeWord {
@@ -586,7 +598,7 @@ impl Pipeline {
         vec![Action::Start { flags, conversation_id }]
     }
 
-    fn discard_question(&mut self) {
+    pub fn discard_question(&mut self) {
         self.accepting_answer = false;
         self.continue_conversation = false;
         self.answer_expected = None;
@@ -666,6 +678,60 @@ mod tests {
 
     fn question_event() -> Event {
         Event::IntentEnd { conversation_id: "question".into(), continue_conversation: true }
+    }
+
+    #[test]
+    fn run_start_before_tick_cannot_beat_the_original_deadline() {
+        let now = Instant::now();
+        for confirming in [false, true] {
+            for late in [Duration::ZERO, Duration::from_millis(1)] {
+                let mut pipeline = Pipeline::new(now);
+                pipeline.set_follow_up(now, true);
+                pipeline.listen(now, Mode::Button);
+                if confirming {
+                    pipeline.response(now + START_TIMEOUT / 2, false);
+                }
+                let deadline = now + START_TIMEOUT + late;
+                assert_eq!(pipeline.event(deadline, Event::RunStart), vec![Action::Stop, Action::ErrorTone]);
+                pipeline.event(deadline, question_event());
+                assert!(pipeline.event(deadline, Event::TtsStreamStart).is_empty());
+                pipeline.event(deadline, Event::RunEnd);
+                assert!(pipeline.tick(deadline, Mode::Button).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_successfully_played_question_allows_follow_up() {
+        let now = Instant::now();
+        for case in ["failed open", "failed completion", "silence", "success"] {
+            let mut pipeline = Pipeline::new(now);
+            pipeline.set_follow_up(now, true);
+            pipeline.listen(now, Mode::Button);
+            started(&mut pipeline, now);
+            pipeline.event(now, Event::SpeechEnd);
+            pipeline.event(now, question_event());
+            assert_eq!(pipeline.event(now, Event::TtsStreamStart), vec![Action::StartPlayback]);
+            if case == "failed open" {
+                assert_eq!(pipeline.answer_failed(now), vec![Action::AnswerFinished]);
+                pipeline.event(now, question_event());
+                assert!(pipeline.event(now, Event::TtsStreamStart).is_empty());
+            } else if case == "silence" {
+                pipeline.discard_question();
+                pipeline.event(now, question_event());
+                assert!(pipeline.answering());
+            } else {
+                assert_eq!(pipeline.event(now, Event::TtsStreamEnd), vec![Action::EndPlayback]);
+            }
+            pipeline.event(now, Event::RunEnd);
+            match case {
+                "failed open" => {}
+                "failed completion" => assert_eq!(pipeline.answer_failed(now), vec![Action::AnswerFinished]),
+                _ => assert_eq!(pipeline.playback_finished(now, true), vec![Action::AnswerFinished]),
+            }
+            let expected = if case == "success" { vec![speech_start("question")] } else { Vec::new() };
+            assert_eq!(pipeline.tick(now, Mode::Button), expected, "{case}");
+        }
     }
 
     #[test]

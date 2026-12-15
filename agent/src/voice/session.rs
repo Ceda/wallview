@@ -877,6 +877,7 @@ impl Worker {
             return Vec::new();
         }
         if self.playback_answer && !self.playback_finishing && now.duration_since(self.last_answer_audio) >= SILENT_ANSWER {
+            self.pipeline.discard_question();
             playback.finish();
             self.playback_finishing = true;
             self.playing_until = self.playing_until.max(now);
@@ -909,7 +910,11 @@ impl Worker {
         if answer {
             self.mark(Stage::PlaybackEnd);
         }
-        let actions = self.pipeline.playback_finished(now, answer);
+        let actions = if answer && (failure.is_some() || !self.playback_finishing || !self.answer_passed) {
+            self.pipeline.answer_failed(now)
+        } else {
+            self.pipeline.playback_finished(now, answer)
+        };
         if std::mem::take(&mut self.pending_error_tone) {
             self.play_sound(self.sound(Sound::Error), true);
         } else if std::mem::take(&mut self.pending_chime) {
@@ -1601,7 +1606,7 @@ impl Worker {
                 }
                 if self.playback.is_none() {
                     self.pending_chime = false;
-                    for action in self.pipeline.playback_finished(Instant::now(), true) {
+                    for action in self.pipeline.answer_failed(Instant::now()) {
                         self.apply(action)?;
                     }
                 }
