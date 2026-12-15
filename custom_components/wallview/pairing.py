@@ -1,5 +1,6 @@
 """Kiosk sign-in for WallView panels."""
 
+import asyncio
 from dataclasses import dataclass
 from http import HTTPStatus
 import ipaddress
@@ -13,9 +14,8 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from homeassistant.auth.const import GROUP_ID_USER
-from homeassistant.auth.models import User
 from homeassistant.components import onboarding
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_SERVICE_REGISTERED
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -269,6 +269,7 @@ class Pairings:
         """Initialize the pairing state."""
         self.hass = hass
         self._pending: dict[str, PendingPairing] = {}
+        self._issue_lock = asyncio.Lock()
 
     def _forget(self, entry_id: str) -> None:
         """Drop expired codes and all codes of a panel."""
@@ -282,14 +283,25 @@ class Pairings:
     @callback
     def async_setup_entry(self, entry: ConfigEntry) -> CALLBACK_TYPE:
         """Send the first sign-in code once the panel is available in ESPHome."""
-        if CONF_REFRESH_TOKEN_ID in entry.data:
-            return lambda: None
-        if esphome_entry(self.hass, entry) is None:
-            async_create_issue(self.hass, entry)
-        return self.async_send_when_available(entry)
+        stop = None
+        if CONF_REFRESH_TOKEN_ID not in entry.data:
+            if esphome_entry(self.hass, entry) is None:
+                async_create_issue(self.hass, entry)
+            stop = self.async_send_when_available(entry)
+
+        @callback
+        def unload() -> None:
+            if stop is not None:
+                stop()
+            self._forget(entry.entry_id)
+            async_remove_issue(self.hass, entry)
+
+        return unload
 
     async def async_send(self, entry: ConfigEntry) -> None:
         """Create a sign-in code and send it to the panel."""
+        if entry.disabled_by is not None or entry.state is not ConfigEntryState.LOADED:
+            return
         if not onboarding.async_is_onboarded(self.hass):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="not_onboarded"
@@ -309,10 +321,11 @@ class Pairings:
             await self.hass.services.async_call(
                 ESPHOME_DOMAIN, name, {"secret": secret}, blocking=True
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._pending.pop(secret, None)
             raise
-        async_remove_issue(self.hass, entry)
+        if self.pending_entry(secret) is entry:
+            async_remove_issue(self.hass, entry)
 
     async def _async_try_send(self, entry: ConfigEntry) -> None:
         """Send a sign-in code and log instead of raising."""
@@ -328,7 +341,10 @@ class Pairings:
             name := action_name(self.hass, entry, ACTION_PAIR)
         ) is not None and self.hass.services.has_service(ESPHOME_DOMAIN, name):
             entry.async_create_background_task(
-                self.hass, self._async_try_send(entry), f"{DOMAIN} pairing"
+                self.hass,
+                self._async_try_send(entry),
+                f"{DOMAIN} pairing",
+                eager_start=False,
             )
             return lambda: None
 
@@ -342,7 +358,10 @@ class Pairings:
                 return
             stop()
             entry.async_create_background_task(
-                self.hass, self._async_try_send(entry), f"{DOMAIN} pairing"
+                self.hass,
+                self._async_try_send(entry),
+                f"{DOMAIN} pairing",
+                eager_start=False,
             )
 
         @callback
@@ -369,14 +388,16 @@ class Pairings:
             or (pending := self._pending.get(secret)) is None
         ):
             return None
-        if pending.expires <= time.monotonic():
+        entry = self.hass.config_entries.async_get_entry(pending.entry_id)
+        if (
+            pending.expires <= time.monotonic()
+            or entry is None
+            or entry.disabled_by is not None
+            or entry.state is not ConfigEntryState.LOADED
+        ):
             self._pending.pop(secret, None)
             return None
-        return self.hass.config_entries.async_get_entry(pending.entry_id)
-
-    def consume(self, secret: str) -> bool:
-        """Invalidate a code, return whether it was still valid."""
-        return self._pending.pop(secret, None) is not None
+        return entry
 
     async def async_panel_addresses(self, entry: ConfigEntry) -> set[str]:
         """Return the IP addresses of the panel as known to ESPHome."""
@@ -393,46 +414,55 @@ class Pairings:
             return set()
         return {normalized_address(str(result[4][0])) for result in results} - {""}
 
-    async def async_get_user(self, entry: ConfigEntry) -> User:
-        """Return the kiosk user, creating it on first use."""
-        user_ids = [entry.data.get(CONF_USER_ID)] + [
-            other.data.get(CONF_USER_ID)
-            for other in self.hass.config_entries.async_entries(DOMAIN)
-        ]
-        for user_id in filter(None, user_ids):
-            user = await self.hass.auth.async_get_user(user_id)
-            if user is not None and user.is_active and not user.system_generated:
-                return user
-        return await self.hass.auth.async_create_user(
-            USER_NAME, group_ids=[GROUP_ID_USER], local_only=True
-        )
-
     async def async_issue_tokens(
-        self, entry: ConfigEntry, client_id: str, remote_ip: str | None
-    ) -> TokenResponse:
-        """Issue tokens for the kiosk, replacing the panel's previous token."""
-        user = await self.async_get_user(entry)
-        async_revoke(self.hass, entry)
-        refresh_token = await self.hass.auth.async_create_refresh_token(
-            user, client_id=client_id, client_name=entry.title
-        )
-        access_token = self.hass.auth.async_create_access_token(
-            refresh_token, remote_ip
-        )
-        self.hass.config_entries.async_update_entry(
-            entry,
-            data={
-                **entry.data,
-                CONF_USER_ID: user.id,
-                CONF_REFRESH_TOKEN_ID: refresh_token.id,
-            },
-        )
-        return TokenResponse(
-            access_token=access_token,
-            token_type="Bearer",
-            refresh_token=refresh_token.token,
-            expires_in=int(refresh_token.access_token_expiration.total_seconds()),
-        )
+        self, secret: str, client_id: str, remote_ip: str | None
+    ) -> TokenResponse | None:
+        """Serialize sign-ins and recheck the code after each wait."""
+        async with self._issue_lock:
+            if (entry := self.pending_entry(secret)) is None:
+                return None
+            user_ids = [entry.data.get(CONF_USER_ID)] + [
+                other.data.get(CONF_USER_ID)
+                for other in self.hass.config_entries.async_entries(DOMAIN)
+            ]
+            for user_id in filter(None, user_ids):
+                user = await self.hass.auth.async_get_user(user_id)
+                if self.pending_entry(secret) is not entry:
+                    return None
+                if user is not None and user.is_active and not user.system_generated:
+                    break
+            else:
+                user = await self.hass.auth.async_create_user(
+                    USER_NAME, group_ids=[GROUP_ID_USER], local_only=True
+                )
+                if self.pending_entry(secret) is not entry:
+                    return None
+
+            refresh_token = await self.hass.auth.async_create_refresh_token(
+                user, client_id=client_id, client_name=entry.title
+            )
+            if self.pending_entry(secret) is not entry:
+                self.hass.auth.async_remove_refresh_token(refresh_token)
+                return None
+            del self._pending[secret]
+            async_revoke(self.hass, entry)
+            access_token = self.hass.auth.async_create_access_token(
+                refresh_token, remote_ip
+            )
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    CONF_USER_ID: user.id,
+                    CONF_REFRESH_TOKEN_ID: refresh_token.id,
+                },
+            )
+            return TokenResponse(
+                access_token=access_token,
+                token_type="Bearer",
+                refresh_token=refresh_token.token,
+                expires_in=int(refresh_token.access_token_expiration.total_seconds()),
+            )
 
 
 DATA_PAIRINGS: HassKey[Pairings] = HassKey(DOMAIN)
@@ -482,12 +512,12 @@ class PairView(HomeAssistantView):
             return self.json_message(
                 "The sign-in code is invalid or expired", HTTPStatus.FORBIDDEN
             )
-        if not self.pairings.consume(secret):
+        tokens = await self.pairings.async_issue_tokens(
+            secret, client_id, request.remote
+        )
+        if tokens is None:
             return self.json_message(
                 "The sign-in code is invalid or expired", HTTPStatus.FORBIDDEN
             )
-        tokens = await self.pairings.async_issue_tokens(
-            entry, client_id, request.remote
-        )
         _LOGGER.info("Signed in %s", entry.title)
         return self.json(tokens)
