@@ -1,6 +1,9 @@
+mod control;
 mod facts;
 #[cfg(any(target_os = "linux", test))]
 mod fade;
+#[cfg(any(target_os = "linux", test))]
+mod gesture;
 #[cfg(any(target_os = "linux", test))]
 mod indicator;
 mod motion;
