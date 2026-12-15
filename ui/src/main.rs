@@ -403,6 +403,11 @@ fn fixtures() -> Vec<(&'static str, Kind, Facts, Option<LocalTime>)> {
         clock("screensaver-trace-night", ClockStyle::Trace, true, 18, 42, 37),
         clock("screensaver-trace-narrow", ClockStyle::Trace, false, 11, 11, 15),
         clock("screensaver-trace-wide", ClockStyle::Trace, false, 20, 48, 45),
+        clock("screensaver-ripple", ClockStyle::Ripple, false, 6, 21, 56),
+        clock("screensaver-ripple-night", ClockStyle::Ripple, true, 6, 21, 56),
+        clock("screensaver-ripple-overlap", ClockStyle::Ripple, false, 3, 16, 15),
+        clock("screensaver-ripple-noon", ClockStyle::Ripple, false, 12, 0, 0),
+        clock("screensaver-ripple-midnight", ClockStyle::Ripple, true, 0, 0, 0),
         clock("screensaver-trace-before-midnight", ClockStyle::Trace, false, 23, 59, 59),
         (
             "screensaver-trace-midnight",
@@ -573,7 +578,7 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         match surface {
             Surface::Frame(kind) => {
                 let time = match kind {
-                    Kind::Clock { style: ClockStyle::Beam | ClockStyle::Trace, night: false } => {
+                    Kind::Clock { style: ClockStyle::Beam | ClockStyle::Trace | ClockStyle::Ripple, night: false } => {
                         time.map(|t| LocalTime { second: Some(0), ..t })
                     }
                     _ => time,

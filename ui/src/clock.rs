@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
 mod beam;
+mod ripple;
 mod split;
 mod steps;
 mod trace;
@@ -27,10 +28,12 @@ pub enum ClockStyle {
     Beam,
     Split,
     Trace,
+    Ripple,
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 5] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split, ClockStyle::Trace];
+    pub const ALL: [ClockStyle; 6] =
+        [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split, ClockStyle::Trace, ClockStyle::Ripple];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -39,6 +42,7 @@ impl ClockStyle {
             ClockStyle::Beam => "beam",
             ClockStyle::Split => "split",
             ClockStyle::Trace => "trace",
+            ClockStyle::Ripple => "ripple",
         }
     }
 
@@ -48,12 +52,14 @@ impl ClockStyle {
             (Self::Digits, true) => "night clock",
             (Self::Analog, false) => "analog clock",
             (Self::Analog, true) => "night analog clock",
-            (Self::Trace, false) => "trace clock",
-            (Self::Trace, true) => "night trace clock",
-            (Self::Split, false) => "split clock",
-            (Self::Split, true) => "night split clock",
             (Self::Beam, false) => "beam clock",
             (Self::Beam, true) => "night beam clock",
+            (Self::Split, false) => "split clock",
+            (Self::Split, true) => "night split clock",
+            (Self::Trace, false) => "trace clock",
+            (Self::Trace, true) => "night trace clock",
+            (Self::Ripple, false) => "ripple clock",
+            (Self::Ripple, true) => "night ripple clock",
         }
     }
 
@@ -64,7 +70,7 @@ impl ClockStyle {
     pub fn start(self, base: Pixmap, time: LocalTime, minute: u64, second: f32) -> Sweeper {
         match self {
             Self::Analog => Sweeper::Analog(analog::Sweeper::new(base, time, minute, second)),
-            Self::Beam | Self::Trace => Sweeper::stepped(self, base, time, minute, second),
+            Self::Beam | Self::Trace | Self::Ripple => Sweeper::stepped(self, base, time, minute, second),
             Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
@@ -73,13 +79,13 @@ impl ClockStyle {
         match self {
             Self::Analog => next_sweep(now, previous),
             Self::Beam => aligned(beam::STEP_MS),
-            Self::Trace => aligned(1000),
+            Self::Trace | Self::Ripple => aligned(1000),
             Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
 
     pub fn sweeps(self, night: bool) -> bool {
-        !night && matches!(self, Self::Analog | Self::Beam | Self::Trace)
+        !night && matches!(self, Self::Analog | Self::Beam | Self::Trace | Self::Ripple)
     }
 }
 
@@ -106,6 +112,7 @@ pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool, tw
     canvas.shift(x, y);
     let centre = (240 + x, 240 + y);
     match style {
+        ClockStyle::Ripple => ripple::dial(&mut canvas.pixmap, time, centre, night),
         ClockStyle::Trace => trace::draw(canvas, view.strings, time, Reading::new(time, twelve_hour), centre, night),
         ClockStyle::Beam => beam::dial(canvas, time, centre, night),
         ClockStyle::Split => split::draw(canvas, Reading::new(time, twelve_hour), centre, night),
@@ -234,6 +241,7 @@ mod tests {
         assert!(!ClockStyle::Digits.sweeps(true));
         assert!(ClockStyle::Beam.sweeps(false));
         assert!(ClockStyle::Trace.sweeps(false));
+        assert!(ClockStyle::Ripple.sweeps(false));
         assert!(!ClockStyle::Split.sweeps(false));
         assert!(ClockStyle::ALL.iter().all(|style| !style.sweeps(true)));
     }
