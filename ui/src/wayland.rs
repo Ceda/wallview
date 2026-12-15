@@ -241,9 +241,11 @@ impl Presenter {
         let presentation = globals.bind(&handle, 1..=1, ()).ok();
         let viewporter = globals.bind(&handle, 1..=1, ()).ok();
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&handle, 1..=7, ()).ok();
-        let drawer = match globals.bind(&handle, 1..=1, ()) {
-            Ok(subcompositor) if control_centre && viewporter.is_some() => Some(build_drawer(&shm, subcompositor, &handle)?),
-            _ => None,
+        let subcompositor: Option<wl_subcompositor::WlSubcompositor> =
+            if control_centre && viewporter.is_some() { globals.bind(&handle, 1..=1, ()).ok() } else { None };
+        let drawer = match subcompositor {
+            Some(subcompositor) => Some(build_drawer(&shm, subcompositor, &handle)?),
+            None => None,
         };
         let (fd, memory) = shared_memory(BUFFER_BYTES * BUFFERS)?;
         let pool = shm.create_pool(fd.as_fd(), (BUFFER_BYTES * BUFFERS) as i32, &handle, ());
@@ -657,10 +659,10 @@ impl Presenter {
         let Some(drawer) = &mut self.drawer else {
             return Ok(false);
         };
+        drawer.pending = None;
         if drawer.layers.is_none() || drawer.version.is_none() || drawer.committed.is_none_or(|(frame, _)| frame == closed) {
             return Ok(false);
         }
-        drawer.pending = None;
         if covering && self.last.is_none() {
             return Ok(false);
         }
