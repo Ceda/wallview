@@ -305,6 +305,51 @@ wr_stop s2 $B $I $T
 unchanged "s2 wrote with the header in place"
 ok "s2 stops while sector 64 holds a header"
 
+original=$stage
+stage=$work/zero-test
+cat > "$stage" <<EOF
+dd() {
+	case " \$* " in
+	*" of=$loop "*) echo write >> "$work/writes" ;;
+	*" if=$loop "*" skip=64 count=1 "* | *" if=$loop "*" skip=5882879 count=1 "*)
+		case \$(cat "$work/fault") in
+		unreadable) return 1 ;;
+		truncated) "$work/bin/dd" if=/dev/zero "\$2" bs=511 count=1; return ;;
+		esac ;;
+	*" of="*/zero" "*)
+		case \$(cat "$work/fault") in
+		fail) return 1 ;;
+		short) "$work/bin/dd" if=/dev/zero "\$2" bs=511 count=1; return ;;
+		esac ;;
+	esac
+	"$work/bin/dd" "\$@"
+}
+cmp() {
+	case "\${3:-}" in
+	*/zero) [ "\$(cat "$work/fault")" != compare ] || return 2 ;;
+	esac
+	"$work/bin/cmp" "\$@"
+}
+EOF
+cat "$original" >> "$stage"
+for fault in fail short compare unreadable truncated; do
+	echo "$fault" > "$work/fault"
+	for command in "s2 $B $I $T" "copy2 $B"; do
+		wr_stop $command
+		case $fault in
+		fail) expect_stop 'cannot create zero sector' ;;
+		short) expect_stop 'wrong zero comparison length' ;;
+		compare) expect_stop 'zero comparison failed' ;;
+		unreadable) expect_stop 'direct read of 1 sectors' ;;
+		truncated) expect_stop 'short direct read of 1 sectors' ;;
+		esac
+		[ ! -e "$work/writes" ] || fail "$command wrote after $fault"
+	done
+done
+stage=$original
+rm -f "$work/no-reboot"
+ok "failed and short reads, bad zero references and comparison errors stop header and marker checks before any write"
+
 head -c $(((idb_n - 1) * 512)) "$idb" > "$work/short.img"
 run_stop state "$work/short.img" "$(sha256sum "$work/short.img" | cut -d' ' -f1)"
 run_stop state "$idb" 0000
