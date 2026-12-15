@@ -6,10 +6,10 @@ import re
 import stat
 import subprocess
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 JOBS = {
-    "boot": {"wallview.tar.zst", "linux.tar.zst"},
+    "boot": {"wallview.tar.zst", "linux.tar.zst", "itead-rsce.tar.zst"},
     "initramfs": {"initramfs-buildroot.tar.zst", "initramfs-legal-info.tar.zst"},
     "rootfs": {"rootfs-buildroot.tar.zst", "rootfs-legal-info.tar.zst"},
     "runtime": {"runtime-sources.tar.zst", "relink.tar.zst"},
@@ -21,6 +21,8 @@ JOBS = {
 }
 GENERATED = {"SOURCE-INDEX.json", "SHA256SUMS"}
 SHA256 = r"[0-9a-f]{64}"
+ITEAD = "7da873a2a40b54383cd5966dcee1d08fad90cb7d"
+RSCE = "8ed6b1b15a281806569155cd85a4e192daa2741c20180aded255b743cfdfabe2"
 
 
 def require(condition, message):
@@ -30,7 +32,7 @@ def require(condition, message):
 
 def unique(pairs):
     result = dict(pairs)
-    require(len(result) == len(pairs), "duplicate JSON key")
+    require(len(result) == len(pairs), "duplicate key")
     return result
 
 
@@ -46,7 +48,55 @@ def regular(path):
     return info.st_size
 
 
-def archive_report(path):
+PACKAGE = Path("buildroot/package/wallview-radio-firmware")
+PINS = PACKAGE / "wallview-radio-firmware.hash"
+REPORTS = {"commit", "boot.sha256", "legal-info/README", "image.sha256", "wallview.commit", "buildroot.commit",
+           "buildroot.config", "legal-info/buildroot.config", "kernel.config", "busybox.config",
+           "wallview-no-radio_defconfig", "cmdline", f"wallview/{PINS}"}
+
+
+def radio_pins(text, recipe):
+    names = re.findall(r"^\s*(?:WALLVIEW_RADIO_FIRMWARE_SOURCE = )?([\w.-]+\.gbl)$", recipe, re.M)
+    pins = {}
+    for line in text.splitlines():
+        match = re.fullmatch(rf"sha256 +({SHA256}) +([\w.-]+\.gbl)", line)
+        require(match and match[2] not in pins, "invalid or duplicate radio pin")
+        pins[match[2]] = match[1]
+    require(len(names) == len(set(pins.values())) == 2 and set(names) == pins.keys(),
+            "need distinct pins for both radio images")
+    return pins
+
+
+def reviewed_pins():
+    root = Path(__file__).resolve().parents[2]
+    return radio_pins((root / PINS).read_text(),
+                      (root / PACKAGE / "wallview-radio-firmware.mk").read_text())
+
+
+def check_paths(text):
+    require(not re.search(r"/(?:Users|home|private|tmp|var/tmp|var/folders|root)/", text),
+            "private build path")
+    for path in re.findall(r'^BR2_(?:DEFCONFIG|DL_DIR|HOST_DIR|EXTERNAL[^=]*)="(/[^"]*)"', text, re.M):
+        require(path.startswith("/build/") and ".." not in path.split("/"), "unexpected build path")
+
+
+def check_builds(builds):
+    require(builds.keys() == {"initramfs", "rootfs"}, "missing build records")
+    paths = []
+    for build in builds.values():
+        require(re.fullmatch(r"[a-f0-9]{40}", build["commit"])
+                and build["restored"] is False, "invalid revision or restored build")
+        for key in ("output", "downloads"):
+            path = PurePosixPath(build[key])
+            require(path.is_relative_to("/build") and ".." not in path.parts
+                    and all(not path.is_relative_to(p) and not p.is_relative_to(path) for p in paths),
+                    "expected separate build and download directories under /build")
+            paths.append(path)
+
+
+def archive_report(path, pins=None):
+    if pins is None:
+        pins = reviewed_pins()
     names = set()
     leaves = set()
     parents = set()
@@ -58,6 +108,7 @@ def archive_report(path):
                 parts = name.split("/")
                 require(not {"", ".", ".."}.intersection(parts) and "\\" not in name
                         and name not in names, f"unsafe or duplicate member: {name}")
+                require(not name.lower().endswith(".gbl"), "unexpected radio filename")
                 names.add(name)
                 parents.update("/".join(parts[:i]) for i in range(1, len(parts)))
                 if entry.isdir():
@@ -74,9 +125,16 @@ def archive_report(path):
                             f"unsafe link: {name}")
                 else:
                     require(entry.isfile(), f"unexpected member type: {name}")
-                    if name in {"legal-info/README", "image.sha256", "wallview.commit"}:
+                    data = archive.extractfile(entry)
+                    if name in REPORTS:
                         require(entry.size <= 4 * 1024 * 1024, "oversized report")
-                        report[name] = archive.extractfile(entry).read().decode()
+                        raw = data.read()
+                        report[name] = raw.decode()
+                        check_paths(report[name])
+                        checksum = hashlib.sha256(raw).hexdigest()
+                    else:
+                        checksum = hashlib.file_digest(data, "sha256").hexdigest()
+                    require(checksum not in pins.values(), f"unexpected radio content: {name}")
             require(leaves and not parents.intersection(leaves), f"invalid tree: {path}")
             while block := archive.fileobj.read(65536):
                 require(not block.strip(b"\0"), f"trailing archive data: {path}")
@@ -84,11 +142,11 @@ def archive_report(path):
     return report
 
 
-def check_identity(directory, identity):
+def check_identity(directory, identity, builds):
     for name in ("BUILD-INFO.json", "rauc-info.json"):
         data = json.loads((directory / name).read_bytes(), object_pairs_hook=unique)
         if name == "BUILD-INFO.json":
-            require(data["identity"] == identity, "build identity mismatch")
+            require(data["identity"] == identity and data["builds"] == builds, "build identity mismatch")
         else:
             require(data["version"] == identity["version"]
                     and data["compatible"] == "wallview-nspanel-pro-86", "RAUC mismatch")
@@ -111,6 +169,10 @@ def validate(directory, receipt, pin, create=False):
     raw = receipt.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == pin, "unapproved receipt")
     index = json.loads(raw, object_pairs_hook=unique)
+    check_paths(json.dumps(index))
+    builds = index["builds"]
+    check_builds(builds)
+    pins = reviewed_pins()
     identity = index["identity"]
     version = identity["version"]
     require(re.fullmatch(r"[0-9]{4}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)\.dev(0|[1-9][0-9]*)", version)
@@ -119,8 +181,12 @@ def validate(directory, receipt, pin, create=False):
     jobs = index["jobs"]
     require(set(jobs) == JOBS.keys(), "missing or unexpected job")
     objects = index["objects"]
-    require({"boot", "initramfs", "rootfs", "chromium", "slot"} <= objects.keys(),
+    require({"boot", "ramdisk-dtb", "rsce-dtb", "initramfs", "rootfs", "chromium", "slot"} <= objects.keys(),
             "missing intermediate digest")
+    resource = objects["rsce-dtb"]
+    require(resource["source"] == "itead-rsce.tar.zst" and resource["source_commit"] == ITEAD
+            and resource["sha256"] == RSCE and objects["ramdisk-dtb"]["sha256"] != RSCE,
+            "wrong boot resource")
     files = {}
     warnings = {}
     for job, required in JOBS.items():
@@ -133,13 +199,32 @@ def validate(directory, receipt, pin, create=False):
         for name, metadata in outputs.items():
             require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+_.-]*", name)
                     and name not in files and name not in GENERATED, f"invalid file: {name}")
+            require(not name.lower().endswith(".gbl") and metadata["sha256"] not in pins.values(),
+                    "unexpected radio file")
             path = directory / name
             require(regular(path) == metadata["bytes"] and digest(path) == metadata["sha256"],
                     f"size or digest mismatch: {name}")
             require(re.fullmatch(r"https://[^\s]+", metadata["url"]), "missing URL")
             files[name] = metadata
             if name.endswith(".tar.zst"):
-                report = archive_report(path)
+                report = archive_report(path, pins)
+                if name == "wallview.tar.zst":
+                    require(report.get(f"wallview/{PINS}") ==
+                            (Path(__file__).resolve().parents[2] / PINS).read_text(),
+                            "project radio pins differ")
+                if name == "linux.tar.zst":
+                    require(report.get("commit") == identity["commit"] + "\n", "wrong kernel checkout")
+                    hashes = unique([(line[66:], line[:64])
+                                    for line in report.get("boot.sha256", "").splitlines()
+                                    if re.fullmatch(rf"{SHA256}  [\w.-]+", line)])
+                    for file, key in (("vendor.dtb", "rsce-dtb"),
+                                      ("px30-itead-nspanel-pro.dtb", "ramdisk-dtb"),
+                                      ("recovery-wallview.img", "boot")):
+                        require(hashes.get(file) == objects[key]["sha256"], f"wrong boot input: {file}")
+                if job in builds and name in JOBS[job]:
+                    require(report.get("buildroot.commit") == builds[job]["commit"] + "\n"
+                            and report.get("wallview.commit") == identity["commit"] + "\n",
+                            f"unexpected checkout for {job}")
                 if name.endswith("-legal-info.tar.zst"):
                     image = {"initramfs": "rootfs.tar", "rootfs": "rootfs.erofs"}[job]
                     require(report.get("wallview.commit") == identity["commit"] + "\n"
@@ -151,7 +236,9 @@ def validate(directory, receipt, pin, create=False):
                                       if line.startswith("WARNING:")}
     expected = files.keys() | (set() if create else GENERATED)
     require({p.name for p in directory.iterdir()} == expected, "unexpected staging contents")
-    check_identity(directory, identity)
+    check_identity(directory, identity, builds)
+    for name in JOBS["bundle"] | {"NOTICES.txt", "chromium-sources.json"}:
+        check_paths((directory / name).read_text())
     for item in [*files.values(), *objects.values()]:
         require(re.fullmatch(SHA256, item["sha256"]), "invalid digest")
         for field in ("package", "license", "source", "notices", "patches", "config", "scripts"):

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from source_index import JOBS, digest, validate
+from source_index import ITEAD, JOBS, PINS, RSCE, archive_report, digest, radio_pins, validate
 
 IDENTITY = {"version": "2026.1.1.dev1", "profile": "dev-without-radio-firmware",
             "commit": "a" * 40}
@@ -17,11 +17,15 @@ METADATA = dict(package="fixture", license="MIT", source="wallview.tar.zst",
                 sha256="1" * 64)
 
 
-def archive(path, image="rootfs.tar", link=None):
+def archive(path, image="rootfs.tar", link=None, extra=None):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as tar:
-        for name, value in {"legal-info/README": WARNING, "wallview.commit": "a" * 40,
-                            "image.sha256": "1" * 64 + "  " + image}.items():
+        boot = (f"{RSCE}  vendor.dtb\n" + "1" * 64 + "  px30-itead-nspanel-pro.dtb\n"
+                + "1" * 64 + "  recovery-wallview.img")
+        entries = {"boot.sha256": boot, "commit": "a" * 40, "legal-info/README": WARNING, "wallview.commit": "a" * 40,
+                   "image.sha256": "1" * 64 + "  " + image, "buildroot.commit": "b" * 40,
+                   f"wallview/{PINS}": (Path(__file__).resolve().parents[2] / PINS).read_text().rstrip()}
+        for name, value in (entries | (extra or {})).items():
             info = tarfile.TarInfo(name)
             content = (value + "\n").encode()
             info.size = len(content)
@@ -41,10 +45,15 @@ class SourceIndex(unittest.TestCase):
         self.stage.mkdir()
         self.receipt = self.stage.parent / "reviewed.json"
         self.index = {"identity": IDENTITY, "jobs": {}, "remedies": {}, "objects": {
-            name: METADATA for name in ("boot", "initramfs", "rootfs", "chromium", "slot")}}
+            name: METADATA for name in ("boot", "ramdisk-dtb", "initramfs", "rootfs", "chromium", "slot")}}
+        self.index["objects"]["rsce-dtb"] = dict(
+            METADATA, source="itead-rsce.tar.zst", source_commit=ITEAD, sha256=RSCE)
+        self.index["builds"] = {
+            job: dict(commit="b" * 40, restored=False, output=f"/build/{job}/out",
+                      downloads=f"/build/{job}/dl") for job in ("initramfs", "rootfs")}
         version, commit = IDENTITY["version"], IDENTITY["commit"]
         content = {
-            "BUILD-INFO.json": json.dumps({"identity": IDENTITY}),
+            "BUILD-INFO.json": json.dumps({"identity": IDENTITY, "builds": self.index["builds"]}),
             "rauc-info.json": json.dumps({"version": version, "compatible": "wallview-nspanel-pro-86"}),
             "os-release": f'ID=wallview\nVERSION_ID="{version}"\nWALLVIEW_VARIANT=dev',
             "manifest.raucm": f"[update]\nversion={version}\nbuild={commit}\n"
@@ -116,6 +125,57 @@ class SourceIndex(unittest.TestCase):
             bytes=path.stat().st_size, sha256=digest(path))
         with self.assertRaisesRegex(ValueError, "unsafe link"):
             self.create()
+
+    def test_wrong_resource(self):
+        resource = self.index["objects"]["rsce-dtb"]
+        resource["source_commit"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "resource"):
+            self.create()
+        resource["source_commit"] = ITEAD
+        resource["sha256"] = self.index["objects"]["ramdisk-dtb"]["sha256"]
+        with self.assertRaisesRegex(ValueError, "resource"):
+            self.create()
+
+    def test_boot_record(self):
+        self.index["objects"]["ramdisk-dtb"] = dict(METADATA, sha256="2" * 64)
+        with self.assertRaisesRegex(ValueError, "wrong boot input"):
+            self.create()
+
+    def test_isolation(self):
+        builds = self.index["builds"]
+        builds["rootfs"]["restored"] = True
+        with self.assertRaisesRegex(ValueError, "restored"):
+            self.create()
+        builds["rootfs"]["restored"] = False
+        builds["rootfs"]["downloads"] = builds["initramfs"]["downloads"]
+        with self.assertRaisesRegex(ValueError, "separate"):
+            self.create()
+
+    def test_private_paths(self):
+        path = self.stage / "rootfs-legal-info.tar.zst"
+        archive(path, "rootfs.erofs", extra={"legal-info/buildroot.config":
+                'BR2_DEFCONFIG="/home/fixture/defconfig"'})
+        self.index["jobs"]["rootfs"]["files"][path.name].update(
+            bytes=path.stat().st_size, sha256=digest(path))
+        with self.assertRaisesRegex(ValueError, "private build path"):
+            self.create()
+
+    def test_pins(self):
+        recipe = "WALLVIEW_RADIO_FIRMWARE_SOURCE = a.gbl\n b.gbl"
+        first = "sha256  " + "1" * 64 + "  a.gbl\n"
+        second = "sha256  " + "2" * 64 + "  b.gbl"
+        self.assertEqual(len(radio_pins(first + second, recipe)), 2)
+        for text in (first, first * 2, first + second[1:], first + second.replace("b.", "c.")):
+            with self.assertRaises(ValueError):
+                radio_pins(text, recipe)
+
+    def test_renamed_payload(self):
+        path = self.stage / "assets.tar.zst"
+        pins = {"a.gbl": "a" * 64, "b.gbl": hashlib.sha256(b"payload\n").hexdigest()}
+        for name in ("extra.GBL", "renamed", "escaped\nname"):
+            archive(path, extra={name: "payload"})
+            with self.assertRaisesRegex(ValueError, "unexpected radio"):
+                archive_report(path, pins)
 
     def test_warning(self):
         self.index["remedies"]["rootfs-legal-info.tar.zst"].clear()
