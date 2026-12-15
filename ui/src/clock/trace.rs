@@ -56,21 +56,25 @@ pub(super) fn draw(canvas: &mut Canvas, strings: &Strings, time: LocalTime, read
 
 fn mark(centre: Centre, i: usize) -> (Area, (f32, f32), (f32, f32)) {
     let offset = i as i32 % 15 - 7;
-    let length = if offset % 5 == 0 { 27 } else { 20 };
-    let x = offset * 26;
-    let point = |y: i32| {
+    let length = if offset % 5 == 0 { 23.0 } else { 14.0 };
+    let x = offset as f32 * 26.0;
+    let y = -218.0 + (offset * offset) as f32 * 0.245;
+    let point = |x: f32, y: f32| {
         let (u, v) = match i / 15 {
             0 => (x, y),
             1 => (-y, x),
             2 => (-x, -y),
             _ => (y, -x),
         };
-        (centre.0 + u, centre.1 + v)
+        (centre.0 as f32 + u, centre.1 as f32 + v)
     };
-    let a = point(-216);
-    let b = point(-216 + length);
-    let area = Area::around(a.0.min(b.0) - 4, a.1.min(b.1) - 4, (a.0 - b.0).abs() + 8, (a.1 - b.1).abs() + 8);
-    (area, (a.0 as f32, a.1 as f32), (b.0 as f32, b.1 as f32))
+    let a = point(x, y);
+    let b = point(x * 0.955, y + length);
+    let left = a.0.min(b.0).floor() as i32 - 4;
+    let top = a.1.min(b.1).floor() as i32 - 4;
+    let right = a.0.max(b.0).ceil() as i32 + 4;
+    let bottom = a.1.max(b.1).ceil() as i32 + 4;
+    (Area::around(left, top, right - left, bottom - top), a, b)
 }
 
 pub(super) fn damage(centre: Centre, old: usize, new: usize) -> Damage {
@@ -96,7 +100,7 @@ pub(super) fn ticks(pixmap: &mut Pixmap, centre: Centre, phase: usize, damage: &
             std::cmp::Ordering::Equal => TEXT,
             std::cmp::Ordering::Greater => 0x393C42,
         };
-        capsule(pixmap, area, a, b, 3.5, color);
+        capsule(pixmap, area, a, b, 4.0, color);
     }
 }
 
@@ -106,11 +110,23 @@ mod tests {
     use crate::strings::Language;
 
     #[test]
+    fn trace_bows_towards_the_corners_and_tilts_inwards() {
+        let centre = (240, 240);
+        let (_, a, b) = mark(centre, 7);
+        assert_eq!((a, b), ((240.0, 22.0), (240.0, 45.0)));
+        let (_, left, inner) = mark(centre, 0);
+        let (_, right, opposite) = mark(centre, 14);
+        assert!(left.1 > a.1 + 11.0 && left.0 < inner.0);
+        assert_eq!(left.1, right.1);
+        assert_eq!(inner.0 + opposite.0, 480.0);
+    }
+
+    #[test]
     fn four_distinct_quarters_leave_the_badge_free() {
         for i in 0..60 {
             let (area, _, _) = mark((242, 238), i);
             assert!(area.right < 432 || area.top > 48);
-            assert_eq!(area.width().min(area.height()), 8);
+            assert!((8..=17).contains(&area.width().min(area.height())));
             assert!(area.width().max(area.height()) <= 35);
         }
         for last in [14, 29, 44] {

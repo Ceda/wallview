@@ -423,7 +423,7 @@ The **Clock style** select adds four local faces alongside Digits and Analog. Th
 | --- | --- | --- |
 | Beam | A square scale over deep blue. A 36° sector of light trails the seconds line by six seconds. The tapered hands meet at a hollow square hub. | Dim blue hands, long marks and labels on black. The light and minor marks disappear. |
 | Split | Custom 270 px tall figures. The hour is dark on WallView blue, the minutes light on navy. A single hour digit sits in the middle of its half. | Thinner strokes and a two-pixel seam on black. |
-| Trace | Inter Medium above the local date. Four groups of 15 ticks turn amber behind a white current mark. The time, date and first mark change together at midnight. | Inter Regular and the date on black, without any ticks. |
+| Trace | Inter Medium above the local date. Four gently bowed rows of 15 inward-tilted ticks turn amber behind a white current mark. The time, date and first mark change together at midnight. | Inter Regular and the date on black, without any ticks. |
 | Ripple | Eight shallow waves around a blue field. At overlap the minute hand extends 67 px beyond the hour hand. A small slot in the hub turns once a minute. | A dim outline on black with a hollow hub and two blue-grey hands. |
 
 All four use the existing 400 ms entrance, hold and fade on exit, fixed corner badge and one-pixel shift every two minutes. The shift follows 16 positions within ±2 px. It spreads edge exposure and cannot protect the interior of a large field. Split and all night faces update only on minute changes or new state. Trace and Ripple step at whole wall-clock seconds. Beam steps at wall-clock multiples of 80 ms. Analog keeps its existing 50 ms deadlines.
@@ -441,7 +441,7 @@ Run `wallview-ui bench <fonts>` from a release build. These figures are from one
 | Analog | 1.060 ms | 0.078 / 0.104 ms | 21,510 / 32,025 |
 | Beam | 1.296 ms | 0.092 / 0.122 ms | 27,733 / 33,680 |
 | Split | 0.428 ms | — | — |
-| Trace | 0.543 ms | 0.004 / 0.005 ms | 1,023 / 1,190 |
+| Trace (earlier straight ticks) | 0.543 ms | 0.004 / 0.005 ms | 1,023 / 1,190 |
 | Ripple | 0.460 ms | 0.005 / 0.007 ms | 1,444 / 1,444 |
 
 Beam's first sweep setup, including table creation, took 0.707 ms. Its mean submitted area at 12.5 steps per second corresponds to about 1.39 MB/s at four bytes per pixel. The compositor may combine rectangles and upload more. Budget roughly one tenth of a core for the UI and compositor together until measured on the panel.
