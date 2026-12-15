@@ -245,6 +245,7 @@ pub struct Pending {
     pub slot: Slot,
     pub id: String,
     pub boot: String,
+    pub requested: Option<u64>,
 }
 
 impl Pending {
@@ -261,6 +262,7 @@ impl Pending {
             slot: Slot::parse(field(text, "slot")?)?,
             id: field(text, "id").filter(|id| !id.is_empty())?.into(),
             boot: field(text, "boot").unwrap_or_default().into(),
+            requested: field(text, "requested").and_then(|value| value.parse().ok()),
         })
     }
 
@@ -269,7 +271,11 @@ impl Pending {
             Kind::Install => "install",
             Kind::Previous => "previous",
         };
-        format!("kind={kind}\nversion={}\nfrom={}\nslot={}\nid={}\nboot={}\n", self.version, self.from, self.slot.letter(), self.id, self.boot)
+        let mut text = format!("kind={kind}\nversion={}\nfrom={}\nslot={}\nid={}\nboot={}\n", self.version, self.from, self.slot.letter(), self.id, self.boot);
+        if let Some(requested) = self.requested {
+            text.push_str(&format!("requested={requested}\n"));
+        }
+        text
     }
 }
 
@@ -374,7 +380,7 @@ mod tests {
     }
 
     fn pending(kind: Kind, version: &str, from: &str, slot: Slot) -> Pending {
-        Pending { kind, version: version.into(), from: from.into(), slot, id: "00000000000000aa".into(), boot: "0123abcd".into() }
+        Pending { kind, version: version.into(), from: from.into(), slot, id: "00000000000000aa".into(), boot: "0123abcd".into(), requested: Some(123) }
     }
 
     fn finished(resolution: Resolution) -> Finished {

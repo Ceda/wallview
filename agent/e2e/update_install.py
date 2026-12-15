@@ -101,6 +101,7 @@ def pending_is(expected):
     record = fields(PENDING)
     identifier = record.pop("id", "")
     boot = record.pop("boot", "")
+    record.pop("requested", None)
     return record == expected and len(identifier) == 16 and boot == boot_id()
 
 
@@ -493,6 +494,47 @@ async def lost_reply_trial(panel, check):
     await panel.stop()
 
 
+async def recover_writer(panel, check):
+    operation = os.path.join(STATE, "operation")
+    identity = os.path.join(WORK, "boot-id")
+    original = read(identity)
+    set_running("2026.12.0")
+    for mode in ("empty", "unreadable", "queued"):
+        clear_logs()
+        set_status(b=("bad", "trial-failed", "2026.11.0"))
+        write_pending(boot="" if mode == "empty" else boot_id(), identifier="00000000000000da")
+        if mode == "queued":
+            with open(PENDING, "a") as file:
+                file.write(f"requested={int(time.clock_gettime(time.CLOCK_BOOTTIME))}\n")
+        else:
+            with open(operation, "w") as file:
+                file.write("installing")
+        if mode == "unreadable":
+            open(identity, "w").close()
+        before = read(RESULT)
+        await panel.start()
+        check(f"{mode} keeps stale trial failure pending", await panel.wait(lambda: panel.text(LAST_UPDATE) == "unknown", 8)
+              and os.path.exists(PENDING) and read(RESULT) == before and not os.path.exists(HOLD))
+        if mode == "queued":
+            with open(operation, "w") as file:
+                file.write("installing")
+            await asyncio.sleep(6)
+        if mode == "unreadable":
+            with open(identity, "w") as file:
+                file.write(original)
+        if mode == "empty":
+            with open(REFUSAL, "w") as file:
+                file.write("unattributed refusal")
+        set_status(primary="B", b=("trial", "none", "2026.12.1"))
+        os.remove(operation)
+        check(f"{mode} waits for the fresh trial without a restart", await panel.wait(lambda: panel.text(LAST_UPDATE) == "installing", 12)
+              and fields(PENDING).get("id") == "00000000000000da" and read(RESULT) == before and not os.path.exists(HOLD)
+              and "wallview-boot release" in read(CALLS) and "reboot" not in read(CALLS))
+        await panel.stop()
+        if os.path.exists(REFUSAL):
+            os.remove(REFUSAL)
+
+
 async def main():
     results = []
 
@@ -597,6 +639,7 @@ async def main():
     check("a replay sends the result again as a repeat", replayed.get("result_id") == good.get("result_id") and replayed.get("repeat") == "true")
     await panel.stop()
 
+    await recover_writer(panel, check)
     set_running("2026.12.0")
     operation = os.path.join(STATE, "operation")
     for old, probe in [("good", "installing"), ("bad", "unavailable")]:

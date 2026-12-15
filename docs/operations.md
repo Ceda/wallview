@@ -2,9 +2,29 @@
 
 The agent admits one panel restart, OS install, Previous version switch, radio write or network trial at a time. It reserves the operation before downloading, handing a radio job to its worker or forwarding an upload request on the recovery bridge. A busy request ends immediately. Nothing runs later without another request.
 
-The diagnostic text sensor **Operation refusal** and the nullable top-level `operation_refusal` string on `ui.sock` carry the latest reason. The next accepted request clears it. For OS recovery check **Last update detail** and the RAUC operation. For an interrupted radio flash check **Radio status** and resume with Apply. A successful restart command keeps the reservation until the agent exits. Only the OS change that recorded its pending operation can initiate its planned restart. If a restart fails after a slot change, inspect the slot and installer state before manual recovery.
+The diagnostic text sensor **Operation refusal** and the nullable top-level `operation_refusal` string on `ui.sock` carry the latest reason. The next accepted request clears it. A successful restart command keeps the reservation until the agent exits. Only the OS change that recorded its pending operation can initiate its planned restart.
 
 A fresh agent checks persistent storage, pending OS and radio records, network trial state, the supervisor hold and RAUC on the system bus before admitting work. A bus error leaves writes and restarts blocked until a fresh request can verify the installer. Radio recovery itself can proceed with its flash marker present. Health recovery and the watchdog remain independent.
+
+## Recovering a pending OS change
+
+A lost installer reply can leave a completed write waiting for its first trial boot. The agent keeps the original pending id and waits for an operator restart. A failed restart command after a slot change also leaves the change pending. In both cases the agent refuses further installs and restart requests. It never schedules a refused request for later.
+
+Check **Last update detail**. Before restarting from a maintenance session, confirm all of the following.
+
+- RAUC reports `Operation` as `idle` and no other writer is active.
+- `wallview-state status` shows a valid record with the intended target primary and on trial.
+- The target slot and version match `/data/wallview/update-pending`.
+
+If any check fails or the installer cannot be reached, leave the panel running and investigate. Keep the pending record through the restart so the agent can verify the trial and report the outcome under the same id.
+
+## Recovering a radio flash
+
+Check **Radio status**. For an interrupted flash with a valid record, follow its instructions to resume with **Apply radio mode**.
+
+If the record is invalid or unreadable, select the mode that matches the running firmware and press **Apply radio mode**. This request probes the radio again without uploading firmware. A silent radio, a bootloader or incompatible firmware cannot pass verification. Other changes remain blocked until the agent verifies the running application and durably removes the record.
+
+If removal fails, check **Radio last error** and correct the storage problem over SSH. Retry **Apply radio mode** even if the file is already gone, because the directory sync may have failed. Never delete an active flash record to bypass recovery. After recovery, submit any refused request again.
 
 ## Network trial contract
 
