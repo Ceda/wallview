@@ -83,33 +83,41 @@ class Scene:
         self.switch_path = os.path.join(target, SWITCH)
         self.made = []
         directory = os.path.dirname(self.switch_path)
-        if not os.path.isdir(directory):
-            os.makedirs(directory)
-            self.made.append(directory)
-            os.chmod(directory, 0o755)
+        missing = []
+        probe_directory = directory
+        while not os.path.isdir(probe_directory):
+            missing.append(probe_directory)
+            probe_directory = os.path.dirname(probe_directory)
         if os.path.exists(self.switch_path):
             raise SystemExit(f"{self.switch_path} exists: refusing to overwrite it")
+        for path in reversed(missing):
+            os.mkdir(path, 0o755)
+            self.made.append(path)
         if switch is not None:
             with open(self.switch_path, "w") as file:
                 file.write(f"{switch}\n")
             os.chmod(self.switch_path, 0o644)
             self.made.append(self.switch_path)
-        self.rig = Rig(target, probe, output=OUTPUT)
-        work = self.rig.work
-        self.work = work
-        self.inside = self.rig.inside
-        shutil.copy(ui_binary, os.path.join(work, "wallview-ui"))
-        shutil.copytree(fonts, os.path.join(work, "fonts"))
-        self.ui_directory = os.path.join(work, "ui")
-        os.mkdir(self.ui_directory, 0o755)
-        os.chown(self.ui_directory, UI_UID, UI_UID)
-        self.alive = os.path.join(self.ui_directory, "ui.alive")
-        self.agent = Agent(os.path.join(work, "ui.sock"))
-        self.agent.log = []
-        self.ui = None
-        self.ui_log = None
-        self.browser = None
-        self.listener_open = True
+        self.rig = None
+        try:
+            self.rig = Rig(target, probe, output=OUTPUT)
+            work = self.rig.work
+            self.work = work
+            self.inside = self.rig.inside
+            shutil.copy(ui_binary, os.path.join(work, "wallview-ui"))
+            shutil.copytree(fonts, os.path.join(work, "fonts"))
+            self.ui_directory = os.path.join(work, "ui")
+            os.mkdir(self.ui_directory, 0o755)
+            os.chown(self.ui_directory, UI_UID, UI_UID)
+            self.alive = os.path.join(self.ui_directory, "ui.alive")
+            self.agent = Agent(os.path.join(work, "ui.sock"))
+            self.agent.log = []
+            self.ui = None
+            self.ui_log = None
+            self.browser = None
+        except BaseException:
+            self.close()
+            raise
 
     def start_ui(self, log="ui.log"):
         if os.path.exists(self.alive):
@@ -137,6 +145,9 @@ class Scene:
 
     def count(self, text):
         return log_count(self.ui_log, text)
+
+    def total(self, text):
+        return sum(log_count(os.path.join(self.work, name), text) for name in ("ui.log", "ui2.log") if os.path.exists(os.path.join(self.work, name)))
 
     def drain(self):
         while True:
@@ -252,7 +263,13 @@ class Scene:
         return wait(lambda: self.count("control-centre: closed,") > before, 3)
 
     def close(self):
-        self.rig.close()
+        agent = getattr(self, "agent", None)
+        if agent is not None:
+            for sock in (agent.client, agent.listener):
+                if sock is not None:
+                    sock.close()
+        if self.rig is not None:
+            self.rig.close()
         for path in reversed(self.made):
             if os.path.isdir(path):
                 os.rmdir(path)
@@ -283,6 +300,7 @@ def parity(scene, label):
         record.append((name, tuple(fields[2:5])))
 
     snap("dashboard")
+    check(any(not view["ui"] for view in scene.dump() or []), f"{label}: the compositor dump lists the browser stand-in")
     before = scene.browser.count("touch-down")
     scene.pull()
     time.sleep(0.5)
@@ -384,8 +402,10 @@ def gestures(scene, shot):
     scene.up()
     check(scene.strip_back(), "a short pull returns to the strip")
     check(scene.count("control-centre: opened") == 0, "a short pull does not open the sheet")
+    cancelled = scene.count("touch ended: cancel")
     scene.drag(240, 3, 80, 4, 0.02)
     scene.cancel()
+    check(wait(lambda: scene.count("touch ended: cancel") > cancelled, 2), "the UI sees the touch cancel")
     check(scene.strip_back(), "a cancelled pull returns to the strip")
     scene.up()
     browser_untouched(scene, "short and cancelled pulls", touched)
@@ -409,12 +429,18 @@ def gestures(scene, shot):
     no_harm(scene, "with the sheet open")
     scene.rig.inject(f"screenshot {scene.inside}/compositor/shot.ppm")
     shot_path = os.path.join(scene.work, "compositor", "shot.ppm")
-    if check(wait(lambda: os.path.exists(shot_path) and os.path.getsize(shot_path) > 480 * 480 * 3, 3), "the headless output was saved") and shot:
-        png(shot, shot_path)
-        print(f"screenshot {shot}")
+    saved = check(wait(lambda: os.path.exists(shot_path) and os.path.getsize(shot_path) > 480 * 480 * 3, 3), "the headless output was saved")
+    if saved:
+        with open(shot_path, "rb") as file:
+            pixels = file.read()[-480 * 480 * 3:]
+        colours = len({pixels[index:index + 3] for index in range(0, len(pixels), 3)})
+        check(colours >= 8, f"the saved output shows the sheet, not one flat frame ({colours} colours)")
+        if shot:
+            png(shot, shot_path)
+            print(f"screenshot {shot}")
 
     closed = scene.count("control-centre: closed,")
-    scene.tap(100, 140)
+    scene.tap(240, 168)
     scene.tap(240, 20)
     time.sleep(0.3)
     check(scene.count("control-centre: closed,") == closed and scene.covering(0.5), "a tap beside the controls does not close the sheet")
@@ -437,6 +463,7 @@ def gestures(scene, shot):
 
     check(scene.open(), "a second pull opens the sheet")
     closed = scene.count("control-centre: closed,")
+    cancelled = scene.count("touch ended: cancel")
     scene.down(0, *CLOSE)
     time.sleep(0.1)
     scene.cancel()
@@ -444,31 +471,32 @@ def gestures(scene, shot):
     scene.up()
     time.sleep(0.3)
     check(scene.count("control-centre: closed,") == closed and scene.covering(0.5), "a cancel of a press on Close keeps the sheet open")
+    check(scene.count("touch ended: cancel") == cancelled, "a cancel of a press on Close is not a pull ending")
     browser_untouched(scene, "a cancel on the sheet", touched)
     check(scene.close_by_swipe(), "an upward swipe from Close closes the sheet")
     check(scene.strip_back(), "the strip is back after the swipe")
 
+    ended = scene.count("touch ended: second finger")
     scene.drag(240, 3, 90, 3, 0.02)
     scene.down(1, 100, 300)
     time.sleep(0.2)
     scene.up(1)
     scene.up(0)
-    time.sleep(0.6)
-    check(scene.ui.poll() is None and scene.strip_back(), "a second finger during a pull ends it and the strip is back")
+    check(wait(lambda: scene.count("touch ended: second finger") > ended, 2), "a second finger during a pull is seen by the UI and ends it")
+    check(scene.ui.poll() is None and scene.strip_back(), "the strip is back after a second finger during a pull")
     browser_untouched(scene, "a second finger during a pull", touched)
 
     check(scene.open(), "the sheet opens again")
     time.sleep(0.15)
+    closed = scene.count("control-centre: closed,")
+    cancelled = scene.count("touch ended: cancel")
     scene.drag(240, CLOSE[1], 395, 6)
     scene.cancel()
     time.sleep(0.2)
     scene.up()
-    time.sleep(0.6)
-    rest = scene.covering(0.5) or scene.strip_back(0.5)
-    check(scene.ui.poll() is None and rest, "a cancel during a closing swipe leaves the sheet resting, open or closed")
-    if scene.covering(0.2):
-        check(scene.close_by_tap(), "and Close still closes it")
-    check(scene.strip_back(), "the strip is back")
+    check(wait(lambda: scene.count("touch ended: cancel") > cancelled, 2), "the UI sees a cancel during a closing swipe")
+    check(wait(lambda: scene.count("control-centre: closed,") > closed, 3) and scene.strip_back(), "a cancel during a closing swipe from Close, 35 dp up, closes the sheet")
+    check(scene.ui.poll() is None, "the UI is running")
     browser_untouched(scene, "a cancel during a closing swipe", touched)
     scene.tap(240, 250)
     time.sleep(0.3)
@@ -484,6 +512,8 @@ def restarts(scene):
     check(scene.start_browser("browser2"), "a new browser stand-in maps while the sheet is open")
     time.sleep(0.5)
     check(scene.covering(1) and scene.ui.poll() is None, "the sheet stays open across the browser restart")
+    scene.tap(240, 168)
+    time.sleep(0.2)
     check(quiet_frames(scene.browser, 1) == 0 and touches(scene.browser) == 0, "the new browser stand-in gets no frame callbacks and no touches under the open sheet")
     check(scene.browser.count("keyboard-enter") == 1 and scene.browser.count("keyboard-leave") == 0, "the new browser stand-in has the keyboard focus")
     check(scene.close_by_tap(), "Close closes the sheet after the browser restart")
@@ -514,16 +544,18 @@ def cycles(scene):
         closed = scene.close_by_tap() if index % 2 == 0 else scene.close_by_swipe()
         failed += not (opened and closed)
         if index == 4:
+            time.sleep(0.5)
             baseline = (resources(scene.ui), resources(scene.rig.cage), resources(scene.browser.process))
         if index % 10 == 9:
             check(scene.strip_back(), f"cycle {index + 1}: the strip is back, not stuck full-size")
     check(failed == 0, f"{CYCLES} open and close cycles ({failed} failed)")
     check(scene.ui.poll() is None and scene.rig.cage.poll() is None, "the UI and cage survived the cycles")
+    time.sleep(0.5)
     final = (resources(scene.ui), resources(scene.rig.cage), resources(scene.browser.process))
     for name, before, after in zip(("UI", "cage", "browser stand-in"), baseline, final):
         check(after["fds"] <= before["fds"], f"the {name} has no more file descriptors after the cycles ({before['fds']} after 5, {after['fds']} after {CYCLES})")
         check(after["mappings"] <= before["mappings"] + MAPPING_LIMIT, f"the {name} has no more shared buffers after the cycles ({before['mappings']} after 5, {after['mappings']} after {CYCLES})")
-    check(scene.count("control-centre: opened") >= CYCLES and scene.count("no frame callback for commit") == 0, f"every open was logged and no frame callback timed out ({scene.count('no frame callback for commit')})")
+    check(scene.count("control-centre: opened") >= CYCLES and scene.total("no frame callback for commit") == 0, f"every open was logged and no frame callback timed out ({scene.total('no frame callback for commit')})")
     no_harm(scene, "after the cycles")
 
 
@@ -551,23 +583,27 @@ def native_screens(scene):
 
     scene.send("dashboard", wifi_connected=False)
     time.sleep(WIFI_GRACE - 2.5)
+    check(heartbeat(scene.alive)[2:3] == ["dashboard"], "the dashboard is still showing when the pull starts")
+    pulls = scene.count("control-centre: pull after")
     scene.down(0, 240, 3)
     for y in range(6, 300, 3):
         scene.move(0, 240, y)
         time.sleep(0.02)
-    check(wait(lambda: scene.count("control-centre: pull after") > 0, 1), "the pull is under way when the offline screen falls due")
+    check(wait(lambda: scene.count("control-centre: pull after") > pulls, 1), "the pull is under way when the offline screen falls due")
     check(wait(screen_is(scene.alive, "offline"), 5), "the offline screen is chosen while the sheet follows the finger")
+    opened = scene.count("control-centre: opened")
     scene.up()
-    check(scene.covering(2) and scene.layers()[1]["buffer"], "the sheet opens on top of the offline screen")
+    check(wait(lambda: scene.count("control-centre: opened") > opened, 3) and scene.covering(2), "the sheet opens on top of the offline screen")
     check(scene.close_by_tap(), "Close closes the sheet over the offline screen")
     check(scene.covering(1), "the offline screen is showing")
     scene.send("dashboard")
     check(wait(screen_is(scene.alive, "dashboard"), 8), "the dashboard returns after the offline screen")
     check(scene.strip_back(8), "the strip is back after the offline screen")
     check(scene.open(), "the sheet is open before the offline screen")
+    closed = scene.count("control-centre: closed,")
     scene.send("dashboard", wifi_connected=False)
     check(wait(screen_is(scene.alive, "offline"), OFFLINE_AFTER), "the offline screen is chosen under the open sheet")
-    check(scene.covering(1) and scene.layers()[1]["buffer"], "the sheet stays on top of it")
+    check(scene.covering(1) and scene.count("control-centre: closed,") == closed and scene.count("closed at once on screen offline") == 0, "the sheet stays open on top of it")
     check(scene.close_by_tap(), "Close closes the sheet over the offline screen")
     check(scene.covering(1), "the offline screen is showing")
     check(scene.open() and scene.close_by_swipe(), "the sheet opens and closes over the offline screen")

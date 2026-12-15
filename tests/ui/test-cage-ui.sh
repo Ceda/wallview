@@ -9,6 +9,8 @@ usage() {
 }
 
 [ $# -ge 3 ] || usage
+[ "$1" != centre ] || [ $# -ge 5 ] || usage
+[ "$1" = centre ] || [ $# -eq 3 ] || usage
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=cage_ui.py

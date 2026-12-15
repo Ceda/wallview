@@ -132,7 +132,18 @@ jobs:
           cp main/ui/target/"$UI_TARGET"/release/wallview-ui "$RUNNER_TEMP/ui/wallview-ui-main"
 
       - name: Test the control centre against the compositor
-        run: sudo tests/ui/test-cage-ui.sh centre "$HOME/br/target" "$RUNNER_TEMP/probe/cage-probe" "$RUNNER_TEMP/ui/wallview-ui" "$RUNNER_TEMP/fonts" "$RUNNER_TEMP/ui/wallview-ui-main" "$RUNNER_TEMP/out/control-centre-open.png"
+        run: |
+          mkdir "$RUNNER_TEMP/sheet"
+          sudo tests/ui/test-cage-ui.sh centre "$HOME/br/target" "$RUNNER_TEMP/probe/cage-probe" "$RUNNER_TEMP/ui/wallview-ui" "$RUNNER_TEMP/fonts" "$RUNNER_TEMP/ui/wallview-ui-main" "$RUNNER_TEMP/sheet/control-centre-open.png"
+
+      - name: Upload the screenshot of the open sheet
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: control-centre-sheet
+          path: ${{ runner.temp }}/sheet
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Describe the cage binary
         if: always()
