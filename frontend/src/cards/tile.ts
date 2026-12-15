@@ -169,7 +169,11 @@ export class WallViewTile extends WallViewCard<TileConfig> {
 
   #pressKey = (): string => {
     const s = this.#stateObj;
-    return s ? [s.entity_id, tileKind(s), s.state, this.pending?.shown ?? s.state, s.attributes.supported_features, hasDetails(s), this.compact, this.#holds].join("|") : "";
+    if (!s) return "";
+    const kind = tileKind(s);
+    const shown = this.pending?.shown ?? s.state;
+    const state = kind === "toggle" && s.state !== "unavailable" ? shown : s.state;
+    return [s.entity_id, kind, state, shown, s.attributes.supported_features, hasDetails(s), this.compact, this.#holds].join("|");
   };
 
   get #stateObj(): HassEntity | undefined {

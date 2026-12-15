@@ -61,6 +61,21 @@ afterEach(() => {
 });
 
 describe("ordinary tile presses", () => {
+  it.each([false, true])("keeps a reverse tap when HA confirms the displayed light state (render first: %s)", async (renderFirst) => {
+    const { hass, calls } = make();
+    const entity = "light.lamp";
+    const card = await mount("wallview-tile", { entity }, hass);
+    const node = tileOf(card);
+    node.dispatchEvent(pointer("pointerdown"));
+    node.dispatchEvent(pointer("pointerup"));
+    await card.updateComplete;
+    node.dispatchEvent(pointer("pointerdown"));
+    card.hass = { ...hass, states: { ...hass.states, [entity]: { ...hass.states[entity], state: "off" } } };
+    if (renderFirst) await card.updateComplete;
+    node.dispatchEvent(pointer("pointerup"));
+    expect(calls.map(({ service }) => service)).toEqual(["turn_off", "turn_on"]);
+  });
+
   const cases = [
     ["scene.movie", "scene.evening", "", "turn_on"],
     ["script.night", "scene.movie", "", "turn_on"],
