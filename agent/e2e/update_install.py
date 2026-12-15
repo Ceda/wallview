@@ -322,10 +322,25 @@ async def main():
     check("the result keeps the id of the pending record", fields(RESULT).get("id") == "00000000000000bb")
     await panel.stop()
 
-    set_status(booted="A", a=("good", "none", "2026.12.0"), b=("bad", "trial-failed", "2026.12.1"))
+    clear_logs()
+    set_status(booted="A", switched=1, a=("good", "none", "2026.12.0"), b=("bad", "trial-failed", "2026.12.1"))
     write_pending(identifier="00000000000000cc")
-    await panel.start()
-    phase, detail = await panel.last_update("rolled back")
+    for path in (HOLD, RESULT, SWITCHED):
+        os.mkdir(path + ".new")
+        await panel.start()
+        await panel.wait(lambda: panel.text(LAST_UPDATE) in ("unknown", "rolled back"), 5)
+        check(f"pending survives a failed write to {path}", fields(PENDING).get("id") == "00000000000000cc")
+        check(f"no premature incident or result for {path}", not incident("update_rolled_back") and not panel.events)
+        panel.client.button_command(panel.entities["Check for updates"].key)
+        check(f"the hold survives a manual check during recovery of {path}", await panel.wait(
+            lambda: "held" in panel.states[update_key].release_summary and panel.states[update_key].latest_version == "2026.12.0", 4))
+        if path != SWITCHED:
+            await panel.stop()
+        os.rmdir(path + ".new")
+    phase, detail = await panel.last_update("rolled back", 20)
+    check("retry finishes all records once without another install or restart", not os.path.exists(PENDING)
+          and fields(RESULT).get("id") == "00000000000000cc" and read(SWITCHED).strip() == "A"
+          and not rauc_calls() and "reboot" not in read(CALLS))
     check("a failed trial is rolled back", phase == "rolled back" and detail == "2026.12.1 failed its trial on this panel; 2026.12.0 runs again")
     check("the rolled back version is held", fields(HOLD) == {"version": "2026.12.1", "reason": "it failed its trial on this panel"})
     shown = ui_update()
@@ -334,7 +349,8 @@ async def main():
     check("the update entity names the roll back", await panel.wait(lambda: "**Last update rolled back:**" in panel.states[update_key].release_summary, 5))
 
     clear_logs()
-    os.remove(HOLD)
+    if os.path.exists(HOLD):
+        os.remove(HOLD)
     previous = panel.entities["Previous version"].key
     panel.client.button_command(previous)
     phase, detail = await panel.last_update("refused")
@@ -342,8 +358,14 @@ async def main():
 
     set_status(booted="A", a=("good", "none", "2026.12.0"), b=("good", "none", "2026.11.0"))
     open(os.path.join(STATE, "ab-fails"), "w").close()
+    os.mkdir(RESULT + ".new")
     panel.client.button_command(previous)
+    await panel.wait(lambda: "wallview-boot release" in read(CALLS) and panel.text(LAST_UPDATE) in ("unknown", "failed"))
+    switch_id = fields(PENDING).get("id")
+    os.rmdir(RESULT + ".new")
     phase, detail = await panel.last_update("failed")
+    check("retry records the original switch failure without switching twice", switch_id and fields(RESULT).get("id") == switch_id
+          and read(CALLS).count("wallview-ab set-primary") == 1)
     check("a failed slot switch is reported and undone", phase == "failed" and "primary slot" in detail and not os.path.exists(PENDING) and read(CALLS).count("wallview-boot") == 2)
 
     clear_logs()
