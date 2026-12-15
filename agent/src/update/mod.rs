@@ -377,7 +377,7 @@ impl Update {
             self.changed();
             return;
         }
-        if let Err(error) = storage::write_durably(SETTINGS_FILE, settings.format().as_bytes()) {
+        if let Err(error) = storage::write_setting(SETTINGS_FILE, settings.format().as_bytes()) {
             crate::log_warning!("update: cannot store the update settings: {error}");
             self.changed();
             return;

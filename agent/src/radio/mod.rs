@@ -419,7 +419,7 @@ impl Radio {
         if self.mode() == mode {
             return;
         }
-        let stored = storage::write_durably(MODE_FILE, format!("{}\n", mode.id()).as_bytes());
+        let stored = storage::write_setting(MODE_FILE, format!("{}\n", mode.id()).as_bytes());
         if let Err(error) = stored {
             crate::log_warning!("radio: cannot store mode, keeping {}: {error}", self.mode().label());
             self.changed();

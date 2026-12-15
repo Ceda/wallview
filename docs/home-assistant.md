@@ -14,6 +14,8 @@ Dashboard URL: as long as `/data/wallview/url` does not exist, the agent looks f
 
 To hand the panel to another Home Assistant, delete `/data/wallview/api.key` and restart the agent.
 
+When setting or clearing the API key, the agent keeps a temporary private link to the previous key if one exists. If syncing the directory fails after a rename or removal, it checks what is visible and retries the sync. If it cannot confirm the change, it restores the prior key or its absence and syncs the directory again. Only a confirmed change advances the key generation and gets a success reply.
+
 The panel identifies itself honestly: manufacturer "WallView", model "Sonoff NSPanel Pro", project "WallView.WallView OS" with the agent version, platform `HOST`. ESPHome firmware updates do not apply to it; WallView OS updates are offered and installed through the `update` entity "WallView OS" of the same API ([OTA](ota.md#agent-and-home-assistant)).
 
 ## Dashboard
