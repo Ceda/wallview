@@ -11,6 +11,10 @@ mod sequence;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
+mod sheet;
+#[cfg(any(target_os = "linux", test))]
+mod sheetmath;
+#[cfg(target_os = "linux")]
 mod spike;
 mod stage;
 mod strings;
@@ -45,7 +49,10 @@ const USAGE: &str = "usage: wallview-ui render <fonts> <output directory>
        wallview-ui run <fonts> <socket> <heartbeat> [en|cs]
        wallview-ui spike-ui <fonts> <uid|-> <cycles> <shown ms> <hidden ms>
        wallview-ui spike-browser <uid|-> <seconds>
-       wallview-ui spike-taps <x> <y> <count> <interval ms>";
+       wallview-ui spike-taps <x> <y> <count> <interval ms>
+       wallview-ui spike-sheet <uid|-> <strip|full> touch <seconds>
+       wallview-ui spike-sheet <uid|-> <strip|full> script <cycles>
+       wallview-ui spike-replay <trace>";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +75,10 @@ fn main() -> ExitCode {
         ["spike-browser", uid, seconds] => spike_browser(uid, seconds),
         #[cfg(target_os = "linux")]
         ["spike-taps", x, y, count, interval] => spike_taps(x, y, count, interval),
+        #[cfg(target_os = "linux")]
+        ["spike-sheet", uid, placement, drive, amount] => spike_sheet(uid, placement, drive, amount),
+        #[cfg(target_os = "linux")]
+        ["spike-replay", trace] => spike::replay(Path::new(trace)),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -123,6 +134,21 @@ fn spike_browser(uid: &str, seconds: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn spike_taps(x: &str, y: &str, count: &str, interval: &str) -> Result<(), String> {
     spike::taps(number(x)?, number(y)?, number(count)?, Duration::from_millis(number(interval)?))
+}
+
+#[cfg(target_os = "linux")]
+fn spike_sheet(uid: &str, placement: &str, drive: &str, amount: &str) -> Result<(), String> {
+    let placement = match placement {
+        "strip" => sheet::Placement::Strip,
+        "full" => sheet::Placement::Full,
+        other => return Err(format!("placement is strip or full, not {other}")),
+    };
+    let drive = match drive {
+        "touch" => sheet::Drive::Touch { seconds: number(amount)? },
+        "script" => sheet::Drive::Script { cycles: number(amount)? },
+        other => return Err(format!("drive is touch or script, not {other}")),
+    };
+    sheet::run(optional_uid(uid)?, placement, drive)
 }
 
 fn draw(fonts: &Fonts, view: &View) -> (tiny_skia::Pixmap, Vec<String>, Vec<String>) {

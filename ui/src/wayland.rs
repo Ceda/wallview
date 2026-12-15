@@ -57,7 +57,7 @@ struct Window {
     toplevel: xdg_toplevel::XdgToplevel,
 }
 
-struct Memory {
+pub(crate) struct Memory {
     address: *mut u8,
     size: usize,
 }
@@ -67,7 +67,7 @@ impl Memory {
         unsafe { std::slice::from_raw_parts_mut(self.address.add(index * BUFFER_BYTES), BUFFER_BYTES) }
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.address, self.size) }
     }
 }
@@ -105,7 +105,7 @@ pub struct Presenter {
     pub globals: Vec<String>,
 }
 
-fn shared_memory(size: usize) -> Result<(OwnedFd, Memory), String> {
+pub(crate) fn shared_memory(size: usize) -> Result<(OwnedFd, Memory), String> {
     let fd = unsafe { libc::memfd_create(c"wallview-ui".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
