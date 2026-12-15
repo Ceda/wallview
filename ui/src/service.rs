@@ -481,7 +481,7 @@ fn show(presenter: &mut Presenter, screen: Screen) -> Result<bool, String> {
 pub fn run(options: Options) -> Result<(), String> {
     let fonts = Fonts::load(&options.fonts).map_err(|error| format!("fonts: {error}"))?;
     std::thread::spawn(crate::screens::prepare);
-    let mut presenter = Presenter::connect()?;
+    let mut presenter = Presenter::connect(options.control_centre)?;
     log(format!("connected to the compositor, {} globals", presenter.globals.len()));
     let mut clock_checked = false;
     let start = Instant::now();

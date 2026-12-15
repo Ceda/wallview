@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use facts::{Facts, Network, Tracker};
 use paint::Canvas;
 use plan::{surface, Surface};
-use screen::{Screen, Situation};
+use screen::Screen;
 use screens::{Kind, LocalTime, View};
 use strings::Language;
 use text::Fonts;
