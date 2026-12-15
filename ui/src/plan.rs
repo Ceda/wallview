@@ -196,9 +196,13 @@ mod tests {
     fn switched_on_only_the_dashboard_and_offline_get_the_control_centre_and_no_surface_changes() {
         let situation = Situation::default();
         for screen in EVERY_SCREEN {
-            let planned = plan(screen, &situation, time(), false, ClockStyle::Digits, true);
-            assert_eq!(planned.surface, surface(screen, &situation, time(), false, ClockStyle::Digits), "{screen:?}");
-            assert_eq!(planned.control_centre, matches!(screen, Screen::Dashboard | Screen::Offline), "{screen:?}");
+            for style in ClockStyle::ALL {
+                for night in [false, true] {
+                    let planned = plan(screen, &situation, time(), night, style, true);
+                    assert_eq!(planned.surface, surface(screen, &situation, time(), night, style), "{screen:?}");
+                    assert_eq!(planned.control_centre, matches!(screen, Screen::Dashboard | Screen::Offline), "{screen:?}");
+                }
+            }
         }
     }
 

@@ -1,6 +1,8 @@
+use std::time::{Duration, Instant};
+
 use tiny_skia::Pixmap;
 
-use super::{beam, ripple, trace, Centre, ClockStyle};
+use super::{beam, ripple, trace, until_step, Centre, ClockStyle, WallTime};
 use crate::analog::{self, restore, swizzle, BUFFERS};
 use crate::damage::Damage;
 use crate::screens::{pixel_shift, LocalTime};
@@ -76,6 +78,20 @@ impl Sweeper {
         }
     }
 
+    pub fn wait_in_minute(&self, wall: WallTime, ready_at: Instant, now: Instant) -> Option<Duration> {
+        if self.minute() != wall.epoch_minute() {
+            return None;
+        }
+        let delay = ready_at.saturating_duration_since(now);
+        if let Self::Stepped(s) = self {
+            if s.shown == phase(s.style, wall.second()) {
+                let period = s.style.wall_step_ms().expect("a stepped clock");
+                return Some(delay.max(until_step(wall.0, period)));
+            }
+        }
+        Some(delay)
+    }
+
     pub fn forget_buffers(&mut self) {
         match self {
             Self::Analog(a) => a.forget_buffers(),
@@ -143,6 +159,7 @@ impl Steps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::{ANALOG_STEP, SWEEP_BUSY_RETRY};
     use crate::paint::{rgb, SIZE};
     use crate::voice_render::{BUFFER_BYTES, SIDE};
 
@@ -192,6 +209,84 @@ mod tests {
         initial(style, &mut fresh, centre, 12.0);
         assert!(sweeper.frame(12.0).data() == fresh.data());
         assert!(sweeper.into_live().data() == fresh.data());
+    }
+
+    fn at(ms: u64) -> WallTime {
+        WallTime(Duration::from_millis(ms))
+    }
+
+    fn clock(style: ClockStyle, time: LocalTime, sample: WallTime) -> Sweeper {
+        style.start(base(style), time, sample.epoch_minute(), sample.second())
+    }
+
+    #[test]
+    fn repeated_minutes_in_both_directions_rebuild_once_then_resume() {
+        let now = Instant::now();
+        let same = LocalTime { hour: 2, minute: 5, weekday: 6, day: 25, month: 9, second: None };
+        let first = at(1_792_886_710_020);
+        let repeated = at(1_792_890_310_020);
+        let midnight = LocalTime { hour: 0, minute: 0, day: 31, weekday: 3, month: 11, second: None };
+        let before = LocalTime { hour: 23, minute: 59, day: 30, weekday: 2, ..midnight };
+        for style in ClockStyle::ALL.into_iter().filter(|s| s.sweeps(false)) {
+            for (old, new, from, to) in [
+                (first, repeated, same, same),
+                (repeated, first, same, same),
+                (at(1_798_671_599_999), at(1_798_671_600_000), before, midnight),
+            ] {
+                let stale = clock(style, from, old);
+                assert_eq!(stale.wait_in_minute(new, now + SWEEP_BUSY_RETRY, now), None);
+                let rebuilt = clock(style, to, new);
+                let ready = style.ready_after_commit(now, None);
+                let wait = rebuilt.wait_in_minute(new, ready, now).unwrap();
+                let expected = style.wall_step_ms().map_or(ANALOG_STEP, |period| until_step(new.0, period));
+                assert_eq!(wait, expected);
+                assert_eq!(rebuilt.wait_in_minute(WallTime(new.0 + wait), ready, now + wait), Some(Duration::ZERO));
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_or_partial_commit_crossing_a_boundary_refreshes_immediately() {
+        let local = LocalTime { hour: 12, minute: 0, weekday: 2, day: 30, month: 11, second: None };
+        let now = Instant::now();
+        let mut target = vec![0; BUFFER_BYTES];
+        for style in [ClockStyle::Trace, ClockStyle::Ripple, ClockStyle::Beam] {
+            let period = style.wall_step_ms().unwrap();
+            let boundary = 11_000 / period * period;
+            let mut s = clock(style, local, at(boundary - 1));
+            s.forget_buffers();
+            let mut ready = style.ready_after_commit(now, None);
+            for step in 0..2 {
+                let accepted = at(boundary + step * period + 3);
+                let after = now + Duration::from_millis(step * period + 4);
+                assert_eq!(s.wait_in_minute(accepted, ready, after), Some(Duration::ZERO));
+                s.paint(0, &mut target, accepted.second());
+                ready = style.ready_after_commit(after, Some(ready));
+                assert_eq!(s.wait_in_minute(accepted, ready, after), Some(Duration::from_millis(period - 3)));
+            }
+        }
+    }
+
+    #[test]
+    fn busy_retry_skips_missed_steps_and_a_backward_jump_never_replays_them() {
+        let local = LocalTime { hour: 12, minute: 0, weekday: 2, day: 30, month: 11, second: None };
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut target = vec![0; BUFFER_BYTES];
+        for style in [ClockStyle::Trace, ClockStyle::Ripple, ClockStyle::Beam] {
+            let mut s = clock(style, local, at(10_999));
+            assert_eq!(s.wait_in_minute(at(11_999), start, start), Some(Duration::ZERO));
+            let ready = start + SWEEP_BUSY_RETRY;
+            assert_eq!(s.wait_in_minute(at(12_001), ready, start + ms(2)), Some(ms(2)));
+            for sample in [at(12_003), at(4_251), at(58_499)] {
+                assert_eq!(s.wait_in_minute(sample, ready, ready), Some(Duration::ZERO));
+                s.paint(0, &mut target, sample.second());
+                let fresh = clock(style, local, sample);
+                assert!(s.live().data() == fresh.live().data());
+                let wait = until_step(sample.0, style.wall_step_ms().unwrap());
+                assert_eq!(s.wait_in_minute(sample, ready, ready), Some(wait));
+            }
+        }
     }
 
     #[test]

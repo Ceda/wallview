@@ -516,12 +516,12 @@ extern "C" {
     fn tzset();
 }
 
-fn local_time(zone: &str) -> Option<LocalTime> {
+fn local_time(zone: &str, seconds: u64) -> Option<LocalTime> {
+    let now = libc::time_t::try_from(seconds).ok()?;
     std::env::set_var("TZ", zone);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         tzset();
-        let now = libc::time(std::ptr::null_mut());
         if libc::localtime_r(&now, &mut tm).is_null() {
             return None;
         }
@@ -536,11 +536,10 @@ fn local_time(zone: &str) -> Option<LocalTime> {
     })
 }
 
-type Shown = (Screen, Surface, Facts, Option<(u32, u32, u32)>);
+type Shown = (Screen, Surface, Facts, Option<clock::Minute>);
 
 fn until_next_minute() -> Duration {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    Duration::from_secs(60) - Duration::from_millis((now.as_millis() % 60_000) as u64)
+    clock::WallTime::now().until_minute()
 }
 
 fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result<(), String> {
@@ -571,9 +570,10 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
         };
         let situation = tracker.situation(current, Instant::now());
         let screen = screen::service_screen(&situation);
-        let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(local_time);
+        let wall = clock::WallTime::now();
+        let minute = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(|zone| wall.local(zone));
+        let time = minute.map(|m| m.local);
         let surface = surface(screen, &situation, time, current.dark_room, current.clock_style);
-        let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
         if shown.as_ref().is_some_and(|(screen_shown, surface_shown, facts_shown, minute_shown)| {
             *screen_shown == screen && *surface_shown == surface && facts_shown == current && *minute_shown == minute
         }) {
@@ -586,8 +586,7 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
             Surface::Frame(kind) => {
                 let time = match kind {
                     Kind::Clock { style: ClockStyle::Beam | ClockStyle::Trace | ClockStyle::Ripple, night: false } => {
-                        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                        time.map(|t| LocalTime { second: Some((elapsed.as_secs() % 60) as u32), ..t })
+                        time.map(|t| LocalTime { second: Some(wall.second() as u32), ..t })
                     }
                     _ => time,
                 };

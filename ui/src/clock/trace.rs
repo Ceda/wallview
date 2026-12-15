@@ -119,6 +119,20 @@ mod tests {
     }
 
     #[test]
+    fn a_month_jump_with_the_same_day_and_time_changes_the_localised_date() {
+        let november = LocalTime { hour: 10, minute: 5, weekday: 6, day: 15, month: 10, second: None };
+        let december = LocalTime { month: 11, weekday: 1, ..november };
+        for (strings, first, second) in [
+            (Language::from_code("cs").unwrap().strings(), "NEDĚLE 15. LISTOPADU", "ÚTERÝ 15. PROSINCE"),
+            (Language::ENGLISH.strings(), "SUNDAY, 15 NOVEMBER", "TUESDAY, 15 DECEMBER"),
+        ] {
+            for (time, expected) in [(november, first), (december, second), (november, first)] {
+                assert_eq!(date(strings, time, None).replace('\u{a0}', " "), expected);
+            }
+        }
+    }
+
+    #[test]
     fn midnight_switches_the_date_and_the_period_together() {
         let cs = Language::from_code("cs").unwrap().strings();
         let before = LocalTime { hour: 23, minute: 59, weekday: 2, day: 30, month: 11, second: Some(59) };

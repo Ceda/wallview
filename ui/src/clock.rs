@@ -19,7 +19,40 @@ use crate::text::Style;
 use crate::voice_render::{Area, SIDE};
 use crate::{svgpath, voice_screen};
 
-pub const ANALOG_STEP: Duration = Duration::from_millis(50);
+pub const SWEEP_BUSY_RETRY: Duration = Duration::from_millis(4);
+const ANALOG_STEP: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Minute {
+    pub epoch: u64,
+    pub local: LocalTime,
+}
+
+#[derive(Clone, Copy)]
+pub struct WallTime(Duration);
+
+impl WallTime {
+    pub fn now() -> Self {
+        Self(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+    }
+
+    pub fn epoch_minute(self) -> u64 {
+        self.0.as_secs() / 60
+    }
+
+    pub fn second(self) -> f32 {
+        (self.0.as_millis() % 60_000) as f32 / 1000.0
+    }
+
+    pub fn until_minute(self) -> Duration {
+        Duration::from_secs(60) - Duration::from_millis((self.0.as_millis() % 60_000) as u64)
+    }
+
+    pub fn local(self, zone: &str) -> Option<Minute> {
+        let local = crate::local_time(zone, self.0.as_secs())?;
+        Some(Minute { epoch: self.epoch_minute(), local })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ClockStyle {
@@ -84,14 +117,12 @@ impl ClockStyle {
         }
     }
 
-    pub fn next_step(self, now: Instant, previous: Option<Instant>) -> Instant {
+    pub fn ready_after_commit(self, now: Instant, previous: Option<Instant>) -> Instant {
         if self == Self::Analog {
-            return (previous.unwrap_or(now) + ANALOG_STEP).max(now);
+            (previous.unwrap_or(now) + ANALOG_STEP).max(now)
+        } else {
+            now
         }
-        let period = self.wall_step_ms().expect("only moving faces have a timer");
-        let anchor = Instant::now();
-        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        anchor + until_step(elapsed, period)
     }
 
     pub fn sweeps(self, night: bool) -> bool {
@@ -190,9 +221,9 @@ mod tests {
     fn analog_keeps_its_anchor_and_stepped_faces_wake_on_wall_clock_boundaries() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        assert_eq!(ClockStyle::Analog.next_step(start, None), start + ms(50));
-        assert_eq!(ClockStyle::Analog.next_step(start + ms(8), Some(start)), start + ms(50));
-        assert_eq!(ClockStyle::Analog.next_step(start + ms(68), Some(start)), start + ms(68));
+        assert_eq!(ClockStyle::Analog.ready_after_commit(start, None), start + ms(50));
+        assert_eq!(ClockStyle::Analog.ready_after_commit(start + ms(8), Some(start)), start + ms(50));
+        assert_eq!(ClockStyle::Analog.ready_after_commit(start + ms(68), Some(start)), start + ms(68));
         assert_eq!(ClockStyle::Trace.wall_step_ms(), Some(1000));
         assert_eq!(ClockStyle::Ripple.wall_step_ms(), Some(1000));
         assert_eq!(ClockStyle::Beam.wall_step_ms(), Some(80));
