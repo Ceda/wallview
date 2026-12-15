@@ -200,6 +200,7 @@ pub struct Facts {
     pub phase: Phase,
     pub run: u64,
     pub follow_up: bool,
+    pub reply_requested: bool,
     pub outcome: Option<Outcome>,
     pub audio_trouble: u64,
 }
@@ -214,6 +215,7 @@ impl Facts {
             "badge": self.badge,
             "run": self.run,
             "follow_up": self.follow_up,
+            "reply_requested": self.reply_requested,
             "phase": self.phase.key(),
             "outcome": self.outcome.map(|outcome| outcome.value()),
             "audio_trouble": self.audio_trouble,
@@ -222,7 +224,7 @@ impl Facts {
     }
 
     pub fn resting(self) -> Facts {
-        Facts { microphone: None, badge: None, phase: Phase::Idle, follow_up: false, ..self }
+        Facts { microphone: None, badge: None, phase: Phase::Idle, follow_up: false, reply_requested: false, ..self }
     }
 }
 
@@ -293,19 +295,19 @@ mod tests {
     #[test]
     fn the_voice_line_carries_the_facts_and_the_audio_trouble_counter() {
         let outcome = Outcome { run: 12, finish: Finish::Ok, ended_at: 812345 };
-        let facts = Facts { microphone: SPEECH, badge: None, phase: Phase::Listening, run: 12, follow_up: true, outcome: Some(outcome), audio_trouble: 7 };
+        let facts = Facts { microphone: SPEECH, badge: None, phase: Phase::Listening, run: 12, follow_up: true, reply_requested: true, outcome: Some(outcome), audio_trouble: 7 };
         assert_eq!(
             facts.line(Mode::PanelWakeWord, false),
-            r#"{"audio_trouble":7,"badge":null,"follow_up":true,"microphone":"speech","mode":"panel-wake-word","muted":false,"outcome":{"ended_at":812345,"result":"ok","run":12},"phase":"listening","run":12,"type":"voice"}"#
+            r#"{"audio_trouble":7,"badge":null,"follow_up":true,"microphone":"speech","mode":"panel-wake-word","muted":false,"outcome":{"ended_at":812345,"result":"ok","run":12},"phase":"listening","reply_requested":true,"run":12,"type":"voice"}"#
         );
         assert_eq!(
             Facts::default().line(Mode::Off, true),
-            r#"{"audio_trouble":0,"badge":null,"follow_up":false,"microphone":null,"mode":"off","muted":true,"outcome":null,"phase":"idle","run":0,"type":"voice"}"#
+            r#"{"audio_trouble":0,"badge":null,"follow_up":false,"microphone":null,"mode":"off","muted":true,"outcome":null,"phase":"idle","reply_requested":false,"run":0,"type":"voice"}"#
         );
         let wake = Facts { microphone: Some(Microphone::Wake), badge: Some(41), ..Facts::default() };
         assert_eq!(
             wake.line(Mode::WakeWord, false),
-            r#"{"audio_trouble":0,"badge":41,"follow_up":false,"microphone":"wake","mode":"wake-word","muted":false,"outcome":null,"phase":"idle","run":0,"type":"voice"}"#
+            r#"{"audio_trouble":0,"badge":41,"follow_up":false,"microphone":"wake","mode":"wake-word","muted":false,"outcome":null,"phase":"idle","reply_requested":false,"run":0,"type":"voice"}"#
         );
         assert_eq!(outcome.event(), r#"{"ended_at":812345,"result":"ok","run":12,"type":"voice_outcome"}"#);
     }
@@ -327,7 +329,7 @@ mod tests {
     #[test]
     fn a_resting_voice_keeps_the_run_and_its_outcome() {
         let outcome = Outcome { run: 3, finish: Finish::Failed, ended_at: 1 };
-        let busy = Facts { microphone: SPEECH, badge: None, phase: Phase::Thinking, run: 3, follow_up: true, outcome: Some(outcome), audio_trouble: 4 };
+        let busy = Facts { microphone: SPEECH, badge: None, phase: Phase::Thinking, run: 3, follow_up: true, reply_requested: true, outcome: Some(outcome), audio_trouble: 4 };
         assert_eq!(busy.resting(), Facts { run: 3, outcome: Some(outcome), audio_trouble: 4, ..Facts::default() });
     }
 }

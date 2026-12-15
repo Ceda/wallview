@@ -268,6 +268,10 @@ fn event_value(response: &VoiceAssistantEventResponse, name: &str) -> String {
     response.data.iter().find(|data| data.name == name).map(|data| data.value.clone()).unwrap_or_default()
 }
 
+fn requests_reply(response: &VoiceAssistantEventResponse) -> bool {
+    response.data.iter().find(|data| data.name == "continue_conversation").is_some_and(|data| data.value == "1")
+}
+
 pub fn event_from(response: &VoiceAssistantEventResponse) -> Event {
     let value = |name: &str| event_value(response, name);
     match response.event_type {
@@ -280,7 +284,7 @@ pub fn event_from(response: &VoiceAssistantEventResponse) -> Event {
         EVENT_STT_VAD_END | EVENT_STT_END => Event::SpeechEnd,
         EVENT_INTENT_END => Event::IntentEnd {
             conversation_id: value("conversation_id"),
-            continue_conversation: value("continue_conversation") == "1",
+            continue_conversation: requests_reply(response),
         },
         EVENT_TTS_STREAM_START => Event::TtsStreamStart,
         EVENT_TTS_STREAM_END => Event::TtsStreamEnd,
@@ -643,11 +647,13 @@ impl Worker {
         };
         let run = self.run.as_ref().map(Run::id);
         let follow_up = run.is_some() && pipeline.follow_up_run();
+        let reply_requested = self.run.as_ref().is_some_and(Run::reply_requested);
         self.device.voice.update_facts(|facts| {
             facts.microphone = microphone;
             facts.badge = period.filter(|_| microphone == Some(Microphone::Wake));
             facts.phase = activity.phase();
             facts.follow_up = follow_up;
+            facts.reply_requested = reply_requested;
             facts.run = run.unwrap_or(facts.run);
         });
     }
@@ -818,7 +824,7 @@ impl Worker {
                 }
                 run.set_stt_text(text);
             }
-            EVENT_INTENT_END => run.mark(Stage::IntentEnd, now),
+            EVENT_INTENT_END => run.intent_end(now, requests_reply(response)),
             EVENT_TTS_START => {
                 run.mark(Stage::TtsStart, now);
                 run.set_response_text(event_value(response, "text"));
