@@ -133,6 +133,7 @@ GATE_MAIN_SCAN = True
 CREDIT_WORDS_FETCHED_AGAIN = True
 ALLOW_OTHER_ORDER = True
 GATE_WORK_PAIRED = True
+GATE_EXC19_GRANT = True
 WORK_PAIRED_MARK = "exception 19"
 WAIT_MARKS = ("frame_start", "publish", "cb_row return")
 INJECT_POLICIES = (("kept", 1), ("random", 1))
@@ -704,8 +705,63 @@ def startup_check(image_path, symbols):
             "flash_fetch_ws_sensitivity": sensitivity, "findings": findings[:10]}
 
 
-def fetch_total(chip):
+class Counts(tuple):
+    in_exc19 = (0,) * len(COUNT_KEYS)
+
+
+def counted(chip):
     return tuple(chip.fetch_counts[key] for key in COUNT_KEYS)
+
+
+def fetch_total(chip):
+    total = Counts(counted(chip))
+    account = getattr(chip, "exc19", None)
+    if account is not None:
+        total.in_exc19 = account.counts()
+    return total
+
+
+class Exc19Account:
+    VECTORS = COUNT_KEYS.index("vectors")
+
+    def __init__(self, chip):
+        self.chip = chip
+        self.committed = [0] * len(COUNT_KEYS)
+        self.snapshot = list(counted(chip))
+        self.entries = chip.exc_entries
+        self.inside = False
+
+    def top(self):
+        active = self.chip.active
+        return active[-1][0] if active else 0
+
+    def counts(self):
+        chip = self.chip
+        out = list(self.committed)
+        entered = chip.exc_entries != self.entries and chip.fetch_model
+        if self.inside:
+            out = [o + a - b for o, a, b in zip(out, counted(chip), self.snapshot)]
+            if entered:
+                out[self.VECTORS] -= 1
+        if entered and self.top() == IRQ3_EXCEPTION and not self.inside:
+            out[self.VECTORS] += 1
+        return tuple(out)
+
+    def commit(self):
+        self.committed = list(self.counts())
+        self.snapshot = list(counted(self.chip))
+        self.entries = self.chip.exc_entries
+        self.inside = self.top() == IRQ3_EXCEPTION
+
+    def on_event(self, event, t, data):
+        if event == "exception":
+            self.commit()
+
+    def before_instruction(self):
+        running = self.top() == IRQ3_EXCEPTION
+        if running or self.inside:
+            self.commit()
+        return running
 
 
 def data_access(chip, address):
@@ -1123,7 +1179,9 @@ class WaitProfile:
         self.marks = {mark: [] for mark in WAIT_MARKS}
         self.rom_frames, self.row_counts, self.row_sleeps, self.row_times, self.sleeps = [], [], [], [], 0
         self.hist.update({region: {} for region in ROM_REGIONS})
-        self.flash_insns = 0
+        self.flash_insns = self.flash_insns_exc19 = 0
+        self.marks_exc19 = {mark: [] for mark in WAIT_MARKS}
+        self.exc19 = self.chip.exc19 = Exc19Account(self.chip)
         self.settled = lambda ins, start, end: None
         self.prev = None
         self.prev_entries = 0
@@ -1132,6 +1190,7 @@ class WaitProfile:
         self.blocked = False
         self.t_last = None
         self.chip.insn_listeners.append(self.on_insn)
+        self.chip.listen(self.exc19.on_event)
         self.chip.listen(self.on_event)
 
     def on_event(self, event, t, data):
@@ -1192,13 +1251,19 @@ class WaitProfile:
         cycle_ps = self.chip.cycle_ps
         return {"cycles": self.blocked_ps / cycle_ps, "longest": self.longest_ps / cycle_ps}
 
+    def mark(self, name):
+        self.marks[name].append(self.flash_insns)
+        self.marks_exc19[name].append(self.flash_insns_exc19)
+
     def on_insn(self, address):
+        in_exc19 = self.exc19.before_instruction()
         self.track_blocking()
         depth = len(self.chip.active)
         if self.prev is not None and self.prev[1] == depth:
             self.settle(self.chip.insn_t0)
         if address < FLASH_CODE_END:
             self.flash_insns += 1
+            self.flash_insns_exc19 += in_exc19
         if self.cb_entry is None:
             value = struct.unpack("<I", bytes(self.chip.read_ram(self.slot, 4)))[0]
             if value & 1 and value < FLASH_CODE_END:
@@ -1208,15 +1273,15 @@ class WaitProfile:
             self.cb_depth = depth
         elif self.cb_return is not None and depth == self.cb_depth and address == self.cb_return:
             self.cb_return = None
-            self.marks["cb_row return"].append(self.flash_insns)
+            self.mark("cb_row return")
             self.row_counts.append(fetch_total(self.chip))
             self.row_sleeps.append(self.sleeps)
             self.row_times.append(self.chip.now())
         if address == self.frame_start:
-            self.marks["frame_start"].append(self.flash_insns)
+            self.mark("frame_start")
             self.rom_frames.append(self.rom_snapshot())
         elif address == self.publish:
-            self.marks["publish"].append(self.flash_insns)
+            self.mark("publish")
         ins = self.chip._decode_insn(address)
         self.prev = (ins, depth, self.cb_return is not None and depth == self.cb_depth, self.chip.insn_t0)
         self.prev_entries = self.chip.exc_entries
@@ -1224,7 +1289,7 @@ class WaitProfile:
     def rom_snapshot(self):
         regions = self.regions()
         return {"regions": {region: regions[region] for region in ROM_REGIONS}, "blocked": self.blocking(),
-                "flash handler": regions["flash handler"]["insns"]}
+                "flash handler": regions["flash handler"]["insns"], "in_exc19": self.flash_insns_exc19}
 
     def regions(self):
         out = {}
@@ -1282,7 +1347,7 @@ def frames_run(image, publish, scenario, table, corner, extra_ms, early=False, p
     return {"events": {kind: [t for t in times if t <= end_ps] for kind, times in events.events.items()},
             "events_all": events.events, "irq4": events.irq4, "regions": at_end["regions"], "marks": at_end["marks"],
             "blocked": at_end["blocked"], "rom_frames": at_end["rom_frames"], "rom_frames_all": profile.rom_frames,
-            "marks_all": profile.marks, "cycle_ps": sim.chip.cycle_ps, "end_ps": end_ps,
+            "marks_all": profile.marks, "marks_in_exc19": profile.marks_exc19, "cycle_ps": sim.chip.cycle_ps, "end_ps": end_ps,
             "horizon_ps": horizon_ps, "entry_cycles": sim.chip.config.exc_entry_cycles + (
                 sim.chip.config.flash_fetch_ws if sim.chip.fetch_model else 0),
             "counts": dict(events.counts, **{"cb_row return": profile.row_counts}), "wfi_keys": events.wfi_keys,
@@ -1387,6 +1452,10 @@ def insn_items(name, ours, vendor, items):
 def wait_scenario(image_path, symbols, scenario):
     name = scenario[0]
     ours, vendor, _ = frames_pair(image_path, symbols, scenario, BASE_CORNER)
+    _, judged_ours, judged_vendor = scanned(ours, vendor, scenario[3])
+    grant = exc19_grant(judged_ours, judged_vendor, frames_rows(judged_ours, judged_vendor, 0.0))
+    if granted_exceptions(grant):
+        ours, vendor = strip_exc19(ours), strip_exc19(vendor)
     _, ours, vendor = scanned(ours, vendor, scenario[3])
     items = {f"{name}: every conversion replays the vendor's conversion times and noise": ours["misses"] == 0}
     for region in WAIT_REGIONS:
@@ -1400,6 +1469,7 @@ def wait_scenario(image_path, symbols, scenario):
             for side, run in (("ours", ours), ("vendor", vendor))}
     info["marks"] = marks
     info["blocked"] = rom_items(name, ours, vendor, items)
+    info["exc19_grant"] = grant
     return items, info, [f["kind"] for f in ours["findings"]]
 
 
@@ -1749,7 +1819,7 @@ def return_exposure(run):
     return out
 
 
-def return_rows(ours, vendor):
+def return_rows(ours, vendor, granted=()):
     cycle_ps = vendor["cycle_ps"]
     entries_o, entries_v = (run["events_all"].get(f"exception {IRQ4_EXCEPTION}", []) for run in (ours, vendor))
     starts = [run["events"].get("frame_start", []) for run in (ours, vendor)]
@@ -1767,12 +1837,12 @@ def return_rows(ours, vendor):
             late.append(round((entries_o[k] - entries_v[k]) / cycle_ps))
     exposure = list(zip(return_exposure(ours)[:common], return_exposure(vendor)[:common]))
     frames_over = {key: sum(a[key] > b[key] + 1e-6 for a, b in exposure) for key in ("returns", "blocked", "longest")}
-    split = return_split(ours, vendor)
+    split = return_split(ours, vendor, granted)
     conditions = {
         "every wait below the unstacking and the vendor's longest return of that handler": not over,
         "no entry later than the vendor's": not late,
         "longest return of every handler no longer": all(
-            o["returns"][exc]["max"] <= v["returns"][exc]["max"] for exc in TAKEN_EXCEPTIONS),
+            o["returns"][exc]["max"] <= v["returns"][exc]["max"] for exc in TAKEN_EXCEPTIONS if exc not in granted),
         "every return no longer than the vendor's of the same event and kind": not (
             split["longer"] or split["unpaired"]),
         "total return cycles differ exactly by the returns of another kind and our shorter ones":
@@ -1787,17 +1857,19 @@ def return_rows(ours, vendor):
             "frames": common, "frames_over": frames_over}
 
 
-def handlers_by_source(run):
+def handlers_by_source(run, skip=()):
     out, seen = {}, {}
     for handler in run["log"]["handlers"]:
+        if handler["exc"] in skip:
+            continue
         event = handler["exc"], handler["source"]
         seen[event] = seen.get(event, 0) + 1
         out[event + (seen[event],)] = handler
     return out
 
 
-def handler_pairs(ours, vendor):
-    mine, theirs = handlers_by_source(ours), handlers_by_source(vendor)
+def handler_pairs(ours, vendor, skip=()):
+    mine, theirs = handlers_by_source(ours, skip), handlers_by_source(vendor, skip)
     inside = [{key for key, handler in side.items() if handler["begin"] <= run["end_ps"]}
               for side, run in ((mine, ours), (theirs, vendor))]
     both = [(key, mine[key], theirs[key]) for key in mine if key in theirs and (key in inside[0] or key in inside[1])]
@@ -1812,8 +1884,8 @@ def handler_marks(run, handler):
     return out
 
 
-def handler_slope_rows(ours, vendor):
-    both, alone = handler_pairs(ours, vendor)
+def handler_slope_rows(ours, vendor, granted=()):
+    both, alone = handler_pairs(ours, vendor, granted)
     other, over, worst, larger = [], [], {}, {}
     unexplained = 0
     for key, *pair in both:
@@ -1867,7 +1939,7 @@ def exposed_no_more(ours, vendor):
     return None not in (ours.get("exposure"), vendor.get("exposure")) and ours["exposure"] <= vendor["exposure"]
 
 
-def return_split(ours, vendor):
+def return_split(ours, vendor, granted=()):
     from collections import Counter
     both, alone = handler_pairs(ours, vendor)
     both = [pair for pair in both if pair[1]["to"] and pair[2]["to"]]
@@ -1955,11 +2027,13 @@ def return_split(ours, vendor):
     longer, changed, unmatched, classes, shorter, total, expected = [], Counter(), [], {}, 0, 0, 0
     for key, a, b in both:
         kinds, mine, theirs = (kind_of(a), kind_of(b)), span_of(0, a), span_of(1, b)
-        total += mine - theirs
-        expected += allowed(a, b) - theirs
-        shorter += min(mine - allowed(a, b), 0)
-        if mine > allowed(a, b):
-            longer.append([str(key), f"{kinds[0]} against {kinds[1]}", mine, allowed(a, b)])
+        by_time = key[0] in granted
+        limit, reached = (theirs, theirs) if by_time else (allowed(a, b), mine)
+        total += reached - theirs
+        expected += limit - theirs
+        shorter += min(reached - limit, 0)
+        if reached > limit:
+            longer.append([str(key), f"{kinds[0]} against {kinds[1]}", mine, limit])
         causes = []
         if b["to"] == "chain" != a["to"]:
             causes.append(chained_in_vendor(a, b))
@@ -1970,7 +2044,7 @@ def return_split(ours, vendor):
         if b["again"] and not a["again"]:
             causes.append(("fetched again only of the vendor", True))
         if {a["to"], b["to"]} == {"rom", "flash"}:
-            causes.append(("back to flash against ROM code", mine <= theirs))
+            causes.append(("back to flash against ROM code", by_time or mine <= theirs))
         if a["to"] == "chain" != b["to"]:
             causes.append(("chain only in ours", chained_in_ours(a, b)))
         if b["to"] == "handler" != a["to"]:
@@ -1982,7 +2056,7 @@ def return_split(ours, vendor):
         row = classes.setdefault(f"exception {key[0]}: " + " and ".join(cause for cause, _ in causes),
                                  {"n": 0, "return_cycles": 0, "entry_cycles": 0})
         row["n"] += 1
-        row["return_cycles"] = round(row["return_cycles"] + allowed(a, b) - theirs, 2)
+        row["return_cycles"] = round(row["return_cycles"] + limit - theirs, 2)
         row["entry_cycles"] = round(row["entry_cycles"] + entry_cycles(a, b), 2)
         for cause, ok in causes:
             changed[f"exception {key[0]}: {cause}"] += 1
@@ -2039,7 +2113,7 @@ def chain_rows(ours, vendor):
             "vendor": dict(latency_summary(latency for _, _, latency in theirs), n=len(theirs)), "entries": rows}
 
 
-def async_slope_rows(ours, vendor):
+def async_slope_rows(ours, vendor, granted=()):
     both = wfi_index_pairs(ours, vendor)
     starts = [i for _, i, _ in both], [j for _, _, j in both]
     slept_after_the_end = bool(both) and ours["events_all"]["wfi"][starts[0][-1]] > ours["end_ps"]
@@ -2064,7 +2138,7 @@ def async_slope_rows(ours, vendor):
     alone = [list(key[:4] + key[5:]) for key, j in wfi_marks(vendor).items()
              if j not in paired and j < len(vendor["events"].get("wfi", []))
              and j not in vendor.get("settled_wfi", ())]
-    handlers = handler_slope_rows(ours, vendor)
+    handlers = handler_slope_rows(ours, vendor, granted)
     conditions = {
         "no slope over at any mark of the thread, at a timer reload or a sleep since the last common sleep": all(
             row["excess"] <= 0 for row in thread.values()),
@@ -2110,7 +2184,6 @@ def slope_marks(ours, vendor, segments, reloads=False):
 
 def work_paired_credit(ours, vendor):
     from bisect import bisect_left
-    zero = (0,) * len(COUNT_KEYS)
     mine, theirs = ours["counts"].get(WORK_PAIRED_MARK, []), vendor["counts"].get(WORK_PAIRED_MARK, [])
     times = [run["events_all"].get(WORK_PAIRED_MARK, []) for run in (ours, vendor)]
     n = min(len(mine), len(theirs), *map(len, times))
@@ -2124,13 +2197,98 @@ def work_paired_credit(ours, vendor):
             return None
         at = (ours["events_all"][kind][k], vendor["events_all"][kind][j])
         k_o, k_v = (bisect_left(t[:n], a) for t, a in zip(times, at))
-        if k_o == k_v or None in last or not all(a < end for a, end in zip(at, last)):
+        if not k_o or not k_v or k_o == k_v or None in last or not all(a < end for a, end in zip(at, last)):
             return None
         if k_o >= n or not all(strict[:k_o + 1]):
             return None
-        units = tuple(x - y for x, y in zip(theirs[k_o - 1] if k_o else zero, theirs[k_v - 1] if k_v else zero))
+        units = tuple(x - y for x, y in zip(theirs[k_o - 1], theirs[k_v - 1]))
         return {"k_ours": k_o, "k_vendor": k_v, "credit": dict(zip(COUNT_KEYS, units)), "units": units}
     return credit
+
+
+def without_exc19(counts):
+    return tuple(a - b for a, b in zip(counts, getattr(counts, "in_exc19", (0,) * len(counts))))
+
+
+def strip_exc19(run):
+    marks_all = {}
+    for mark, values in run["marks_all"].items():
+        inside = run.get("marks_in_exc19", {}).get(mark, [0] * len(values))
+        if len(inside) != len(values):
+            raise ValueError(f"{mark}: {len(inside)} marks inside exception 19, {len(values)} marks")
+        marks_all[mark] = [a - b for a, b in zip(values, inside)]
+    frames = [dict(frame, **{"flash handler": frame["flash handler"] - frame.get("in_exc19", 0)})
+              for frame in run["rom_frames_all"]]
+    log = dict(run["log"], reloads=[dict(reload, counts=without_exc19(reload["counts"]))
+                                    for reload in run["log"]["reloads"]])
+    return dict(run, marks_all=marks_all, marks={mark: marks_all[mark][:len(values)]
+                                                 for mark, values in run["marks"].items()},
+                rom_frames_all=frames, rom_frames=frames[:len(run["rom_frames"])], log=log,
+                counts={kind: [without_exc19(c) for c in values] for kind, values in run["counts"].items()})
+
+
+def full_time(handler, inner, run):
+    if "resumed" not in handler:
+        return None
+    return own_time(handler, inner, handler["resumed"]) / run["cycle_ps"]
+
+
+def exc19_times(ours, vendor):
+    both, alone = handler_pairs(ours, vendor)
+    inner = [nested_handlers(run) for run in (ours, vendor)]
+    prefix = f"({IRQ3_EXCEPTION},"
+    rows, unfinished = [], []
+    for key, a, b in both:
+        if key[0] != IRQ3_EXCEPTION:
+            continue
+        times = [full_time(handler, nested, run) for handler, nested, run in ((a, inner[0], ours), (b, inner[1], vendor))]
+        if None in times:
+            unfinished.append(str(key))
+        else:
+            rows.append((str(key), round(times[0] - times[1], 2)))
+    return {"pairs": len(rows) + len(unfinished), "unfinished": unfinished,
+            "unpaired": [key for side in alone for key in side if key.startswith(prefix)],
+            "over": [row for row in rows if row[1] > 0.005], "worst": max((d for _, d in rows), default=None),
+            "best": min((d for _, d in rows), default=None)}
+
+
+def blocked_no_more(ours, vendor):
+    return all(o["blocked"]["cycles"] <= v["blocked"]["cycles"] and o["blocked"]["longest"] <= v["blocked"]["longest"]
+               for o, v in zip(ours["rom_frames"], vendor["rom_frames_all"]))
+
+
+def exc19_grant(ours, vendor, rows):
+    times = exc19_times(ours, vendor)
+    conditions = {
+        "no wake-up of ours is lost": not rows["wfi"]["lost"][0],
+        "every exception 19 invocation has one partner of the same source event and ends in both runs": not (
+            times["unpaired"] or times["unfinished"]),
+        "the full time of every exception 19 invocation, from the entry to the first resumed instruction without "
+        "the handlers nested in it and with every word fetched again counted, is no longer than the vendor's":
+            not times["over"],
+        f"the exc {IRQ4_EXCEPTION} gates hold: cap in flash and ROM code, latency from WFI, blocked cycles and "
+        f"longest blocked stretch": all(irq4_conditions(rows).values()) and blocked_no_more(ours, vendor)}
+    return {"granted": all(conditions.values()), "conditions": conditions, "times": times}
+
+
+def judged_pair(ours, vendor, host, wait_states, rows=None):
+    ticks, paired = tick_paired(ours, vendor)
+    judged = paired if GATE_TICK_PAIRING and ticks["pass"] else vendor
+    scan, ours, judged = scanned(ours, judged, host)
+    return {"ticks": ticks, "paired": dict(paired, settled_wfi=judged.get("settled_wfi", ())), "scan": scan,
+            "ours": ours, "judged": judged, "rows": rows or frames_rows(ours, judged, wait_states)}
+
+
+def granted_exceptions(grant):
+    return (IRQ3_EXCEPTION,) if GATE_EXC19_GRANT and grant["granted"] else ()
+
+
+def granted_pair(ours, vendor, host, wait_states):
+    plain = judged_pair(ours, vendor, host, wait_states)
+    grant = exc19_grant(plain["ours"], plain["paired"], plain["rows"])
+    if granted_exceptions(grant):
+        plain = judged_pair(strip_exc19(ours), strip_exc19(vendor), host, wait_states, plain["rows"])
+    return plain, grant
 
 
 def slope_rows(ours, vendor, segments=False, skip=(), reloads=False, credit=None):
@@ -2267,15 +2425,15 @@ def first_frames_check(image_path, symbols):
         name = f"{scenario[0]} {corner}"
         findings += [f["kind"] for f in ours["findings"]]
         items[f"{name}: every conversion replays the vendor's conversion times and noise"] = ours["misses"] == 0
-        ticks, paired = tick_paired(ours, vendor)
-        judged = paired if GATE_TICK_PAIRING and ticks["pass"] else vendor
-        scan, ours, judged = scanned(ours, judged, scenario[3])
-        paired = dict(paired, settled_wfi=judged.get("settled_wfi", ()))
-        rows = frames_rows(ours, judged, options["flash_fetch_ws"])
-        info[name] = {"events": rows, "marks": insn_items(name, ours, judged, items)}
+        pair_run, grant = granted_pair(ours, vendor, scenario[3], options["flash_fetch_ws"])
+        granted = granted_exceptions(grant)
+        ticks, paired, scan, ours, judged, rows = (pair_run[key] for key in (
+            "ticks", "paired", "scan", "ours", "judged", "rows"))
+        info[name] = {"events": rows, "marks": insn_items(name, ours, judged, items), "exc19_grant": grant}
         items[f"{name}: TICK read in our flash code only by the loads the static scan knows"] = all(
             use["by"] in readers for use in ours["log"]["tick_uses"] if not (use["write"] or use["rom"]))
-        reports = {"ticks": (GATE_TICK_PAIRING, ticks), "returns": (GATE_RETURN_CLASS, return_rows(ours, paired)),
+        reports = {"ticks": (GATE_TICK_PAIRING, ticks),
+                   "returns": (GATE_RETURN_CLASS, return_rows(ours, paired, granted)),
                    "tail_chains": (GATE_CHAIN_BOUND, chain_rows(ours, paired))}
         if scan is not None:
             reports["main_scan"] = (GATE_MAIN_SCAN, scan)
@@ -2291,7 +2449,7 @@ def first_frames_check(image_path, symbols):
                                                       skip=ASYNC_MARKS if GATE_ASYNC_SLOPES else (),
                                                       reloads=GATE_ASYNC_SLOPES)
             reports["asynchronous_slopes"] = (GATE_ASYNC_SLOPES and options["flash_ws_model"] == "word",
-                                              async_slope_rows(ours, paired))
+                                              async_slope_rows(ours, paired, granted))
             info[name]["stalls"] = {"ours": stall_hits(ours), "vendor": stall_hits(vendor, names=False)}
             if early:
                 findings += [f["kind"] for f in early[0]["findings"]]
@@ -2311,7 +2469,10 @@ def first_frames_check(image_path, symbols):
                       f"vendor's"] = early[0]["misses"] == 0 and (
                     early_holds(info[name]["stalls"]["early"]))
                 if GATE_RETURN_CLASS:
-                    info[name]["stalls"]["early_returns"] = return_rows(early[0], against)
+                    early_grant = exc19_grant(early[0], against, info[name]["stalls"]["early"])
+                    info[name]["stalls"]["early_exc19_grant"] = early_grant
+                    info[name]["stalls"]["early_returns"] = return_rows(early[0], against,
+                                                                        granted_exceptions(early_grant))
                     items.update({f"{name}: with every event inside a flash fetch stall taken before the instruction: "
                                   f"{what}": ok
                                   for what, ok in info[name]["stalls"]["early_returns"]["conditions"].items()})

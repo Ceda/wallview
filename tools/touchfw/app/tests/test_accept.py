@@ -91,7 +91,7 @@ def frames(events, irq4, thread_max=5, handler_max=4, rom_max=3, cycle_ps=1, end
     return {"events": {kind: [t for t in times if t <= end] for kind, times in events.items()}, "events_all": events,
             "irq4": irq4, "regions": regions, "cycle_ps": cycle_ps, "end_ps": end, "entry_cycles": 16,
             "blocked": {"cycles": blocked[0], "longest": blocked[1]}, "rom_frames": [], "rom_frames_all": [],
-            "marks_all": {},
+            "marks": {}, "marks_all": {},
             "wfi_keys": wfi_keys, "counts": counts or {}, "log": {"entries": []}}
 
 
@@ -189,11 +189,28 @@ class FramesGate(unittest.TestCase):
         row = accept.slope_rows(ours, vendor, segments=True)[name]
         self.assertEqual((row["excess"], row["mark"], row["over"]), (20, "publish", 1))
 
+    @staticmethod
+    def conversion_run(conversions, at, tick, sleep=100):
+        counts = {"exception 19": [(n, 0, 0, 0, 0) for n in conversions], "exception 17": [(tick, 0, 0, 0, 0)]}
+        return frames({"exception 19": at, "exception 17": [40], "wfi": [sleep]}, [], wfi_keys=[(1, 0, 1, 0)],
+                      counts=counts)
+
+    def test_no_credit_when_either_side_has_no_conversion_before_the_mark(self):
+        name = "flash words, data beats and vectors"
+        vendor = self.conversion_run((10, 30, 50), [50, 60, 70], 25)
+        ours = self.conversion_run((10, 28, 48), [10, 55, 65], 35)
+        self.assertEqual(accept.work_paired_credit(ours, vendor)("exception 17", 0, 0), None)
+        row = accept.slope_rows(ours, vendor, credit=accept.work_paired_credit(ours, vendor))[name]
+        self.assertEqual((row["credits"], row["excess"]), ([], 10))
+        ahead = self.conversion_run((10, 28, 48), [50, 55, 65], 35)
+        behind = self.conversion_run((10, 30, 50), [10, 60, 70], 25)
+        self.assertEqual(accept.work_paired_credit(ahead, behind)("exception 17", 0, 0), None)
+        credited = accept.work_paired_credit(self.conversion_run((10, 28, 48), [10, 30, 60], 35),
+                                             self.conversion_run((10, 30, 50), [10, 45, 70], 25))
+        self.assertEqual(credited("exception 17", 0, 0)["units"], (20, 0, 0, 0, 0))
+
     def test_an_asynchronous_mark_is_credited_the_vendors_cost_of_the_conversions_ours_is_ahead_by(self):
-        def run(conversions, at, tick, sleep=100):
-            counts = {"exception 19": [(n, 0, 0, 0, 0) for n in conversions], "exception 17": [(tick, 0, 0, 0, 0)]}
-            return frames({"exception 19": at, "exception 17": [40], "wfi": [sleep]}, [], wfi_keys=[(1, 0, 1, 0)],
-                          counts=counts)
+        run = self.conversion_run
         name = "flash words, data beats and vectors"
         vendor = run((10, 30, 50), [10, 45, 70], 25)
         ours = run((10, 28, 48), [10, 30, 60], 35)
@@ -602,7 +619,7 @@ class ExtraTick(unittest.TestCase):
         self.assertEqual(failed(moved), {"ticks"})
         self.assertEqual(failed(unknown), {"TICK read in our flash code only by the loads the static scan knows"})
 
-    def gate(self, *on, arm=None):
+    def gate(self, *on, arm=None, tweak=lambda ours, vendor: None):
         from unittest import mock
         corner, scenario = "word N=1 b=0 p=0", ("idle", (), 1, False)
         for run in (self.ours, self.vendor) + (arm or ()):
@@ -610,6 +627,7 @@ class ExtraTick(unittest.TestCase):
                        lost=[], lost_all=[], lost_ps=[])
             run["log"].update(entries=[], arrivals=[], chain_cycles=6, return_cycles=16)
             run["rom_frames_all"] = []
+        tweak(self.ours, self.vendor)
         pair, judged, against = (self.ours, self.vendor, arm), accept.frames_rows, []
 
         def rows(ours, vendor, ws):
@@ -625,7 +643,8 @@ class ExtraTick(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        items = accept.first_frames_check(None, {})["items"]
+        self.result = accept.first_frames_check(None, {})
+        items = self.result["items"]
         for patch in patches:
             patch.stop()
         return {name.split(": ", 1)[1]: ok for name, ok in items.items() if ": " in name}, against
@@ -642,6 +661,30 @@ class ExtraTick(unittest.TestCase):
         self.assertEqual(self.slopes(), {True})
         self.vendor["log"]["ticks"][3]["woke"] = True
         self.assertEqual(self.slopes(), {False})
+
+    def stripped_publish(self):
+        total = accept.Counts((90, 92, 95, 94, 95))
+        total.in_exc19 = (10, 6, 6, 6, 6)
+        self.ours["counts"]["publish"] = [(90,) * 5, total]
+
+    def exc19_pair(self, longer):
+        def tweak(ours, vendor):
+            more = dict(blocks=True, prio=0, cost=(9, 4, 1, 2, 1), nth_refetch=1, insns=12)
+            ours["log"]["handlers"].append(handler(19, 1, 100, 100 + longer, **more))
+            vendor["log"]["handlers"].append(handler(19, 1, 100, 160, **more))
+        return tweak
+
+    def test_the_counts_of_exception_19_are_left_out_only_when_every_condition_of_the_grant_holds(self):
+        from unittest import mock
+
+        def slopes(longer):
+            return {ok for name, ok in self.gate(tweak=self.exc19_pair(longer))[0].items()
+                    if name.startswith("flash words")}
+        self.stripped_publish()
+        self.assertEqual(slopes(60), {True})
+        self.assertEqual(slopes(61), {False})
+        with mock.patch.object(accept, "GATE_EXC19_GRANT", False):
+            self.assertEqual(slopes(60), {False})
 
     def test_the_reload_and_the_reports_gate_nothing_until_their_switch(self):
         self.ours["counts"]["publish"] = [(0,) * 5] * 2
@@ -1133,6 +1176,230 @@ class ReturnSplit(unittest.TestCase):
         ours = handled(handler(19, 1, 100, 170, "elsewhere"), handler(20, 1, 300, 320))
         row = accept.return_split(ours, self.apart())
         self.assertEqual(row["unmatched"], [["(19, 1, 1)", "elsewhere against rom", 24, 24]])
+
+
+class Exc19Grant(unittest.TestCase):
+    def pair(self, ours_end=160, vendor_end=170, ours_last=8, vendor_last=8):
+        return (handled(handler(19, 1, 100, ours_end, last=ours_last), handler(20, 1, 300, 320)),
+                handled(handler(19, 1, 100, vendor_end, last=vendor_last), handler(20, 1, 300, 320)))
+
+    @staticmethod
+    def rows(lost=0, flash=0, rom=0, late=0):
+        return {"wfi": {"lost": [lost, 0], "latency_late": late}, "exception 20": {"flash": {"over_cap": flash},
+                                                                                   "rom": {"over_cap": rom},
+                                                                                   "wfi": {"latency_late": late}}}
+
+    @staticmethod
+    def with_blocked(run, *blocked):
+        frame = {"blocked": {"cycles": blocked[0], "longest": blocked[1]}}
+        return dict(run, rom_frames=[frame], rom_frames_all=[frame])
+
+    def grant(self, ours, vendor, rows=None, blocked=((0, 0), (0, 0))):
+        ours, vendor = self.with_blocked(ours, *blocked[0]), self.with_blocked(vendor, *blocked[1])
+        return accept.exc19_grant(ours, vendor, rows or self.rows())
+
+    def failed(self, grant):
+        return [name.split(" ")[0:3] for name, ok in grant["conditions"].items() if not ok]
+
+    def test_a_run_meeting_every_condition_is_granted(self):
+        grant = self.grant(*self.pair())
+        self.assertEqual((grant["granted"], self.failed(grant)), (True, []))
+        self.assertEqual((grant["times"]["pairs"], grant["times"]["worst"]), (1, -10.0))
+        self.assertEqual(accept.granted_exceptions(grant), (accept.IRQ3_EXCEPTION,))
+
+    def test_a_lost_wake_up_of_ours_refuses_the_grant(self):
+        grant = self.grant(*self.pair(), rows=self.rows(lost=1))
+        self.assertEqual((grant["granted"], self.failed(grant)), (False, [["no", "wake-up", "of"]]))
+        self.assertEqual(accept.granted_exceptions(grant), ())
+
+    def test_an_exception_19_handler_longer_by_one_cycle_refuses_the_grant(self):
+        longer = self.grant(*self.pair(ours_end=171))
+        self.assertEqual((longer["granted"], longer["times"]["over"]), (False, [("(19, 1, 1)", 1.0)]))
+        self.assertTrue(self.grant(*self.pair(ours_end=170))["granted"])
+
+    def test_the_time_is_the_whole_handler_without_the_handlers_nested_in_it(self):
+        def nested(length):
+            outer = handler(19, 1, 100, 160 + length)
+            return handled(outer, handler(17, 1, 120, 120 + length, "handler", outer=outer, resumed=120 + length))
+        vendor = self.pair()[1]
+        self.assertTrue(self.grant(nested(10), vendor)["granted"])
+        self.assertFalse(self.grant(nested(0), self.pair(vendor_end=159)[1])["granted"])
+
+    def test_the_full_time_counts_the_wait_after_the_last_instruction_of_the_handler(self):
+        ours, vendor = self.pair(ours_end=160)
+        ours["log"]["handlers"][0]["resumed"] += 11
+        grant = self.grant(ours, vendor)
+        self.assertEqual((grant["granted"], grant["times"]["over"]), (False, [("(19, 1, 1)", 1.0)]))
+
+    def test_an_invocation_without_a_partner_or_without_a_resume_refuses_the_grant(self):
+        ours, vendor = self.pair()
+        ours["log"]["handlers"].append(handler(19, 2, 500, 560))
+        grant = self.grant(ours, vendor)
+        self.assertEqual((grant["granted"], grant["times"]["unpaired"]), (False, ["(19, 2, 1)"]))
+        ours, vendor = self.pair()
+        del ours["log"]["handlers"][0]["resumed"]
+        grant = self.grant(ours, vendor)
+        self.assertEqual((grant["granted"], grant["times"]["unfinished"]), (False, ["(19, 1, 1)"]))
+
+    def test_every_gate_of_exception_4_refuses_the_grant(self):
+        for rows in (self.rows(flash=1), self.rows(rom=1), self.rows(late=1)):
+            self.assertFalse(self.grant(*self.pair(), rows=rows)["granted"])
+        for blocked in (((9, 5), (8, 5)), ((8, 6), (8, 5))):
+            self.assertFalse(self.grant(*self.pair(), blocked=blocked)["granted"])
+        self.assertTrue(self.grant(*self.pair(), blocked=((8, 5), (8, 5)))["granted"])
+
+    def test_the_other_exceptions_are_not_judged_by_the_grant(self):
+        ours, vendor = self.pair()
+        ours["log"]["handlers"][1]["end"] += 30
+        self.assertTrue(self.grant(ours, vendor)["granted"])
+
+    def test_the_switch_turns_the_grant_off(self):
+        from unittest import mock
+        grant = self.grant(*self.pair())
+        with mock.patch.object(accept, "GATE_EXC19_GRANT", False):
+            self.assertEqual(accept.granted_exceptions(grant), ())
+
+    def test_a_granted_return_of_exception_19_is_exempt_and_every_other_return_is_not(self):
+        ours = handled(handler(19, 1, 100, 160, last=10), handler(20, 1, 300, 330, last=12))
+        vendor = self.pair()[1]
+        row = accept.return_split(ours, vendor)
+        self.assertEqual(sorted(entry[0] for entry in row["longer"]), ["(19, 1, 1)", "(20, 1, 1)"])
+        row = accept.return_split(ours, vendor, (accept.IRQ3_EXCEPTION,))
+        self.assertEqual([entry[0] for entry in row["longer"]], ["(20, 1, 1)"])
+        self.assertEqual(row["residual"], 4)
+
+    def test_the_longest_return_condition_skips_the_granted_exception_only(self):
+        def failed(ours, granted):
+            vendor = self.pair()[1]
+            for run in (ours, vendor):
+                run.update({key: value for key, value in frames({}, []).items() if key not in ("log", "end_ps")})
+                run["log"].update(entries=[], returns=[], chain_cycles=6)
+            return [name.split(" the")[0] for name, ok in accept.return_rows(ours, vendor, granted)["conditions"].items()
+                    if not ok]
+        longer19 = handled(handler(19, 1, 100, 160, last=10), handler(20, 1, 300, 320))
+        self.assertEqual(failed(longer19, ()), ["every return no longer than", "total return cycles differ exactly by"])
+        self.assertEqual(failed(longer19, (accept.IRQ3_EXCEPTION,)), [])
+        longer20 = handled(handler(19, 1, 100, 160), handler(20, 1, 300, 320, last=10))
+        self.assertEqual(failed(longer20, (accept.IRQ3_EXCEPTION,)),
+                         ["every return no longer than", "total return cycles differ exactly by"])
+
+    def test_the_tail_chain_only_of_the_vendor_stays_a_failure_when_granted(self):
+        def ours(offset):
+            return handled(handler(19, 1, 100, 160),
+                           handler(20, 1, 176, 200, arrival=100 + offset))
+        first = handler(19, 1, 100, 170, "chain")
+        vendor = handled(first, handler(20, 1, 170, 200, arrival=165, behind=first))
+        for granted in ((), (accept.IRQ3_EXCEPTION,)):
+            self.assertEqual(len(accept.return_split(ours(70), vendor, granted)["unmatched"]), 1)
+            self.assertEqual(len(accept.return_split(ours(60), vendor, granted)["unmatched"]), 0)
+
+    def test_the_handler_local_slopes_skip_the_granted_exception_only(self):
+        def run(words, source=19):
+            return handled(handler(source, (1, 7), 100, 160, marks=[("conversion start", words, 0),
+                                                                    ("return", (6, 3, 1, 1, 1), 0)]))
+        ours, vendor = run((7, 3, 1, 1, 1)), run((6, 3, 1, 1, 1))
+        self.assertFalse(accept.handler_slope_rows(ours, vendor)["pass"])
+        self.assertTrue(accept.handler_slope_rows(ours, vendor, (accept.IRQ3_EXCEPTION,))["pass"])
+        ours, vendor = run((7, 3, 1, 1, 1), 20), run((6, 3, 1, 1, 1), 20)
+        self.assertFalse(accept.handler_slope_rows(ours, vendor, (accept.IRQ3_EXCEPTION,))["pass"])
+
+
+class Exc19Strip(unittest.TestCase):
+    def run_of(self):
+        counts = lambda *v: accept.Counts(v)
+        inside = counts(1, 2, 0, 0, 0)
+        total = counts(10, 6, 4, 3, 2)
+        total.in_exc19 = inside
+        run = frames({"publish": [5, 9]}, [], counts={"publish": [total, counts(12, 8, 4, 3, 2)]})
+        run["marks_all"] = {"publish": [5, 9, 13]}
+        run["marks"] = {"publish": [5, 9]}
+        run["marks_in_exc19"] = {"publish": [1, 0, 3]}
+        run["rom_frames_all"] = [{"flash handler": 7, "in_exc19": 3}, {"flash handler": 5, "in_exc19": 0}]
+        run["rom_frames"] = run["rom_frames_all"][:1]
+        run["log"]["reloads"] = [{"counts": total}]
+        return run, total
+
+    def test_the_counts_the_marks_and_the_frames_lose_what_ran_in_the_handler(self):
+        run, _ = self.run_of()
+        out = accept.strip_exc19(run)
+        self.assertEqual(out["counts"]["publish"], [(9, 4, 4, 3, 2), (12, 8, 4, 3, 2)])
+        self.assertEqual(out["marks_all"], {"publish": [4, 9, 10]})
+        self.assertEqual(out["marks"], {"publish": [4, 9]})
+        self.assertEqual([frame["flash handler"] for frame in out["rom_frames_all"]], [4, 5])
+        self.assertEqual([frame["flash handler"] for frame in out["rom_frames"]], [4])
+        self.assertEqual(out["log"]["reloads"][0]["counts"], (9, 4, 4, 3, 2))
+
+    def test_the_run_it_was_given_is_not_changed(self):
+        run, total = self.run_of()
+        accept.strip_exc19(run)
+        self.assertEqual(run["marks_all"], {"publish": [5, 9, 13]})
+        self.assertEqual(run["rom_frames_all"][0]["flash handler"], 7)
+        self.assertEqual(tuple(run["counts"]["publish"][0]), (10, 6, 4, 3, 2))
+
+    def test_a_run_without_marks_inside_the_handler_is_unchanged(self):
+        run, _ = self.run_of()
+        del run["marks_in_exc19"]
+        self.assertEqual(accept.strip_exc19(run)["marks_all"], run["marks_all"])
+
+    def test_marks_that_do_not_line_up_are_an_error(self):
+        run, _ = self.run_of()
+        run["marks_in_exc19"]["publish"].pop()
+        with self.assertRaises(ValueError):
+            accept.strip_exc19(run)
+
+
+class Exc19Counting(unittest.TestCase):
+    class Chip:
+        def __init__(self):
+            self.fetch_counts = {key: 0 for key in accept.COUNT_KEYS}
+            self.active = []
+            self.exc_entries = 0
+            self.fetch_model = True
+
+        def fetch(self, **counts):
+            for key, n in counts.items():
+                self.fetch_counts[key] += n
+
+        def enter(self, exc):
+            self.exc_entries += 1
+            self.active.append((exc,))
+
+        def leave(self):
+            self.active.pop()
+
+    def test_only_what_is_fetched_inside_exception_19_is_counted(self):
+        chip = self.Chip()
+        account = accept.Exc19Account(chip)
+        chip.fetch(fetches=3)
+        account.before_instruction()
+        chip.enter(accept.IRQ3_EXCEPTION)
+        chip.fetch(vectors=1)
+        account.on_event("exception", 0, None)
+        self.assertTrue(account.before_instruction())
+        chip.fetch(fetches=4)
+        chip.enter(17)
+        chip.fetch(vectors=1)
+        account.on_event("exception", 0, None)
+        self.assertFalse(account.before_instruction())
+        chip.fetch(fetches=5)
+        chip.leave()
+        self.assertTrue(account.before_instruction())
+        chip.fetch(fetches=2)
+        chip.leave()
+        account.on_event("exception", 0, None)
+        chip.fetch(fetches=9)
+        counts = dict(zip(accept.COUNT_KEYS, account.counts()))
+        self.assertEqual((counts["fetches"], counts["vectors"]), (6, 1))
+        self.assertEqual(sum(counts.values()), 7)
+
+    def test_the_total_carries_what_ran_inside_the_handler(self):
+        chip = self.Chip()
+        chip.exc19 = accept.Exc19Account(chip)
+        chip.fetch(fetches=2)
+        total = accept.fetch_total(chip)
+        self.assertEqual((tuple(total), total.in_exc19), ((2,) + (0,) * (len(accept.COUNT_KEYS) - 1),
+                                                           (0,) * len(accept.COUNT_KEYS)))
+        self.assertEqual(accept.without_exc19(total), tuple(total))
 
 
 @support.needs_clang
