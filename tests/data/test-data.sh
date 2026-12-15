@@ -52,8 +52,14 @@ stop() {
 	sh "$S05" stop > /dev/null 2>&1
 }
 
+SUPERBLOCK_OFFSETS="1024 8389632 16777216 25166848 50331648"
+
 random_area() {
+	local offset
 	head -c 67108864 /dev/urandom > "$WORK/area.img"
+	for offset in $SUPERBLOCK_OFFSETS; do
+		zero_bytes $((offset + 56)) 2
+	done
 }
 
 new_layout() {
@@ -273,16 +279,120 @@ ready || fail "not ready"
 grep -q "no file system found" "$WORK/kmsg" || fail "not treated as blank"
 teardown
 
-setup "one-group layout with a broken superblock checksum is reset after two attempts"
+setup "one-group layout with a broken superblock checksum that e2fsck cannot open is left untouched"
 one_group_layout
-mkdir -p "$WORK/mnt"
-mount -o loop "$WORK/area.img" "$WORK/mnt" && echo key > "$WORK/mnt/old" && umount "$WORK/mnt"
 garbage_bytes 1068 4
+before=$(image_hash)
+start && fail "start succeeded"
+failed_with fsck || fail "expected storage-failed fsck, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+[ "$(image_hash)" = "$before" ] || fail "image written"
+grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+[ -e "$WORK/mnt/wallview/storage-reset" ] && fail "reset recorded"
+teardown
+
+for status in 4 5 6 7; do
+	setup "e2fsck leaving errors uncorrected (exit $status) resets after two attempts"
+	one_group_layout
+	garbage_bytes 1068 4
+	stub e2fsck "exit $status"
+	start || fail "start failed: $(cat "$WORK/out")"
+	ready || fail "not ready"
+	grep -q "unrecoverable twice" "$WORK/kmsg" || fail "no second attempt before the reset"
+	grep -q "^reason=unrecoverable" "$WORK/mnt/wallview/storage-reset" 2>/dev/null || fail "storage-reset missing"
+	grep -q "^boot_id=" "$WORK/mnt/wallview/storage-reset" 2>/dev/null || fail "boot id missing"
+	teardown
+done
+
+for status in 8 12 16 32 124 128 137; do
+	setup "e2fsck exit $status with a zeroed primary superblock formats and zeroes nothing"
+	new_layout
+	fill
+	zero_bytes 1024 1024
+	before=$(image_hash)
+	stub e2fsck "exit $status"
+	start && fail "start succeeded after e2fsck exit $status"
+	failed_with fsck || fail "expected storage-failed fsck, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+	[ "$(image_hash)" = "$before" ] || fail "image written"
+	grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+	[ -e "$WORK/run/storage-repaired" ] && fail "repair recorded"
+	teardown
+
+	setup "e2fsck exit $status on a file system without backups formats and zeroes nothing"
+	one_group_layout
+	garbage_bytes 1068 4
+	before=$(image_hash)
+	stub e2fsck "exit $status"
+	start && fail "start succeeded after e2fsck exit $status"
+	failed_with fsck || fail "expected storage-failed fsck, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+	[ "$(image_hash)" = "$before" ] || fail "image written"
+	grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+	teardown
+
+	setup "e2fsck exit $status on a mountable file system with errors recorded keeps the data"
+	new_layout
+	fill
+	debugfs -w -R "ssv state 3" "$WORK/area.img" > /dev/null 2>&1
+	stub e2fsck "exit $status"
+	start && fail "start succeeded after e2fsck exit $status"
+	failed_with fsck || fail "expected storage-failed fsck, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+	grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+	PATH=$ORIGINAL_PATH
+	start || fail "start with the real e2fsck failed: $(cat "$WORK/out")"
+	ready || fail "not ready"
+	intact
+	teardown
+done
+
+setup "a first backup that e2fsck cannot open does not stop the repair from the next one"
+new_layout
+fill
+zero_bytes 1024 1024
+stub e2fsck "case \"\$*\" in *'-b 4096'*) exit 8 ;; esac; exec $(command -v e2fsck) \"\$@\""
 start || fail "start failed: $(cat "$WORK/out")"
 ready || fail "not ready"
-grep -q "unrecoverable twice" "$WORK/kmsg" || fail "no second attempt before the reset"
-grep -q "^reason=unrecoverable" "$WORK/mnt/wallview/storage-reset" 2>/dev/null || fail "storage-reset missing"
-grep -q "^boot_id=" "$WORK/mnt/wallview/storage-reset" 2>/dev/null || fail "boot id missing"
+intact
+grep -q "backup superblock at block 12288" "$WORK/run/storage-repaired" 2>/dev/null || fail "second backup not used"
+teardown
+
+setup "a file system with another label is left untouched"
+truncate -s 64M "$WORK/area.img"
+mke2fs -q -F -t ext4 -b 4096 -L other "$WORK/area.img"
+before=$(image_hash)
+start && fail "start succeeded"
+failed_with foreign || fail "expected storage-failed foreign, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+[ "$(image_hash)" = "$before" ] || fail "image written"
+grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+teardown
+
+setup "superblocks with a destroyed label everywhere are left untouched"
+new_layout
+fill
+for offset in 1024 16777216 50331648; do
+	zero_bytes $((offset + 120)) 16
+done
+before=$(image_hash)
+start && fail "start succeeded"
+failed_with foreign || fail "expected storage-failed foreign, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+[ "$(image_hash)" = "$before" ] || fail "image written"
+grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+teardown
+
+setup "an empty area that cannot be read to its end is not formatted"
+truncate -s 32M "$WORK/area.img"
+before=$(image_hash)
+start && fail "start succeeded on a short device"
+failed_with read || fail "expected storage-failed read, got '$(cat "$WORK/run/storage-failed" 2>/dev/null)'"
+[ "$(image_hash)" = "$before" ] || fail "image written"
+grep -q "creating\|formatting" "$WORK/kmsg" && fail "formatted: $(cat "$WORK/kmsg")"
+teardown
+
+setup "the format command still resets a damaged file system on request"
+one_group_layout
+garbage_bytes 1068 4
+sh "$S05" format --yes-erase-data > /dev/null 2>&1 || fail "format failed"
+stop
+start || fail "start failed: $(cat "$WORK/out")"
+ready || fail "not ready"
 teardown
 
 setup "short device (read error) fails without writing"

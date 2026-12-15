@@ -329,6 +329,39 @@ failed_with fsck || fail "exit 124: expected fsck"
 formatted && fail "formatted after exit 124"
 teardown
 
+for status in 8 12 16 32 124 128 137; do
+	setup "e2fsck exit $status on our flagged file system never formats"
+	ours
+	flag
+	chromium
+	before=$(image_hash)
+	stub e2fsck <<EOF
+#!/bin/sh
+exit $status
+EOF
+	start
+	failed_with fsck || fail "expected fsck, got $(cat "$WORK/run/userdata-failed" 2>/dev/null)"
+	formatted && fail "formatted"
+	[ "$(image_hash)" = "$before" ] || fail "image changed"
+	teardown
+
+	setup "e2fsck exit $status on a flagged file system with a destroyed primary superblock never formats"
+	ours
+	flag
+	chromium
+	zero_primary
+	before=$(image_hash)
+	stub e2fsck <<EOF
+#!/bin/sh
+exit $status
+EOF
+	start
+	failed_with fsck || fail "expected fsck, got $(cat "$WORK/run/userdata-failed" 2>/dev/null)"
+	formatted && fail "formatted"
+	[ "$(image_hash)" = "$before" ] || fail "image changed"
+	teardown
+done
+
 setup "an unreadable device never formats"
 flag
 chromium
