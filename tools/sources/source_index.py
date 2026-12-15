@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import tarfile
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 JOBS = {
@@ -50,9 +51,38 @@ def regular(path):
 
 PACKAGE = Path("buildroot/package/wallview-radio-firmware")
 PINS = PACKAGE / "wallview-radio-firmware.hash"
-REPORTS = {"commit", "boot.sha256", "legal-info/README", "image.sha256", "wallview.commit", "buildroot.commit",
+REPORTS = {"revision", "commit", "boot.sha256", "legal-info/README", "image.sha256", "wallview.commit", "buildroot.commit",
            "buildroot.config", "legal-info/buildroot.config", "kernel.config", "busybox.config",
            "wallview-no-radio_defconfig", "cmdline", f"wallview/{PINS}"}
+LEDGERS = {"legal-info/legal-info.sha256", "SHA256SUMS"}
+CARGO_FILES = {"agent/Cargo.lock", "agent/Cargo.toml", "ui/Cargo.lock", "ui/Cargo.toml",
+               "agent/build.rs", str(PINS)}
+REQUIRED_INPUTS = CARGO_FILES | {
+    "agent/proto/LICENSE", "agent/proto/api.proto", "agent/proto/api_options.proto",
+    "agent/notices/VOICE.md", "agent/notices/KISS-FFT.txt", "agent/notices/SpeexDSP.txt",
+    "agent/notices/TensorFlow-LICENSE.txt"}
+BOOT_FILES = {"Image", "initramfs.cpio.gz", "vendor.dtb", "px30-itead-nspanel-pro.dtb",
+              "recovery-wallview.img"}
+
+
+def check_revision(record, commit):
+    match = re.fullmatch(r"([0-9a-f]{40}) ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:"
+                         r"[0-9]{2}[+-][0-9]{2}:[0-5][0-9])\n", record)
+    require(match and match[1] == commit, "missing or wrong project revision")
+    try:
+        datetime.fromisoformat(match[2])
+    except ValueError as error:
+        raise ValueError("invalid project revision timestamp") from error
+
+
+def boot_hashes(record):
+    hashes = {}
+    for line in record.splitlines(keepends=True):
+        match = re.fullmatch(rf"({SHA256})  ([a-zA-Z0-9.-]+)\n", line)
+        require(match and match[2] not in hashes, "invalid or duplicate boot record")
+        hashes[match[2]] = match[1]
+    require(hashes.keys() == BOOT_FILES, "incomplete or unexpected boot record")
+    return hashes
 
 
 def radio_pins(text, recipe):
@@ -80,6 +110,30 @@ def check_paths(text):
         require(path.startswith("/build/") and ".." not in path.split("/"), "unexpected build path")
 
 
+def scan_report(stream, ledger=False):
+    checksum = hashlib.sha256()
+    paths = set()
+    tail = b""
+    read = stream.readline if ledger else stream.read
+    while block := read(65536):
+        checksum.update(block)
+        window = tail + block
+        check_paths(window.decode("utf-8", errors="replace"))
+        tail = window[-32:]
+        if ledger:
+            match = re.fullmatch(rb"[0-9a-f]{64}  (?:\./)?([^\r\n]+)\n", block)
+            require(match and match[1] not in paths, "malformed or duplicate checksum path")
+            paths.add(match[1])
+    return checksum.hexdigest()
+
+
+def generated_report(archive, name):
+    return (name in LEDGERS or name in {"legal-info/manifest.csv", "legal-info/host-manifest.csv"}
+            or name.endswith("-absolute-links.json")
+            or (archive in {"runtime-sources.tar.zst", "relink.tar.zst"}
+                and name.endswith((".map", ".map.txt"))))
+
+
 def check_builds(builds):
     require(builds.keys() == {"initramfs", "rootfs"}, "missing build records")
     paths = []
@@ -100,7 +154,7 @@ def archive_report(path, pins=None):
     names = set()
     leaves = set()
     parents = set()
-    report = {}
+    report = {"inputs": {}}
     with subprocess.Popen(["zstd", "-qdc", "--", path], stdout=subprocess.PIPE) as proc:
         with proc.stdout as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
             for entry in archive:
@@ -109,6 +163,13 @@ def archive_report(path, pins=None):
                 require(not {"", ".", ".."}.intersection(parts) and "\\" not in name
                         and name not in names, f"unsafe or duplicate member: {name}")
                 require(not name.lower().endswith(".gbl"), "unexpected radio filename")
+                prefix, _, relative = name.partition("/")
+                shared = (path.name == "cargo.tar.zst" and prefix == "inputs") or (
+                    path.name == "wallview.tar.zst" and prefix == "wallview" and
+                    (relative in CARGO_FILES or relative.startswith(("agent/notices/", "agent/proto/"))))
+                scan = generated_report(path.name, name)
+                require(not entry.issym() or not (shared or name in REPORTS or scan),
+                        f"expected regular input: {name}")
                 names.add(name)
                 parents.update("/".join(parts[:i]) for i in range(1, len(parts)))
                 if entry.isdir():
@@ -132,8 +193,12 @@ def archive_report(path, pins=None):
                         report[name] = raw.decode()
                         check_paths(report[name])
                         checksum = hashlib.sha256(raw).hexdigest()
+                    elif scan:
+                        checksum = scan_report(data, name in LEDGERS)
                     else:
                         checksum = hashlib.file_digest(data, "sha256").hexdigest()
+                    if shared:
+                        report["inputs"][relative] = checksum
                     require(checksum not in pins.values(), f"unexpected radio content: {name}")
             require(leaves and not parents.intersection(leaves), f"invalid tree: {path}")
             while block := archive.fileobj.read(65536):
@@ -189,6 +254,7 @@ def validate(directory, receipt, pin, create=False):
             "wrong boot resource")
     files = {}
     warnings = {}
+    inputs = {}
     for job, required in JOBS.items():
         record = jobs[job]
         require(record["identity"] == identity, f"wrong build: {job}")
@@ -208,15 +274,19 @@ def validate(directory, receipt, pin, create=False):
             files[name] = metadata
             if name.endswith(".tar.zst"):
                 report = archive_report(path, pins)
+                if name in {"wallview.tar.zst", "cargo.tar.zst"}:
+                    inputs[name] = report["inputs"]
+                if name == "cargo.tar.zst":
+                    require(report.get("wallview.commit") == identity["commit"] + "\n",
+                            "missing or wrong Cargo checkout")
                 if name == "wallview.tar.zst":
+                    check_revision(report.get("revision", ""), identity["commit"])
                     require(report.get(f"wallview/{PINS}") ==
                             (Path(__file__).resolve().parents[2] / PINS).read_text(),
                             "project radio pins differ")
                 if name == "linux.tar.zst":
                     require(report.get("commit") == identity["commit"] + "\n", "wrong kernel checkout")
-                    hashes = unique([(line[66:], line[:64])
-                                    for line in report.get("boot.sha256", "").splitlines()
-                                    if re.fullmatch(rf"{SHA256}  [\w.-]+", line)])
+                    hashes = boot_hashes(report.get("boot.sha256", ""))
                     for file, key in (("vendor.dtb", "rsce-dtb"),
                                       ("px30-itead-nspanel-pro.dtb", "ramdisk-dtb"),
                                       ("recovery-wallview.img", "boot")):
@@ -234,11 +304,16 @@ def validate(directory, receipt, pin, create=False):
                     require(readme.strip(), f"missing report: {name}")
                     warnings[name] = {line for line in readme.splitlines()
                                       if line.startswith("WARNING:")}
+    require(REQUIRED_INPUTS <= inputs["cargo.tar.zst"].keys()
+            and inputs["cargo.tar.zst"] == inputs["wallview.tar.zst"],
+            "missing or inconsistent Cargo inputs")
     expected = files.keys() | (set() if create else GENERATED)
     require({p.name for p in directory.iterdir()} == expected, "unexpected staging contents")
     check_identity(directory, identity, builds)
-    for name in JOBS["bundle"] | {"NOTICES.txt", "chromium-sources.json"}:
-        check_paths((directory / name).read_text())
+    for name in files:
+        if name in JOBS["bundle"] or name.lower().endswith((".txt", ".json", ".csv", ".md", ".map", ".sha256")):
+            with (directory / name).open("rb") as stream:
+                scan_report(stream)
     for item in [*files.values(), *objects.values()]:
         require(re.fullmatch(SHA256, item["sha256"]), "invalid digest")
         for field in ("package", "license", "source", "notices", "patches", "config", "scripts"):

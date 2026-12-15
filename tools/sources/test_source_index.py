@@ -17,15 +17,36 @@ METADATA = dict(package="fixture", license="MIT", source="wallview.tar.zst",
                 sha256="1" * 64)
 
 
+BOOT = (f"{RSCE}  vendor.dtb\n" + "1" * 64 + "  px30-itead-nspanel-pro.dtb\n"
+        + "1" * 64 + "  recovery-wallview.img\n" + "2" * 64 + "  Image\n"
+        + "3" * 64 + "  initramfs.cpio.gz")
+STAMP = "2026-01-01T10:20:30+01:00"
+INPUTS = {name: name for name in (
+    "agent/build.rs", "agent/Cargo.lock", "agent/Cargo.toml", "ui/Cargo.lock", "ui/Cargo.toml",
+    "agent/proto/LICENSE", "agent/proto/README.md", "agent/proto/api.proto",
+    "agent/proto/api_options.proto", "agent/notices/VOICE.md", "agent/notices/KISS-FFT.txt",
+    "agent/notices/SpeexDSP.txt", "agent/notices/TensorFlow-LICENSE.txt")}
+INPUTS[str(PINS)] = (Path(__file__).resolve().parents[2] / PINS).read_text().rstrip()
+
+
 def archive(path, image="rootfs.tar", link=None, extra=None):
+    entries = {"fixture": "data"}
+    if path.name == "wallview.tar.zst":
+        entries["revision"] = IDENTITY["commit"] + " " + STAMP
+        entries.update({f"wallview/{name}": value for name, value in INPUTS.items()})
+    if path.name == "cargo.tar.zst":
+        entries["wallview.commit"] = IDENTITY["commit"]
+        entries.update({f"inputs/{name}": value for name, value in INPUTS.items()})
+    if path.name == "linux.tar.zst":
+        entries.update({"boot.sha256": BOOT, "commit": IDENTITY["commit"]})
+    if path.name.startswith(("rootfs-", "initramfs-")):
+        entries.update({"legal-info/README": WARNING, "wallview.commit": IDENTITY["commit"],
+                        "image.sha256": "1" * 64 + "  " + image, "buildroot.commit": "b" * 40})
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as tar:
-        boot = (f"{RSCE}  vendor.dtb\n" + "1" * 64 + "  px30-itead-nspanel-pro.dtb\n"
-                + "1" * 64 + "  recovery-wallview.img")
-        entries = {"boot.sha256": boot, "commit": "a" * 40, "legal-info/README": WARNING, "wallview.commit": "a" * 40,
-                   "image.sha256": "1" * 64 + "  " + image, "buildroot.commit": "b" * 40,
-                   f"wallview/{PINS}": (Path(__file__).resolve().parents[2] / PINS).read_text().rstrip()}
         for name, value in (entries | (extra or {})).items():
+            if value is None:
+                continue
             info = tarfile.TarInfo(name)
             content = (value + "\n").encode()
             info.size = len(content)
@@ -80,6 +101,76 @@ class SourceIndex(unittest.TestCase):
         self.receipt.write_text(json.dumps(self.index))
         self.pin = digest(self.receipt)
         validate(self.stage, self.receipt, self.pin, True)
+
+    def reject_archive(self, name, extra, reason):
+        path = self.stage / name
+        original = path.read_bytes()
+        archive(path, "rootfs.erofs" if name.startswith("rootfs-") else "rootfs.tar", extra=extra)
+        files = {n: m for job in self.index["jobs"].values() for n, m in job["files"].items()}
+        files[name].update(bytes=path.stat().st_size, sha256=digest(path))
+        self.receipt.write_text(json.dumps(self.index))
+        pin = digest(self.receipt)
+        with self.subTest(action="create"), self.assertRaisesRegex(ValueError, reason):
+            validate(self.stage, self.receipt, pin, True)
+        index = self.stage / "SOURCE-INDEX.json"
+        sums = self.stage / "SHA256SUMS"
+        index.write_text(json.dumps(self.index, indent=2, sort_keys=True) + "\n")
+        names = sorted([*files, index.name])
+        sums.write_text("".join(f"{digest(self.stage / n)}  {n}\n" for n in names))
+        with self.subTest(action="check"), self.assertRaisesRegex(ValueError, reason):
+            validate(self.stage, self.receipt, pin)
+        index.unlink()
+        sums.unlink()
+        path.write_bytes(original)
+        files[name].update(bytes=len(original), sha256=digest(path))
+
+    def test_stale_cargo(self):
+        self.reject_archive("cargo.tar.zst", {"wallview.commit": "c" * 40}, "Cargo checkout")
+
+    def test_stale_project(self):
+        self.reject_archive("wallview.tar.zst", {"revision": "c" * 40 + " " + STAMP}, "project revision")
+
+    def test_malformed_duplicate(self):
+        self.reject_archive("linux.tar.zst", {"boot.sha256": BOOT + "\nbad  vendor.dtb"}, "boot record")
+
+    def test_manifest_privacy(self):
+        self.reject_archive("rootfs-legal-info.tar.zst", {"legal-info/manifest.csv":
+                            "fixture,/home/fixture/build"}, "private build path")
+
+    def test_revision_format(self):
+        for revision in (None, IDENTITY["commit"], IDENTITY["commit"] + " " + STAMP + " extra",
+                         IDENTITY["commit"] + " 2026-02-30T12:00:00+00:00"):
+            with self.subTest(revision=revision):
+                self.reject_archive("wallview.tar.zst", {"revision": revision}, "project revision")
+        self.reject_archive("cargo.tar.zst", {"wallview.commit": None}, "Cargo checkout")
+
+    def test_cargo_copies(self):
+        for name, value in (("agent/Cargo.lock", "other"), ("ui/Cargo.toml", None),
+                            ("agent/notices/VOICE.md", "changed"), ("agent/proto/extra", "extra")):
+            with self.subTest(name=name):
+                self.reject_archive("cargo.tar.zst", {"inputs/" + name: value}, "Cargo inputs")
+
+    def test_boot_inventory(self):
+        for record in (None, BOOT.split("\n", 1)[1], BOOT.rsplit("\n", 1)[0],
+                       BOOT.replace("  Image", "  other"), BOOT + "\n" + "4" * 64 + "  Image"):
+            with self.subTest(record=record):
+                self.reject_archive("linux.tar.zst", {"boot.sha256": record}, "boot record")
+
+    def test_generated_paths(self):
+        for name in ("legal-info/host-manifest.csv", "legal-info/legal-info.sha256", "SHA256SUMS"):
+            with self.subTest(name=name):
+                self.reject_archive("rootfs-legal-info.tar.zst",
+                                    {name: "1" * 64 + "  /home/fixture/build"}, "private build path")
+        self.reject_archive("rootfs-buildroot.tar.zst",
+                            {"buildroot-absolute-links.json": '{"link":"/home/fixture/build"}'},
+                            "private build path")
+        self.reject_archive("relink.tar.zst", {"objects/link.map": "x" * 65534 + "/home/fixture/object"},
+                            "private build path")
+
+    def test_duplicate_ledger(self):
+        line = "1" * 64 + "  file"
+        self.reject_archive("rootfs-legal-info.tar.zst",
+                            {"SHA256SUMS": line + "\n" + line}, "duplicate checksum path")
 
     def test_round_trip(self):
         self.create()

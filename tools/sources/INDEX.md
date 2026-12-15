@@ -20,9 +20,15 @@ Create adds a canonical copy of the receipt as `SOURCE-INDEX.json` and writes `S
 
 The fixture in test_source_index.py constructs a minimal receipt. Reviewers still need to reconcile package contents, nested source archives, warning remedies, actual jobs and intermediate digests, test the URLs and rebuild, and verify signatures and extracted images. This local check does not publish anything.
 
+## Comparing collector records
+
+The project archive must contain the single Git record `revision` produced by `git show -s --format='%H %cI' HEAD`. The Cargo archive must contain the same commit in `wallview.commit`. The validator compares the SHA-256 of every file in Cargo's `inputs/` with its project copy under `wallview/`. This includes both manifests and locks, the agent build script, radio pins, API schemas and voice notices. Check the original Git inventories separately.
+
+The Linux archive must list exactly five files in `boot.sha256`, each once. Compare `Image` and `initramfs.cpio.gz` against the retained boot inputs during review. The compressed ramdisk includes files added after the Buildroot base tar was made. The validator checks `vendor.dtb`, `px30-itead-nspanel-pro.dtb` and `recovery-wallview.img` against the indexed objects.
+
 ## Build isolation and private paths
 
-Record `builds` in the receipt and BUILD-INFO.json. Use keys `initramfs` and `rootfs`, each with the Buildroot `commit` pinned at build start, `restored` set to false, and absolute `output` and `downloads` paths. Use four separate empty directories under `/build` on an isolated builder. Verify the checkouts have stayed unchanged and inspect each entire output and download tree. Shared caches and previously built targets cannot supply this evidence. The validator checks the declarations, checkout records and common private path patterns in reports, configs and delivery metadata. Review the original text for other personal data and secrets. On failure rebuild under neutral paths so the captured hashes stay valid.
+Record `builds` in the receipt and BUILD-INFO.json. Use keys `initramfs` and `rootfs`, each with the Buildroot `commit` pinned at build start, `restored` set to false, and absolute `output` and `downloads` paths. Use four separate empty directories under `/build` on an isolated builder. Verify the checkouts have stayed unchanged and inspect each entire output and download tree. Shared caches and previously built targets cannot supply this evidence. The validator checks the declarations, checkout records and common private path patterns in reports, configs and delivery metadata. It streams both legal-info manifests, checksum lists, generated absolute link maps and runtime linker maps. Check matches privately because target paths can also match. Review extra files, archive names and link targets, URLs, credentials and nested content separately. On failure rebuild under neutral paths so the captured hashes stay valid.
 
 Run the validator from the reviewed checkout. Both radio filenames must have distinct SHA-256 pins matching the package recipe. The validator checks file names and hashes of individual tar members directly, including renamed payloads. The builder still has to examine nested archives, extracted images and the final signed slot separately.
 
