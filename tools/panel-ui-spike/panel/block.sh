@@ -14,7 +14,7 @@ cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq > $OUT/freq
 FLIPMON_TIMES=1 $D/flipmon $((SECS + 4)) > $OUT/flipmon.json 2> $OUT/flip.log &
 FM=$!
 sleep 0.5
-SHEET_CAGE_PID=$CAGE_PID $D/wallview-ui spike-sheet $UIUID full touch $SECS > $OUT/sheet.log 2> $OUT/sheet.err &
+SHEET_CAGE_PID=$CAGE_PID $D/wallview-ui spike-sheet $UIUID ${PLACEMENT:-full} touch $SECS > $OUT/sheet.log 2> $OUT/sheet.err &
 SH=$!
 sleep 1.5
 $D/wallview-ui spike-replay $TRACE > $OUT/replay.log 2> $OUT/replay.err
