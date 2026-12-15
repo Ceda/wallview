@@ -1,12 +1,19 @@
 mod analog;
+#[cfg(target_os = "linux")]
+mod centre;
 mod clock;
+mod control;
+mod control_view;
 mod facts;
 #[cfg(any(target_os = "linux", test))]
 mod fade;
 #[cfg(any(target_os = "linux", test))]
+mod gesture;
+#[cfg(any(target_os = "linux", test))]
 mod indicator;
 mod motion;
 mod paint;
+mod plan;
 mod screen;
 mod screens;
 mod sequence;
@@ -39,7 +46,8 @@ use std::time::{Duration, Instant};
 use clock::ClockStyle;
 use facts::{Facts, Network, Tracker};
 use paint::Canvas;
-use screen::{Screen, Situation};
+use plan::{surface, Surface};
+use screen::Screen;
 use screens::{Kind, LocalTime, View};
 use strings::Language;
 use text::Fonts;
@@ -115,7 +123,8 @@ fn optional_uid(uid: &str) -> Result<Option<u32>, String> {
 #[cfg(target_os = "linux")]
 fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), String> {
     let language = chosen_language(code);
-    service::run(service::Options { fonts: fonts.into(), socket: socket.into(), heartbeat: heartbeat.into(), language })
+    let control_centre = plan::enabled(std::fs::read_to_string(plan::SWITCH_FILE).ok().as_deref());
+    service::run(service::Options { fonts: fonts.into(), socket: socket.into(), heartbeat: heartbeat.into(), language, control_centre })
 }
 
 #[cfg(target_os = "linux")]
@@ -431,6 +440,13 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
             }
         }
         save(&black(), &directory.join("display-off.png"))?;
+        for (name, controls) in control_view::fixtures() {
+            let sheet = control_view::draw(&fonts, language.strings(), &controls);
+            save(&sheet.pixmap, &directory.join(format!("{name}.png")))?;
+            let at = |text: String, kind: &str| format!("{}/{name}: {kind}: {text}", language.code());
+            problems.extend(sheet.clipped.into_iter().map(|text| at(text, "clipped")));
+            problems.extend(sheet.shortened.into_iter().map(|text| at(text, "shortened")));
+        }
     }
     problems.extend(unused.into_iter().map(|name| format!("{name}: listed as a long-value fixture but shortens nothing")));
     if problems.is_empty() {
@@ -439,38 +455,10 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     Err(format!("text that does not fit:\n{}", problems.join("\n")))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Surface {
-    Nothing,
-    Black,
-    Frame(Kind),
-}
-
-fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool, style: ClockStyle) -> Surface {
-    match screen {
-        Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room, style }),
-        Screen::Screensaver | Screen::DisplayOff => Surface::Black,
-        other => kind(other, situation).map_or(Surface::Nothing, Surface::Frame),
-    }
-}
-
 fn black() -> tiny_skia::Pixmap {
     let mut pixmap = tiny_skia::Pixmap::new(paint::SIZE, paint::SIZE).expect("a valid size");
     pixmap.fill(tiny_skia::Color::BLACK);
     pixmap
-}
-
-fn kind(screen: Screen, situation: &Situation) -> Option<Kind> {
-    match screen {
-        Screen::Boot => Some(Kind::Boot),
-        Screen::Setup => Some(Kind::Setup),
-        Screen::Offline => Some(Kind::Offline),
-        Screen::Info => Some(Kind::Info),
-        Screen::SignedOut => Some(Kind::SignedOut { help: situation.signed_out_help }),
-        Screen::DashboardProblem => Some(Kind::DashboardProblem),
-        Screen::Voice => Some(Kind::Voice),
-        _ => None,
-    }
 }
 
 extern "C" {
@@ -558,40 +546,6 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn signed_out_turns_to_its_help_with_the_situation() {
-        let waiting = Situation { signed_out: true, ..Situation::default() };
-        assert_eq!(kind(Screen::SignedOut, &waiting), Some(Kind::SignedOut { help: false }));
-        let help = Situation { signed_out_help: true, ..waiting };
-        assert_eq!(kind(Screen::SignedOut, &help), Some(Kind::SignedOut { help: true }));
-        assert_eq!(kind(Screen::DashboardProblem, &waiting), Some(Kind::DashboardProblem));
-        assert_eq!(kind(Screen::Dashboard, &waiting), None);
-    }
-
-    #[test]
-    fn sleep_screens_draw_the_clock_only_with_the_time() {
-        let situation = Situation::default();
-        let time = Some(LocalTime { hour: 21, minute: 43, second: None, weekday: 4, day: 11, month: 11 });
-        let digits = ClockStyle::Digits;
-        assert_eq!(
-            surface(Screen::Screensaver, &situation, time, false, digits),
-            Surface::Frame(Kind::Clock { night: false, style: digits })
-        );
-        assert_eq!(
-            surface(Screen::Screensaver, &situation, time, true, digits),
-            Surface::Frame(Kind::Clock { night: true, style: digits })
-        );
-        let analog = ClockStyle::Analog;
-        assert_eq!(
-            surface(Screen::Screensaver, &situation, time, false, analog),
-            Surface::Frame(Kind::Clock { night: false, style: analog })
-        );
-        assert_eq!(surface(Screen::Screensaver, &situation, None, true, digits), Surface::Black);
-        assert_eq!(surface(Screen::DisplayOff, &situation, time, false, analog), Surface::Black);
-        assert_eq!(surface(Screen::Dashboard, &situation, time, false, digits), Surface::Nothing);
-        assert_eq!(surface(Screen::Offline, &situation, time, false, digits), Surface::Frame(Kind::Offline));
-    }
 
     #[test]
     fn every_long_value_fixture_exists() {
