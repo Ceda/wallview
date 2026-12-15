@@ -117,7 +117,7 @@ async def session(key):
 async def without_a_key(ui):
     api, home_assistant = await session(ZERO)
     select = home_assistant.entities["clock_style"]
-    check("the Clock style select offers every face", list(select.options) == ["Digits", "Analog", "Beam", "Split"], select.options)
+    check("the Clock style select offers every face", list(select.options) == ["Digits", "Analog", "Beam", "Split", "Trace"], select.options)
     check("the Clock style select is a configuration entity", select.entity_category == EntityCategory.CONFIG, select.entity_category)
     check("the Clock style select is named Clock style", select.name == "Clock style", select.name)
     check("a new panel shows the digits", home_assistant.value("clock_style") == "Digits", home_assistant.value("clock_style"))

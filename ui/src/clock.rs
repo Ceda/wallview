@@ -7,6 +7,7 @@ use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 mod beam;
 mod split;
 mod steps;
+mod trace;
 
 pub use steps::Sweeper;
 
@@ -25,10 +26,11 @@ pub enum ClockStyle {
     Analog,
     Beam,
     Split,
+    Trace,
 }
 
 impl ClockStyle {
-    pub const ALL: [ClockStyle; 4] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split];
+    pub const ALL: [ClockStyle; 5] = [ClockStyle::Digits, ClockStyle::Analog, ClockStyle::Beam, ClockStyle::Split, ClockStyle::Trace];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl ClockStyle {
             ClockStyle::Analog => "analog",
             ClockStyle::Beam => "beam",
             ClockStyle::Split => "split",
+            ClockStyle::Trace => "trace",
         }
     }
 
@@ -45,6 +48,8 @@ impl ClockStyle {
             (Self::Digits, true) => "night clock",
             (Self::Analog, false) => "analog clock",
             (Self::Analog, true) => "night analog clock",
+            (Self::Trace, false) => "trace clock",
+            (Self::Trace, true) => "night trace clock",
             (Self::Split, false) => "split clock",
             (Self::Split, true) => "night split clock",
             (Self::Beam, false) => "beam clock",
@@ -59,7 +64,7 @@ impl ClockStyle {
     pub fn start(self, base: Pixmap, time: LocalTime, minute: u64, second: f32) -> Sweeper {
         match self {
             Self::Analog => Sweeper::Analog(analog::Sweeper::new(base, time, minute, second)),
-            Self::Beam => Sweeper::stepped(self, base, time, minute, second),
+            Self::Beam | Self::Trace => Sweeper::stepped(self, base, time, minute, second),
             Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
@@ -68,12 +73,13 @@ impl ClockStyle {
         match self {
             Self::Analog => next_sweep(now, previous),
             Self::Beam => aligned(beam::STEP_MS),
+            Self::Trace => aligned(1000),
             Self::Digits | Self::Split => unreachable!("a stationary face has no timer"),
         }
     }
 
     pub fn sweeps(self, night: bool) -> bool {
-        !night && matches!(self, Self::Analog | Self::Beam)
+        !night && matches!(self, Self::Analog | Self::Beam | Self::Trace)
     }
 }
 
@@ -100,6 +106,7 @@ pub fn draw(canvas: &mut Canvas, view: &View, style: ClockStyle, night: bool, tw
     canvas.shift(x, y);
     let centre = (240 + x, 240 + y);
     match style {
+        ClockStyle::Trace => trace::draw(canvas, view.strings, time, Reading::new(time, twelve_hour), centre, night),
         ClockStyle::Beam => beam::dial(canvas, time, centre, night),
         ClockStyle::Split => split::draw(canvas, Reading::new(time, twelve_hour), centre, night),
         _ => unreachable!("the face has its own drawing function"),
@@ -132,6 +139,25 @@ fn hand(pixmap: &mut Pixmap, centre: Centre, degrees: f32, data: &str, color: u3
         pixmap.stroke_path(&path, &solid(outline), &Stroke { width, ..Stroke::default() }, transform, None);
     }
     pixmap.fill_path(&path, &solid(color), FillRule::Winding, transform, None);
+}
+
+fn capsule(pixmap: &mut Pixmap, area: crate::voice_render::Area, a: (f32, f32), b: (f32, f32), radius: f32, color: u32) {
+    let (u, v) = (b.0 - a.0, b.1 - a.1);
+    let inverse = 1.0 / (u * u + v * v);
+    let ink = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+    let pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            let (dx, dy) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
+            let t = ((dx * u + dy * v) * inverse).clamp(0.0, 1.0);
+            let distance = ((dx - u * t).powi(2) + (dy - v * t).powi(2)).sqrt();
+            let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+            let pixel = &mut pixels[y * crate::voice_render::SIDE + x];
+            for (out, channel) in pixel.iter_mut().zip(ink) {
+                *out = (*out as f32 + coverage * (channel as f32 - *out as f32) + 0.5) as u8;
+            }
+        }
+    }
 }
 
 fn next_sweep(now: Instant, previous: Option<Instant>) -> Instant {
@@ -207,6 +233,7 @@ mod tests {
         assert!(!ClockStyle::Digits.sweeps(false));
         assert!(!ClockStyle::Digits.sweeps(true));
         assert!(ClockStyle::Beam.sweeps(false));
+        assert!(ClockStyle::Trace.sweeps(false));
         assert!(!ClockStyle::Split.sweeps(false));
         assert!(ClockStyle::ALL.iter().all(|style| !style.sweeps(true)));
     }

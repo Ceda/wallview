@@ -1,6 +1,6 @@
 use tiny_skia::Pixmap;
 
-use super::{beam, Centre, ClockStyle};
+use super::{beam, trace, Centre, ClockStyle};
 use crate::analog::{self, restore, swizzle, BUFFERS};
 use crate::damage::Damage;
 use crate::screens::{pixel_shift, LocalTime};
@@ -23,6 +23,7 @@ pub struct Steps {
 
 fn phase(style: ClockStyle, second: f32) -> usize {
     match style {
+        ClockStyle::Trace => second as usize % 60,
         ClockStyle::Beam => (second * 1000.0).round() as usize / beam::STEP_MS as usize % beam::STEPS,
         _ => unreachable!("a stationary face has no steps"),
     }
@@ -30,6 +31,7 @@ fn phase(style: ClockStyle, second: f32) -> usize {
 
 fn damage(style: ClockStyle, centre: Centre, old: usize, new: usize) -> Damage {
     match style {
+        ClockStyle::Trace => trace::damage(centre, old, new),
         ClockStyle::Beam => beam::damage(centre, old, new),
         _ => unreachable!("a stationary face has no steps"),
     }
@@ -37,6 +39,7 @@ fn damage(style: ClockStyle, centre: Centre, old: usize, new: usize) -> Damage {
 
 fn draw(style: ClockStyle, live: &mut Pixmap, centre: Centre, phase: usize, damage: &Damage) {
     match style {
+        ClockStyle::Trace => trace::ticks(live, centre, phase, damage),
         ClockStyle::Beam => beam::light(live, centre, phase, damage),
         _ => unreachable!("a stationary face has no steps"),
     }
@@ -196,6 +199,12 @@ mod tests {
             let time = LocalTime { hour, minute, weekday: 0, month: 0, day: 1, second: None };
             check(ClockStyle::Beam, time, &seconds);
         }
+    }
+
+    #[test]
+    fn trace_matches_a_fresh_frame_after_skips_and_at_each_corner() {
+        let time = LocalTime { hour: 23, minute: 59, weekday: 0, month: 0, day: 1, second: None };
+        check(ClockStyle::Trace, time, &[0.0, 1.0, 2.0, 14.0, 15.0, 16.0, 29.0, 30.0, 44.0, 45.0, 59.0, 0.0, 1.0, 35.0, 3.0]);
     }
 
     #[test]

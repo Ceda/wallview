@@ -371,6 +371,7 @@ pub fn bench(fonts: &Path) -> Result<(), String> {
     clock_bench(&fonts, ClockStyle::Analog, 1200);
     clock_bench(&fonts, ClockStyle::Beam, 750);
     clock_bench(&fonts, ClockStyle::Split, 0);
+    clock_bench(&fonts, ClockStyle::Trace, 60);
     Ok(())
 }
 
