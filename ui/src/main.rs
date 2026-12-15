@@ -9,6 +9,7 @@ mod gesture;
 mod indicator;
 mod motion;
 mod paint;
+mod plan;
 mod screen;
 mod screens;
 mod sequence;
@@ -40,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use facts::{Facts, Network, Tracker};
 use paint::Canvas;
+use plan::{surface, Surface};
 use screen::{Screen, Situation};
 use screens::{Kind, LocalTime, View};
 use strings::Language;
@@ -415,38 +417,10 @@ fn render_all(fonts: &Path, output: &Path) -> Result<(), String> {
     Err(format!("text that does not fit:\n{}", problems.join("\n")))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Surface {
-    Nothing,
-    Black,
-    Frame(Kind),
-}
-
-fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool) -> Surface {
-    match screen {
-        Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room }),
-        Screen::Screensaver | Screen::DisplayOff => Surface::Black,
-        other => kind(other, situation).map_or(Surface::Nothing, Surface::Frame),
-    }
-}
-
 fn black() -> tiny_skia::Pixmap {
     let mut pixmap = tiny_skia::Pixmap::new(paint::SIZE, paint::SIZE).expect("a valid size");
     pixmap.fill(tiny_skia::Color::BLACK);
     pixmap
-}
-
-fn kind(screen: Screen, situation: &Situation) -> Option<Kind> {
-    match screen {
-        Screen::Boot => Some(Kind::Boot),
-        Screen::Setup => Some(Kind::Setup),
-        Screen::Offline => Some(Kind::Offline),
-        Screen::Info => Some(Kind::Info),
-        Screen::SignedOut => Some(Kind::SignedOut { help: situation.signed_out_help }),
-        Screen::DashboardProblem => Some(Kind::DashboardProblem),
-        Screen::Voice => Some(Kind::Voice),
-        _ => None,
-    }
 }
 
 extern "C" {
@@ -533,28 +507,6 @@ fn follow(fonts: &Path, socket: &Path, png: &Path, language: Language) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn signed_out_turns_to_its_help_with_the_situation() {
-        let waiting = Situation { signed_out: true, ..Situation::default() };
-        assert_eq!(kind(Screen::SignedOut, &waiting), Some(Kind::SignedOut { help: false }));
-        let help = Situation { signed_out_help: true, ..waiting };
-        assert_eq!(kind(Screen::SignedOut, &help), Some(Kind::SignedOut { help: true }));
-        assert_eq!(kind(Screen::DashboardProblem, &waiting), Some(Kind::DashboardProblem));
-        assert_eq!(kind(Screen::Dashboard, &waiting), None);
-    }
-
-    #[test]
-    fn sleep_screens_draw_the_clock_only_with_the_time() {
-        let situation = Situation::default();
-        let time = Some(LocalTime { hour: 21, minute: 43, weekday: 4, day: 11, month: 11 });
-        assert_eq!(surface(Screen::Screensaver, &situation, time, false), Surface::Frame(Kind::Clock { night: false }));
-        assert_eq!(surface(Screen::Screensaver, &situation, time, true), Surface::Frame(Kind::Clock { night: true }));
-        assert_eq!(surface(Screen::Screensaver, &situation, None, true), Surface::Black);
-        assert_eq!(surface(Screen::DisplayOff, &situation, time, false), Surface::Black);
-        assert_eq!(surface(Screen::Dashboard, &situation, time, false), Surface::Nothing);
-        assert_eq!(surface(Screen::Offline, &situation, time, false), Surface::Frame(Kind::Offline));
-    }
 
     #[test]
     fn every_long_value_fixture_exists() {

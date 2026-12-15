@@ -19,7 +19,7 @@ use crate::touch::{Action, Contact, Tap, Touches};
 use crate::voice::{Message, Overlay, Voice};
 use crate::voice_render::BUFFER_BYTES;
 use crate::wayland::{copy_pixmap, Event, Presenter};
-use crate::Surface;
+use crate::plan::Surface;
 
 const MAX_LINE: usize = 64 * 1024;
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
@@ -542,7 +542,7 @@ pub fn run(options: Options) -> Result<(), String> {
         agent.report(screen, now);
         let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(crate::local_time);
         let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
-        let wanted = match crate::surface(screen, &situation, time, current.dark_room) {
+        let wanted = match crate::plan::surface(screen, &situation, time, current.dark_room) {
             Surface::Frame(kind) => Some(drawn(kind, &current, minute, &overlay)),
             Surface::Black => Some(Drawn::Black),
             Surface::Nothing => None,
