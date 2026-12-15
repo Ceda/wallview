@@ -32,6 +32,7 @@ export class PressController {
   #long = false;
   #pressTimer = 0;
   #longTimer = 0;
+  #action?: string;
 
   readonly #host: HTMLElement;
   readonly #handlers: PressHandlers;
@@ -64,6 +65,7 @@ export class PressController {
     if (!target || target.hasAttribute("disabled") || target.hasAttribute("data-hold")) return;
     this.#reset();
     this.#target = target;
+    this.#action = target.dataset.press;
     this.#pointerId = event.pointerId;
     this.#x = event.clientX;
     this.#y = event.clientY;
@@ -87,8 +89,9 @@ export class PressController {
     if (!this.#target || event.pointerId !== this.#pointerId) return;
     const target = this.#target;
     const long = this.#long;
+    const same = target.isConnected && target.dataset.press === this.#action && !target.hasAttribute("disabled") && !target.hasAttribute("data-hold");
     this.#reset();
-    if (long) return;
+    if (long || !same) return;
     this.#handlers.pressed(target, true);
     window.setTimeout(() => this.#handlers.pressed(target, false), PRESS_HOLD_MS);
     this.#handlers.tap(target);

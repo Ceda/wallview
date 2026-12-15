@@ -15,6 +15,8 @@ const entities = [
   { id: "cover.shutter", area: "study", state: "open", attributes: { device_class: "shutter", supported_features: 15 } },
   { id: "cover.garage", area: "study", state: "open", attributes: { device_class: "garage", supported_features: 15 } },
   { id: "cover.gate", area: "study", state: "closed", attributes: { device_class: "gate", supported_features: 15 } },
+  { id: "cover.left", area: "study", state: "opening", attributes: { device_class: "blind", supported_features: 15 } },
+  { id: "cover.right", area: "study", state: "closed", attributes: { device_class: "blind", supported_features: 15 } },
   { id: "scene.movie", area: "study", state: "2026-12-02T00:00:00Z" },
   { id: "scene.evening", state: "2026-12-02T00:00:00Z" },
   { id: "script.night", area: "study", state: "off" },
@@ -188,6 +190,43 @@ describe("a hand-built group", () => {
   });
 });
 
+describe("a pointer on a group's blind button", () => {
+  const setClass = (hass: HomeAssistant, id: string, device_class: string): HomeAssistant => ({
+    ...hass,
+    states: { ...hass.states, [id]: { ...hass.states[id], attributes: { ...hass.states[id].attributes, device_class } } },
+  });
+
+  it("does not turn Stop into Open when the moving member leaves the group during the touch", async () => {
+    const { hass, calls } = make();
+    const group = await mount("wallview-group", { entities: ["cover.left", "cover.right"] }, hass);
+    vi.advanceTimersByTime(700);
+    await group.updateComplete;
+    const button = () => group.shadowRoot!.querySelector<HTMLElement>(".btns button")!;
+    expect(button().dataset.press).toBe("stop");
+    button().dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(100);
+    group.hass = setClass(hass, "cover.left", "garage");
+    await group.updateComplete;
+    expect(button().dataset.press).toBe("open");
+    button().dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(200);
+    expect(calls).toEqual([]);
+  });
+
+  it("still sends what the finger went down on", async () => {
+    const { hass, calls } = make();
+    const group = await mount("wallview-group", { entities: ["cover.left", "cover.right"] }, hass);
+    vi.advanceTimersByTime(700);
+    await group.updateComplete;
+    const button = group.shadowRoot!.querySelector<HTMLElement>(".btns button")!;
+    button.dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(100);
+    button.dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(200);
+    expect(calls).toEqual([{ domain: "cover", service: "stop_cover", data: {}, target: { entity_id: ["cover.left", "cover.right"] } }]);
+  });
+});
+
 describe("the group list", () => {
   it("does not run a scene or open a garage door from a light row", async () => {
     const { hass, calls } = make();
@@ -358,5 +397,125 @@ describe("a late reply of an earlier run", () => {
     await flush();
     await home.updateComplete;
     expect(scene().classList.contains("done")).toBe(true);
+  });
+});
+
+describe("feedback of a tile and of Home follows the run it belongs to", () => {
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  const deferred = (hass: HomeAssistant) => {
+    const replies: { resolve(): void; reject(): void }[] = [];
+    hass.callService = (async () => new Promise<void>((resolve, reject) => replies.push({ resolve, reject }))) as HomeAssistant["callService"];
+    return replies;
+  };
+
+  const tap = (node: HTMLElement) => {
+    node.dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(50);
+    node.dispatchEvent(pointer("pointerup"));
+    vi.advanceTimersByTime(60);
+  };
+
+  it("clears a hint that was showing when the tile is removed and put back", async () => {
+    const { hass } = make();
+    const tile = await mount("wallview-tile", { entity: "scene.movie", hold: true }, hass);
+    const node = tileOf(tile);
+    node.dispatchEvent(pointer("pointerdown"));
+    vi.advanceTimersByTime(100);
+    node.dispatchEvent(pointer("pointerup"));
+    await tile.updateComplete;
+    expect(tile.shadowRoot!.textContent).toContain("Hold");
+    tile.remove();
+    document.body.append(tile);
+    await tile.updateComplete;
+    vi.advanceTimersByTime(100);
+    await tile.updateComplete;
+    expect(tile.shadowRoot!.textContent).not.toContain("Hold");
+  });
+
+  it("shows a successful retry at once after a failure", async () => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const tile = await mount("wallview-tile", { entity: "scene.movie" }, hass);
+    tap(tileOf(tile));
+    vi.advanceTimersByTime(5000);
+    await tile.updateComplete;
+    expect(tile.shadowRoot!.textContent).toContain("Not responding");
+    tap(tileOf(tile));
+    expect(replies.length).toBe(2);
+    replies[1].resolve();
+    await flush();
+    await tile.updateComplete;
+    const text = tile.shadowRoot!.textContent!;
+    expect(text).toContain("Done");
+    expect(text).not.toContain("Not responding");
+  });
+
+  const home = (hass: HomeAssistant, extra: Record<string, unknown> = {}) => mount("wallview-home", { scenes: ["scene.evening", "scene.movie"], ...extra }, hass);
+  const scene = (card: Card, id = "scene.evening") => card.shadowRoot!.querySelector<HTMLElement>(`[data-press="scene:${id}"]`)!;
+
+  it("ignores the reply of a Home run after the card was removed and put back", async () => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const card = await home(hass);
+    tap(scene(card));
+    card.remove();
+    document.body.append(card);
+    await card.updateComplete;
+    replies[0].resolve();
+    await flush();
+    await card.updateComplete;
+    expect(scene(card).classList.contains("done")).toBe(false);
+    expect(scene(card).classList.contains("pending")).toBe(false);
+  });
+
+  it("ignores the reply of a Home run whose scene left the card", async () => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const card = await home(hass);
+    tap(scene(card));
+    card.setConfig({ type: "custom:wallview-home", scenes: ["scene.movie"] });
+    card.setConfig({ type: "custom:wallview-home", scenes: ["scene.evening", "scene.movie"] });
+    await card.updateComplete;
+    replies[0].resolve();
+    await flush();
+    await card.updateComplete;
+    expect(scene(card).classList.contains("done")).toBe(false);
+    expect(scene(card).classList.contains("pending")).toBe(false);
+  });
+
+  it("shows a successful Home retry at once after a failure", async () => {
+    const { hass } = make();
+    const replies = deferred(hass);
+    const card = await home(hass);
+    tap(scene(card));
+    vi.advanceTimersByTime(5000);
+    await card.updateComplete;
+    expect(scene(card).classList.contains("failed")).toBe(true);
+    tap(scene(card));
+    await card.updateComplete;
+    expect(scene(card).classList.contains("failed")).toBe(false);
+    replies[1].resolve();
+    await flush();
+    await card.updateComplete;
+    expect(scene(card).classList.contains("done")).toBe(true);
+    expect(scene(card).classList.contains("failed")).toBe(false);
+  });
+
+  it("keeps one hint timer on Home however often a hold is released early", async () => {
+    const { hass } = make();
+    const card = await home(hass, { hold_scenes: ["scene.evening"] });
+    const early = () => {
+      scene(card).dispatchEvent(pointer("pointerdown"));
+      vi.advanceTimersByTime(100);
+      scene(card).dispatchEvent(pointer("pointerup"));
+    };
+    early();
+    const once = vi.getTimerCount();
+    early();
+    early();
+    expect(vi.getTimerCount()).toBe(once);
   });
 });

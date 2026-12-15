@@ -94,7 +94,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   static styles = [tokens, tileStyles, holdBar];
   #doneUntil = 0;
   #hintUntil = 0;
-  #hintTimer = 0;
+  #feedbackTimer = 0;
   #running = 0;
   #hold = new HoldController(this, {
     claim: (target) => this.#holdClaim(target),
@@ -118,6 +118,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   connectedCallback(): void {
     super.connectedCallback();
     this.#hold.attach();
+    this.requestUpdate();
   }
 
   disconnectedCallback(): void {
@@ -133,8 +134,19 @@ export class WallViewTile extends WallViewCard<TileConfig> {
 
   #forget(): void {
     window.clearTimeout(this.#running);
-    window.clearTimeout(this.#hintTimer);
-    this.#running = this.#doneUntil = this.#hintUntil = this.failedUntil = 0;
+    window.clearTimeout(this.#feedbackTimer);
+    this.#running = 0;
+    this.#clearFeedback();
+  }
+
+  #clearFeedback(): void {
+    this.#doneUntil = this.#hintUntil = this.failedUntil = 0;
+  }
+
+  #expireIn(ms: number): void {
+    window.clearTimeout(this.#feedbackTimer);
+    this.#feedbackTimer = window.setTimeout(() => this.requestUpdate(), ms);
+    this.requestUpdate();
   }
 
   setActive(active: boolean): void {
@@ -213,10 +225,9 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   #showHint(): void {
+    this.#clearFeedback();
     this.#hintUntil = Date.now() + DONE_SHOWN_MS;
-    window.clearTimeout(this.#hintTimer);
-    this.#hintTimer = window.setTimeout(() => this.requestUpdate(), DONE_SHOWN_MS);
-    this.requestUpdate();
+    this.#expireIn(DONE_SHOWN_MS);
   }
 
   #run(): void {
@@ -232,11 +243,11 @@ export class WallViewTile extends WallViewCard<TileConfig> {
       const ms = ok ? DONE_SHOWN_MS : 4000;
       if (ok) this.#doneUntil = Date.now() + ms;
       else this.failedUntil = Date.now() + ms;
-      window.setTimeout(() => this.requestUpdate(), ms);
-      this.requestUpdate();
+      this.#expireIn(ms);
     };
     const timer = window.setTimeout(() => finish(false), 5000);
     this.#running = timer;
+    this.#clearFeedback();
     this.requestUpdate();
     hass
       .callService(domain, domain === "button" ? "press" : "turn_on", {}, { entity_id: id })

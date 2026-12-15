@@ -160,28 +160,29 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
     `,
   ];
 
-  private lightsOn: string[] = [];
-  private open: string[] = [];
-  private cache?: Candidates;
-  private lastStates?: unknown;
-  private aggregateTimer = 0;
-  private clockTimer = 0;
-  private undo?: { lights: LightSnapshot[]; armedAt: number };
-  private undoTimer = 0;
-  private done = new Map<string, number>();
-  private failedScene = new Map<string, number>();
-  private hint = new Map<string, number>();
-  private hold = new HoldController(this, {
-    claim: (target) => this.holdClaim(target.dataset.hold),
-    done: (_target, claim) => this.runScene(claim.action),
-    released: (claim) => this.flash(this.hint, claim.action, HINT_MS),
+  #lightsOn: string[] = [];
+  #open: string[] = [];
+  #cache?: Candidates;
+  #lastStates?: unknown;
+  #aggregateTimer = 0;
+  #clockTimer = 0;
+  #undo?: { lights: LightSnapshot[]; armedAt: number };
+  #undoTimer = 0;
+  #done = new Map<string, number>();
+  #failedScene = new Map<string, number>();
+  #hint = new Map<string, number>();
+  #hold = new HoldController(this, {
+    claim: (target) => this.#holdClaim(target.dataset.hold),
+    done: (_target, claim) => this.#runScene(claim.action),
+    released: (claim) => this.#flash(this.#hint, claim.action, HINT_MS),
   });
-  private optimistic?: { add: string[]; remove: Set<string> };
-  private modePending?: { option: string; timer: number };
-  private modeFailed?: { option: string; until: number };
-  private running = new Map<string, number>();
-  private clockKey = "";
-  private periodFit?: { key: string; tight: boolean };
+  #optimistic?: { add: string[]; remove: Set<string> };
+  #modePending?: { option: string; timer: number };
+  #modeFailed?: { option: string; until: number };
+  #running = new Map<string, number>();
+  #feedbackTimers = new Map<string, number>();
+  #clockKey = "";
+  #periodFit?: { key: string; tight: boolean };
 
   static getStubConfig(hass: HomeAssistant): HomeConfig {
     const ids = Object.keys(hass.states);
@@ -211,87 +212,94 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   connectedCallback(): void {
     super.connectedCallback();
     if (!this.managed) this.setActive(true);
-    this.hold.attach();
+    this.#hold.attach();
+    this.requestUpdate();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
     this.setActive(false);
-    window.clearTimeout(this.undoTimer);
-    this.hold.detach();
+    window.clearTimeout(this.#undoTimer);
+    this.#hold.detach();
+    this.#running.clear();
+  }
+
+  setConfig(config: HomeConfig): void {
+    super.setConfig(config);
+    this.#running.clear();
   }
 
   setActive(active: boolean): void {
     if (active === this.active) return;
     super.setActive(active);
-    window.clearInterval(this.aggregateTimer);
-    window.clearTimeout(this.clockTimer);
-    if (!active) return this.hold.cancel();
-    this.lastStates = undefined;
-    this.aggregate();
-    this.aggregateTimer = window.setInterval(() => this.aggregate(), AGGREGATE_MS);
-    this.tick();
+    window.clearInterval(this.#aggregateTimer);
+    window.clearTimeout(this.#clockTimer);
+    if (!active) return this.#hold.cancel();
+    this.#lastStates = undefined;
+    this.#aggregate();
+    this.#aggregateTimer = window.setInterval(() => this.#aggregate(), AGGREGATE_MS);
+    this.#tick();
   }
 
   refresh(): void {
-    this.lastStates = undefined;
-    this.aggregate();
+    this.#lastStates = undefined;
+    this.#aggregate();
     this.requestUpdate();
   }
 
-  private get skipping(): boolean {
+  get #skipping(): boolean {
     return this.paused || document.hidden;
   }
 
-  private get source(): HomeAssistant | undefined {
+  get #source(): HomeAssistant | undefined {
     return this.latest ?? this.hass;
   }
 
-  private tick(): void {
-    if (!this.skipping) this.requestUpdate();
+  #tick(): void {
+    if (!this.#skipping) this.requestUpdate();
     const now = new Date();
-    this.clockTimer = window.setTimeout(() => this.tick(), 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 20);
+    this.#clockTimer = window.setTimeout(() => this.#tick(), 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 20);
   }
 
-  private aggregate(): void {
-    const hass = this.source;
-    if (!hass || hass.states === this.lastStates || this.skipping) return;
-    this.lastStates = hass.states;
-    if (!this.cache || this.cache.entities !== hass.entities || this.cache.devices !== hass.devices) this.cache = candidates(hass);
-    let on = this.cache.lights.filter((id) => hass.states[id]?.state === "on");
-    if (this.optimistic) {
-      const { add, remove } = this.optimistic;
-      on = [...new Set([...add, ...on.filter((id) => !remove.has(id))])].sort((a, b) => this.cache!.lights.indexOf(a) - this.cache!.lights.indexOf(b));
+  #aggregate(): void {
+    const hass = this.#source;
+    if (!hass || hass.states === this.#lastStates || this.#skipping) return;
+    this.#lastStates = hass.states;
+    if (!this.#cache || this.#cache.entities !== hass.entities || this.#cache.devices !== hass.devices) this.#cache = candidates(hass);
+    let on = this.#cache.lights.filter((id) => hass.states[id]?.state === "on");
+    if (this.#optimistic) {
+      const { add, remove } = this.#optimistic;
+      on = [...new Set([...add, ...on.filter((id) => !remove.has(id))])].sort((a, b) => this.#cache!.lights.indexOf(a) - this.#cache!.lights.indexOf(b));
     }
-    const open = this.cache.open.filter((id) => isOpen(hass.states[id]));
-    if (on.join() !== this.lightsOn.join() || open.join() !== this.open.join()) {
-      this.lightsOn = on;
-      this.open = open;
+    const open = this.#cache.open.filter((id) => isOpen(hass.states[id]));
+    if (on.join() !== this.#lightsOn.join() || open.join() !== this.#open.join()) {
+      this.#lightsOn = on;
+      this.#open = open;
       this.requestUpdate();
     }
     if (this.pending?.expected(hass)) this.hass = hass;
-    this.checkMode(hass);
+    this.#checkMode(hass);
   }
 
-  private checkMode(hass: HomeAssistant): void {
-    if (this.modePending && this.config.mode && hass.states[this.config.mode]?.state === this.modePending.option) {
-      window.clearTimeout(this.modePending.timer);
-      this.modePending = undefined;
+  #checkMode(hass: HomeAssistant): void {
+    if (this.#modePending && this.config.mode && hass.states[this.config.mode]?.state === this.#modePending.option) {
+      window.clearTimeout(this.#modePending.timer);
+      this.#modePending = undefined;
       this.requestUpdate();
     }
   }
 
   set hass(hass: HomeAssistant | undefined) {
     super.hass = hass;
-    if (hass) this.checkMode(hass);
+    if (hass) this.#checkMode(hass);
   }
 
   get hass(): HomeAssistant | undefined {
     return super.hass;
   }
 
-  private holdClaim(id: string | undefined): HoldClaim | undefined {
-    if (!id || this.disconnected || this.running.has(id) || !(this.config.hold_scenes ?? []).includes(id)) return undefined;
+  #holdClaim(id: string | undefined): HoldClaim | undefined {
+    if (!id || this.disconnected || this.#running.has(id) || !(this.config.hold_scenes ?? []).includes(id)) return undefined;
     if (!this.hass?.states[id] || this.hass.states[id].state === "unavailable") return undefined;
     return { key: `${id}|${this.hass.states[id].state}`, action: id, ms: SCENE_HOLD_MS };
   }
@@ -299,57 +307,64 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   protected onLongPress(): void {}
 
   protected settled(): void {
-    this.optimistic = undefined;
-    this.lastStates = undefined;
-    this.aggregate();
+    this.#optimistic = undefined;
+    this.#lastStates = undefined;
+    this.#aggregate();
   }
 
-  private runScene(id: string): void {
+  #runScene(id: string): void {
     const hass = this.hass;
-    if (!hass || this.disconnected || this.running.has(id) || hass.states[id]?.state === "unavailable") return;
+    if (!hass || this.disconnected || this.#running.has(id) || hass.states[id]?.state === "unavailable") return;
     const end = (map: Map<string, number>, ms: number) => {
-      if (this.running.get(id) !== timer) return;
+      if (this.#running.get(id) !== timer) return;
       window.clearTimeout(timer);
-      this.running.delete(id);
-      this.flash(map, id, ms);
+      this.#running.delete(id);
+      this.#flash(map, id, ms);
     };
-    const timer = window.setTimeout(() => end(this.failedScene, 4000), 5000);
-    this.running.set(id, timer);
+    const timer = window.setTimeout(() => end(this.#failedScene, 4000), 5000);
+    this.#running.set(id, timer);
+    this.#clearFeedback(id);
     this.requestUpdate();
     hass
       .callService(domainOf(id), "turn_on", {}, { entity_id: id })
-      .then(() => end(this.done, DONE_MS))
-      .catch(() => end(this.failedScene, 4000));
+      .then(() => end(this.#done, DONE_MS))
+      .catch(() => end(this.#failedScene, 4000));
   }
 
-  private flash(map: Map<string, number>, id: string, ms: number): void {
+  #flash(map: Map<string, number>, id: string, ms: number): void {
+    this.#clearFeedback(id);
     map.set(id, Date.now() + ms);
-    window.setTimeout(() => this.requestUpdate(), ms);
+    window.clearTimeout(this.#feedbackTimers.get(id));
+    this.#feedbackTimers.set(id, window.setTimeout(() => this.requestUpdate(), ms));
     this.requestUpdate();
+  }
+
+  #clearFeedback(id: string): void {
+    for (const shown of [this.#done, this.#failedScene, this.#hint]) shown.delete(id);
   }
 
   protected onTap(target: HTMLElement): void {
     const hass = this.hass;
     if (!hass || this.disconnected) return;
     const action = target.dataset.press;
-    if (action === "off" && this.lightsOn.length) {
-      const ids = this.lightsOn;
-      const lightList = snapshot(this.source ?? hass, ids);
-      this.lightsOn = [];
-      this.optimistic = { add: [], remove: new Set(ids) };
-      this.undo = { lights: lightList, armedAt: Date.now() + UNDO_ARM_MS };
-      window.clearTimeout(this.undoTimer);
-      this.undoTimer = window.setTimeout(() => this.endUndo(), UNDO_MS);
+    if (action === "off" && this.#lightsOn.length) {
+      const ids = this.#lightsOn;
+      const lightList = snapshot(this.#source ?? hass, ids);
+      this.#lightsOn = [];
+      this.#optimistic = { add: [], remove: new Set(ids) };
+      this.#undo = { lights: lightList, armedAt: Date.now() + UNDO_ARM_MS };
+      window.clearTimeout(this.#undoTimer);
+      this.#undoTimer = window.setTimeout(() => this.#endUndo(), UNDO_MS);
       window.setTimeout(() => this.requestUpdate(), UNDO_ARM_MS);
       this.command((h) => ids.every((id) => h.states[id]?.state !== "on"), () => hass.callService("light", "turn_off", {}, { entity_id: ids }));
       return;
     }
-    if (action === "undo" && this.undo && Date.now() >= this.undo.armedAt) {
-      const lightList = this.undo.lights;
+    if (action === "undo" && this.#undo && Date.now() >= this.#undo.armedAt) {
+      const lightList = this.#undo.lights;
       const ids = lightList.map((l) => l.entity_id);
-      this.lightsOn = ids;
-      this.optimistic = { add: ids, remove: new Set() };
-      this.endUndo();
+      this.#lightsOn = ids;
+      this.#optimistic = { add: ids, remove: new Set() };
+      this.#endUndo();
       this.command(
         (h) => ids.every((id) => h.states[id]?.state === "on"),
         () => Promise.all(restoreCalls(lightList).map((call) => hass.callService("light", "turn_on", call.data, { entity_id: call.entity_id }))),
@@ -358,34 +373,34 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
     }
     if (action?.startsWith("scene:")) {
       const id = action.slice(6);
-      if (!(this.config.hold_scenes ?? []).includes(id)) this.runScene(id);
+      if (!(this.config.hold_scenes ?? []).includes(id)) this.#runScene(id);
       return;
     }
-    if (action?.startsWith("mode:") && this.config.mode && !this.modePending && hass.states[this.config.mode]?.state !== "unavailable") {
+    if (action?.startsWith("mode:") && this.config.mode && !this.#modePending && hass.states[this.config.mode]?.state !== "unavailable") {
       const option = action.slice(5);
       const id = this.config.mode;
       const fail = () => {
-        if (!this.modePending) return;
-        window.clearTimeout(this.modePending.timer);
-        this.modePending = undefined;
-        this.modeFailed = { option, until: Date.now() + 4000 };
+        if (!this.#modePending) return;
+        window.clearTimeout(this.#modePending.timer);
+        this.#modePending = undefined;
+        this.#modeFailed = { option, until: Date.now() + 4000 };
         window.setTimeout(() => this.requestUpdate(), 4000);
         this.requestUpdate();
       };
-      this.modePending = { option, timer: window.setTimeout(fail, 5000) };
-      this.modeFailed = undefined;
+      this.#modePending = { option, timer: window.setTimeout(fail, 5000) };
+      this.#modeFailed = undefined;
       this.requestUpdate();
       hass.callService("input_select", "select_option", { option }, { entity_id: id }).catch(fail);
     }
   }
 
-  private endUndo(): void {
-    window.clearTimeout(this.undoTimer);
-    this.undo = undefined;
+  #endUndo(): void {
+    window.clearTimeout(this.#undoTimer);
+    this.#undo = undefined;
     this.requestUpdate();
   }
 
-  private value(hass: HomeAssistant, id: string | undefined, glyph: IconName) {
+  #value(hass: HomeAssistant, id: string | undefined, glyph: IconName) {
     const s = id ? hass.states[id] : undefined;
     if (!s || s.state === "unavailable") return nothing;
     if (domainOf(s.entity_id) === "weather") {
@@ -398,52 +413,52 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
     return html`<div class="v">${icon(glyph, 18)}<span>${formats.state(hass, s.entity_id)}</span></div>`;
   }
 
-  private statusSlot(hass: HomeAssistant) {
+  #statusSlot(hass: HomeAssistant) {
     const lang = hass.locale.language;
-    const source = this.source ?? hass;
+    const source = this.#source ?? hass;
     if (this.showsOffline) return html`<div class="badge warn">${icon("unlink")}</div><div class="tx"><div>${t(lang, "connecting_short")}</div><div>${t(lang, "to_home_assistant")}</div></div>`;
-    const openNames = this.open.filter((id) => source.states[id]).map((id) => entityName(source, source.states[id]));
-    if (this.undo) {
-      const armed = Date.now() >= this.undo.armedAt;
-      const ids = this.undo.lights.map((l) => l.entity_id);
-      return html`<div class="badge">${icon("check")}</div><div class="tx"><div>${t(lang, "turned_off")}</div><div>${lights(lang, ids.length)} · ${this.rooms(source, ids)}</div></div>
+    const openNames = this.#open.filter((id) => source.states[id]).map((id) => entityName(source, source.states[id]));
+    if (this.#undo) {
+      const armed = Date.now() >= this.#undo.armedAt;
+      const ids = this.#undo.lights.map((l) => l.entity_id);
+      return html`<div class="badge">${icon("check")}</div><div class="tx"><div>${t(lang, "turned_off")}</div><div>${lights(lang, ids.length)} · ${this.#rooms(source, ids)}</div></div>
         <button class="pill" data-press="undo" ?disabled=${!armed}>${icon("undo", 18)}${t(lang, "undo")}</button>`;
     }
-    if (this.lightsOn.length) {
-      const rooms = this.rooms(source, this.lightsOn);
+    if (this.#lightsOn.length) {
+      const rooms = this.#rooms(source, this.#lightsOn);
       const second = this.failed
         ? html`<div class="warn">${t(lang, "not_responding")}</div>`
         : openNames.length
           ? html`<div><span class="warn">${openNames.join(", ")}</span>${rooms ? ` · ${rooms}` : ""}</div>`
           : html`<div>${rooms}</div>`;
-      return html`<div class="num">${this.lightsOn.length}</div><div class="tx"><div>${lightsOn(lang, this.lightsOn.length)}</div>${second}</div>
+      return html`<div class="num">${this.#lightsOn.length}</div><div class="tx"><div>${lightsOn(lang, this.#lightsOn.length)}</div>${second}</div>
         <button class="pill" data-press="off">${t(lang, "turn_off")}</button>`;
     }
     if (openNames.length) {
-      const first = source.states[this.open[0]];
+      const first = source.states[this.#open[0]];
       const state = formats.state(source, first.entity_id);
       return html`<div class="badge warn">${icon(openIcon(first))}</div><div class="tx"><div class="warn">${openNames[0]}</div><div>${state}${openNames.length > 1 ? ` · ${openNames.slice(1).join(", ")}` : ""}</div></div>`;
     }
     return html`<div class="badge">${icon("check")}</div><div class="tx"><div>${t(lang, "all_lights_off")}</div><div></div></div>`;
   }
 
-  private rooms(hass: HomeAssistant, ids: string[]): string {
+  #rooms(hass: HomeAssistant, ids: string[]): string {
     const names = [...new Set(ids.map((id) => areaOf(hass, id)).filter((a): a is string => !!a).map((a) => hass.areas[a]?.name ?? a))];
     return names.join(", ");
   }
 
-  private scenes(hass: HomeAssistant) {
+  #scenes(hass: HomeAssistant) {
     const lang = hass.locale.language;
     const mode = this.config.mode ? hass.states[this.config.mode] : undefined;
     if (mode) {
       const options = ((mode.attributes.options as string[] | undefined) ?? []).slice(0, 4);
-      const shown = this.modePending?.option ?? mode.state;
-      const failedOption = this.modeFailed && this.modeFailed.until > Date.now() ? this.modeFailed.option : undefined;
+      const shown = this.#modePending?.option ?? mode.state;
+      const failedOption = this.#modeFailed && this.#modeFailed.until > Date.now() ? this.#modeFailed.option : undefined;
       const dim = this.showsOffline || mode.state === "unavailable";
       return options.map((option) => {
         const current = shown === option;
         const failed = failedOption === option;
-        return html`<div class="scene${current ? " current" : ""}${failed ? " failed" : ""}${dim ? " dim" : ""}${current && this.modePending ? " pending" : ""}" data-press=${`mode:${option}`}>${icon(failed ? "alert" : "sparkle")}<span>${option}</span></div>`;
+        return html`<div class="scene${current ? " current" : ""}${failed ? " failed" : ""}${dim ? " dim" : ""}${current && this.#modePending ? " pending" : ""}" data-press=${`mode:${option}`}>${icon(failed ? "alert" : "sparkle")}<span>${option}</span></div>`;
       });
     }
     const now = Date.now();
@@ -451,41 +466,41 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
       .filter((id) => hass.states[id])
       .slice(0, 4)
       .map((id) => {
-        const isDone = (this.done.get(id) ?? 0) > now;
-        const failed = (this.failedScene.get(id) ?? 0) > now;
-        const hinted = (this.hint.get(id) ?? 0) > now;
+        const isDone = (this.#done.get(id) ?? 0) > now;
+        const failed = (this.#failedScene.get(id) ?? 0) > now;
+        const hinted = (this.#hint.get(id) ?? 0) > now;
         const held = (this.config.hold_scenes ?? []).includes(id);
         const userIcon = hass.entities[id]?.icon ?? (hass.states[id].attributes.icon as string | undefined);
         const glyph = isDone ? icon("check") : failed ? icon("alert") : userIcon ? html`<ha-icon .icon=${userIcon} style="--mdc-icon-size: 22px; width: 22px; height: 22px; display: block"></ha-icon>` : icon("sparkle");
         const label = hinted ? t(lang, "hold") : entityName(hass, hass.states[id]);
-        const running = this.running.has(id);
+        const running = this.#running.has(id);
         const dim = this.showsOffline || hass.states[id].state === "unavailable";
         return html`<div class="scene${isDone ? " done" : ""}${failed ? " failed" : ""}${dim ? " dim" : ""}${running ? " pending" : ""}" data-press=${`scene:${id}`} data-hold=${held ? id : nothing}>${glyph}<span>${label}</span>${held ? html`<i class="hbar"></i>` : nothing}</div>`;
       });
   }
 
-  private clock(hass: HomeAssistant) {
+  #clock(hass: HomeAssistant) {
     const { time, period, periodFirst } = formatTimeParts(hass);
     if (!period) return time;
-    this.clockKey = `${time.length}|${period}`;
-    const tight = this.periodFit?.key === this.clockKey && this.periodFit.tight ? " tight" : "";
+    this.#clockKey = `${time.length}|${period}`;
+    const tight = this.#periodFit?.key === this.#clockKey && this.#periodFit.tight ? " tight" : "";
     return periodFirst ? html`<small class=${`first${tight}`}>${period}</small>${time}` : html`${time}<small class=${tight.trim()}>${period}</small>`;
   }
 
   protected firstUpdated(): void {
     const measureAgain = () => {
-      this.periodFit = undefined;
+      this.#periodFit = undefined;
       this.requestUpdate();
     };
     void document.fonts?.load(`300 88px "${FONT_FAMILY}"`).then(measureAgain, measureAgain);
   }
 
   protected updated(): void {
-    this.hold.verify();
+    this.#hold.verify();
     const clock = this.renderRoot.querySelector<HTMLElement>(".clock");
-    if (!clock?.querySelector("small") || !clock.clientWidth || this.periodFit?.key === this.clockKey) return;
+    if (!clock?.querySelector("small") || !clock.clientWidth || this.#periodFit?.key === this.#clockKey) return;
     const tight = clock.scrollWidth > clock.clientWidth;
-    this.periodFit = { key: this.clockKey, tight };
+    this.#periodFit = { key: this.#clockKey, tight };
     if (tight) this.requestUpdate();
   }
 
@@ -493,11 +508,11 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
     const hass = this.hass;
     if (!hass || !this.config) return nothing;
     return html`
-      <div class="clock">${this.clock(hass)}</div>
+      <div class="clock">${this.#clock(hass)}</div>
       <div class="date">${formatDate(hass)}</div>
-      <div class="vals">${this.value(hass, this.config.weather, "cloudsun")}${this.value(hass, this.config.temperature, "thermo")}${this.value(hass, this.config.humidity, "drop")}</div>
-      <div class="slot">${this.statusSlot(hass)}</div>
-      <div class="scenes">${this.scenes(hass)}</div>
+      <div class="vals">${this.#value(hass, this.config.weather, "cloudsun")}${this.#value(hass, this.config.temperature, "thermo")}${this.#value(hass, this.config.humidity, "drop")}</div>
+      <div class="slot">${this.#statusSlot(hass)}</div>
+      <div class="scenes">${this.#scenes(hass)}</div>
     `;
   }
 }
