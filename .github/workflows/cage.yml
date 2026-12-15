@@ -97,6 +97,8 @@ jobs:
         run: |
           cd "$HOME/br/build/cage-"*
           patch -p1 < "$GITHUB_WORKSPACE/tests/ui/cage-test-input.patch"
+          export PATH="$HOME/br/host/bin:$PATH"
+          export PYTHONPATH="$(echo "$HOME"/br/host/lib/python3*/site-packages)"
           ninja -C buildroot-build
           sudo install -m 0755 buildroot-build/cage "$HOME/br/target/usr/bin/cage"
 
