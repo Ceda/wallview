@@ -436,6 +436,55 @@ async def recover_writer(panel, check):
             os.remove(REFUSAL)
 
 
+async def recover_idle_refusal(panel, check):
+    operation = os.path.join(STATE, "operation")
+    identity = os.path.join(WORK, "boot-id")
+    original = read(identity)
+    set_running("2026.12.0")
+    for number, mode in enumerate(("matched", "missing", "retry", "unreadable"), start=0xdb):
+        identifier = f"{number:016x}"
+        clear_logs()
+        set_status(b=("bad", "trial-failed", "2026.11.0"))
+        write_pending(boot="" if mode == "missing" else boot_id(), identifier=identifier)
+        with open(operation, "w") as file:
+            file.write("installing")
+        if mode in ("retry", "unreadable"):
+            open(identity, "w").close()
+        await panel.start()
+        check(f"{mode} observes the busy installer before refusal", await panel.wait(lambda: panel.text(LAST_UPDATE) == "unknown"
+              and "wallview-boot hold 900" in read(CALLS), 8) and fields(PENDING).get("id") == identifier)
+        if mode == "matched":
+            open(identity, "w").close()
+        with open(REFUSAL, "w") as file:
+            file.write("pre-install refused")
+        os.remove(operation)
+        check(f"{mode} reaches idle with the previous trial failure unchanged",
+              await panel.wait(lambda: "wallview-boot release" in read(CALLS), 12)
+              and fields(STATUS).get("slot_b_version") == "2026.11.0" and fields(STATUS).get("slot_b_reason") == "trial-failed")
+        if mode == "matched":
+            check("the confirmed boot still identifies the refusal while its id is unreadable", await panel.wait(
+                lambda: fields(RESULT).get("id") == identifier and fields(RESULT).get("result") == "refused", 3))
+        if mode in ("retry", "unreadable"):
+            check(f"{mode} waits for another identity read", await panel.wait(
+                lambda: "boot id" in (panel.text(LAST_UPDATE_DETAIL) or ""), 3) and fields(PENDING).get("id") == identifier)
+        if mode in ("matched", "retry"):
+            with open(identity, "w") as file:
+                file.write(original)
+        expected = "failed" if mode in ("missing", "unreadable") else "refused"
+        phase, detail = await panel.last_update(expected, 12)
+        reason = "trial failure" in detail if expected == "failed" else detail == "pre-install refused"
+        result = fields(RESULT)
+        check(f"{mode} settles the original request without borrowing an old verdict", phase == expected and reason
+              and result.get("result") == expected and result.get("id") == identifier and result.get("version") == "2026.12.1"
+              and not os.path.exists(PENDING) and not os.path.exists(HOLD) and not incident("update_rolled_back")
+              and not panel.event("rolled back") and "reboot" not in read(CALLS))
+        await panel.stop()
+        if mode == "unreadable":
+            with open(identity, "w") as file:
+                file.write(original)
+        os.remove(REFUSAL)
+
+
 async def main():
     results = []
 
@@ -539,6 +588,7 @@ async def main():
     await panel.stop()
 
     await recover_writer(panel, check)
+    await recover_idle_refusal(panel, check)
     set_running("2026.12.0")
     operation = os.path.join(STATE, "operation")
     for old, probe in [("good", "installing"), ("bad", "unavailable")]:
