@@ -931,16 +931,18 @@ confirm_boot() {
 }
 
 read_record() {
-	local letter
+	local letter reported
 	probe record "$PROBE_SECONDS" wallview-state status || return 1
 	case $BOOTED in
 	A) letter=a ;;
 	B) letter=b ;;
-	*) letter=none ;;
+	*) return 1 ;;
 	esac
-	RECORD=$(sed -n 's/^record=//p' "$PROBE_OUT")
-	MANUAL=$(sed -n 's/^manual_good=//p' "$PROBE_OUT")
-	SLOT_STATUS=$(sed -n "s/^slot_${letter}_status=//p" "$PROBE_OUT")
+	reported=$(sed -n 's/^booted=//p' "$PROBE_OUT") || return 1
+	[ "$reported" = "$BOOTED" ] || return 1
+	RECORD=$(sed -n 's/^record=//p' "$PROBE_OUT") || return 1
+	MANUAL=$(sed -n 's/^manual_good=//p' "$PROBE_OUT") || return 1
+	SLOT_STATUS=$(sed -n "s/^slot_${letter}_status=//p" "$PROBE_OUT") || return 1
 }
 
 guard_pids() {
@@ -1042,6 +1044,7 @@ trial_failing() {
 	[ "$STALE" = no ] && [ "$DRM_STUCK" = no ] && [ "$HUNG" = no ] || TRIAL_WHY="${TRIAL_WHY:+$TRIAL_WHY, }display not settled"
 	agent_age
 	[ "$AGENT_AGE" -ge "$AGENT_SECONDS" ] || TRIAL_WHY="${TRIAL_WHY:+$TRIAL_WHY, }agent up for less than $AGENT_SECONDS s"
+	guard_pids || TRIAL_WHY="${TRIAL_WHY:+$TRIAL_WHY, }no wallview-guard runs, not marking good"
 	[ -n "$TRIAL_WHY" ]
 }
 
@@ -1064,6 +1067,7 @@ confirm_chain() {
 mark_good() {
 	local pid elapsed rest
 	if ! guard_pids; then
+		drop trial_since
 		transition trial "health passed, no wallview-guard running" && announce "trial: health passed, but no wallview-guard runs, not marking good"
 		return
 	fi
@@ -1145,12 +1149,19 @@ userspace_up() {
 
 validate_slot() {
 	[ -f "$STATE/validated" ] && return
-	read_record || return
-	if [ "$RECORD" = valid ] && [ "$SLOT_STATUS" = trial ]; then
-		judge_trial
-	else
-		userspace_up
+	if ! read_record || [ "$RECORD" != valid ]; then
+		drop trial_since
+		return
 	fi
+	case $MANUAL in
+	0 | 1) ;;
+	*) drop trial_since; return ;;
+	esac
+	case $SLOT_STATUS in
+	trial) judge_trial ;;
+	good | bad) drop trial_since; userspace_up ;;
+	*) drop trial_since ;;
+	esac
 }
 
 validate_boot() {
