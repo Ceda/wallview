@@ -526,10 +526,10 @@ mod tests {
 
     #[test]
     fn the_knob_stays_inside_its_track_and_unions_cover_both_positions() {
-        for slider in 0..2 {
+        for (slider, track) in SLIDERS.iter().enumerate() {
             for value in [-10, 0, 100, SLIDER_RANGE, SLIDER_RANGE + 50] {
                 let rect = knob(slider, value);
-                assert!(rect.x >= SLIDERS[slider].x && rect.x + rect.width <= SLIDERS[slider].x + SLIDERS[slider].width);
+                assert!(rect.x >= track.x && rect.x + rect.width <= track.x + track.width);
             }
         }
         let union = knob(0, 10).union(knob(0, 200));
