@@ -642,20 +642,30 @@ impl Presenter {
         Some(serial)
     }
 
-    pub fn sheet_present(&mut self, frame: gesture::Frame) -> Result<bool, String> {
+    fn sheet_presentable(&self) -> bool {
         let Some(window) = &self.window else {
-            return Ok(false);
+            return false;
         };
-        let covering = !window.strip;
-        if covering && self.last.is_none() {
+        if !window.strip && self.last.is_none() {
+            return false;
+        }
+        self.drawer
+            .as_ref()
+            .is_some_and(|drawer| drawer.layers.is_some() && drawer.version.is_some() && drawer.pending.is_none())
+    }
+
+    pub fn sheet_unpresented(&self) -> bool {
+        self.sheet_presentable() && self.drawer.as_ref().is_some_and(|drawer| drawer.attach.is_some())
+    }
+
+    pub fn sheet_present(&mut self, frame: gesture::Frame) -> Result<bool, String> {
+        if !self.sheet_presentable() {
             return Ok(false);
         }
+        let covering = self.window.as_ref().is_some_and(|window| !window.strip);
         let Some(drawer) = &self.drawer else {
             return Ok(false);
         };
-        if drawer.layers.is_none() || drawer.version.is_none() || drawer.pending.is_some() {
-            return Ok(false);
-        }
         if drawer.attach.is_none() && drawer.committed == Some((frame, covering)) {
             return Ok(false);
         }

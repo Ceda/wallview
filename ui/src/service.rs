@@ -955,6 +955,9 @@ pub fn run(options: Options) -> Result<(), String> {
             if let Some(wait) = centre.wait(presenter.sheet_waiting()) {
                 timeout = timeout.min(wait);
             }
+            if presenter.sheet_unpresented() {
+                timeout = Duration::ZERO;
+            }
         }
         let after_render = monotonic_ms();
         if let Some(change) = voice.next_change(after_render) {
