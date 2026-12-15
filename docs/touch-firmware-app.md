@@ -255,7 +255,8 @@ shared linker module added to its paths.
 ## 7. Implementation steps
 
 Each step is one PR, reviewed by the `reviewer` (Opus) with the high-risk aspects named below as explicit review
-questions. One `risk-reviewer` (Fable 5.2) review covers the release-candidate image and the flash plan together
+questions. One review by Neon (Jakub's decision of 2026-12-15: Neon does the review and the pre-flash risk review of the touch
+firmware, other risky panel changes stay with Fable 5.2) covers the release-candidate image and the flash plan together
 (step 8), before anything can reach the chip (CLAUDE.md: touch controller flashing). Comparison windows: our image
 lacks the functions of later steps, so its RAM and MMIO diverge from the vendor once a missing function would have
 run; each step names the window inside which the reviewer's lockstep must be identical, and every difference after it
@@ -271,7 +272,7 @@ must be attributable to a missing function.
 | 5 | full `publish`: acknowledge wait, release and palm reports, mode-0 INT | window: whole runs; `host` profile within the tolerances on every scenario, mainline-driver host program | INT timing, acknowledge wait |
 | 6 | sleep and modes: `D105`/`D106`, `D10E` halt, mode 6 in `main` | `sleepreads`, `watchdog`, `mode6stay`, `i2c` within tolerances | watchdog and reset, IRQ2 wake |
 | 7 | ROM fingerprint (section 2), stack high-water, start-up time | emulator with the real local ROM: the check passes (no fault, no unaligned access); with a one-byte change in the checked ROM range: no ROM call, no I²C answer; the reviewer verifies the expected value in the emulator; with the real ROM start-up as short as the vendor's; stack within section 2 | boot and start-up |
-| 8 | release candidate: full lockstep tier, replay, the S configuration build, `cstsim.py matrix`, coverage and mutation sign-off (section 6), the stage-0 checklist of touch-firmware.md 14.7 | every tolerance met, sign-off written | Fable 5.2 review of the image and the flash plan |
+| 8 | release candidate: full lockstep tier, replay, the S configuration build, `cstsim.py matrix`, coverage and mutation sign-off (section 6), the stage-0 checklist of touch-firmware.md 14.7 | every tolerance met, sign-off written | Neon review of the image and the flash plan |
 
 The step-0 image is the stage-1 image of touch-firmware.md 14.7; the step-8 images (vendor and S configuration) are
 stages 2 and 3.
@@ -1007,7 +1008,7 @@ of the frames check, one switch each at the top of `accept.py`:
   - at every mark of the thread, timer reload and sleep since the last common sleep;
   - from reset at every mark, the asynchronous ones and the timer reload included. At an asynchronous mark other than
     exception 19 the comparison is work-paired (`GATE_WORK_PAIRED`, expert ruling of 2026-12-14 on V-t4 step0 class 3,
-    to be confirmed by the final Fable review): with k_o and k_v the number of our and the vendor's exception 19 entries
+    to be confirmed by Neon's final review): with k_o and k_v the number of our and the vendor's exception 19 entries
     before the mark, the vendor's count gains its own cost from its entry k_v to its entry k_o. That cost is signed, so
     it is negative when the vendor is ahead. A timer tick that comes after one more conversion of ours is then not read
     as more work. The credit holds only if every exception 19 entry up to k_o and the next one, k_o + 1, pass strictly,
@@ -1093,6 +1094,28 @@ of the frames check, one switch each at the top of `accept.py`:
   the matching; only the conditions of the classes do.
 
   The class holds in the second run with every event taken before the stalled instruction as well.
+- `GATE_EXC19_GRANT` (Jakub's grant of 2026-12-11 17:56, in the gate since 2026-12-15): the flash instruction and word
+  counters, the handler-local slopes, E and the length of the return of exception 19 (`irq3_afe`) may exceed the
+  vendor's if all four conditions hold in the run (`exc19_grant`, reported as `exc19_grant` in the info of the run and
+  of its early arm):
+  - no wake-up of ours is lost;
+  - every exception 19 invocation has one partner of the same source event and ends in both runs;
+  - the full time of every invocation, from the exception entry to the first resumed thread instruction, without the
+    handlers nested in it and with every word fetched again counted (no refetch credit), is not longer than the
+    vendor's by more than 0.005 cycles;
+  - the exception 4 gates hold: cap in flash and ROM code, latency from WFI, and blocked cycles and longest blocked
+    stretch not above the vendor's, frame by frame.
+
+  If all four hold, what ran inside exception 19 (instructions, fetch counts, marks, ROM frames, reload counts) is
+  taken from both runs before the ticks are paired and every counter is judged (`strip_exc19`; the counting is done
+  while the simulator runs, `Exc19Account`), and the exception 19 returns and handler-local slopes are exempt. If one
+  condition fails nothing is exempt and the old strict counters decide, so the run fails as before. The exemption does
+  not cover any other exception, the unmatched causes of the return split (a chain only of the vendor stays a failure
+  even when granted) or the ROM thread classes outside the loops (`main_scan`, the instruction wait), which the sweep
+  scripts judge. The grant also needs "no wake-up lost in any run or phase of the host sweep": the sweep scripts judge
+  it, `accept.py` sees one phase per run. Blocked cycles are judged at the run's own phase; whether the sum over the
+  host phase sweep may take their place is a question for Jakub (not decided), and until it is answered the
+  grant is refused in the three runs whose IRQ4 blocked cycles are longer at one phase.
 - `GATE_CHAIN_BOUND`, off: tail-chained IRQ4 entries. Proposed bound: behind a handler that blocks IRQ4 (exceptions 17
   and 20) the length of the vendor's handler of the same index plus the chain, behind exception 19 the vendor's longest
   returning instruction plus the chain, and none later than the vendor's.
@@ -1486,11 +1509,73 @@ installed:
 
 No step flashes. A flash of any of these images follows [touch-controller.md](touch-controller.md#flashing-an-application-that-is-not-vendor-code)
 "Flashing an application that is not vendor code" and touch-firmware.md 14.7: the panel lock and `Start`/`Done` in
-#7, Jakub's explicit approval in the flashing thread, the `risk-reviewer` (Fable 5.2) review of step 8, `boot-check`
-and a no-op re-flash of the vendor image first, the recovery path (`recover` with the vendor image; boot window
-6.1-27.9 ms, G-BOOT-3), the start-up review of precondition 2, and `0x1dd4-0x1dfb` identical to the vendor image. Such
-an image is never shipped into a build that can boot the vendor Android kernel, whose driver re-flashes the vendor
-image when the version is not higher (touch-firmware.md 14.6 item 5) **[C]**.
+#7, Jakub's explicit approval in the flashing thread, the review of step 8 and the pre-flash risk review by Neon
+(Jakub, 2026-12-15; other risky panel changes stay with Fable 5.2), `boot-check`, a baseline flash of the vendor
+image, the recovery path (`recover` with the vendor image; boot window 6.1-27.9 ms, G-BOOT-3), the start-up review
+of precondition 2, and `0x1dd4-0x1dfb` identical to the vendor image. Such an image is never shipped into a build
+that can boot the vendor Android kernel, whose driver re-flashes the vendor image when the version is not higher
+(touch-firmware.md 14.6 item 5) **[C]**.
+
+The baseline flash replaces the "no-op re-flash of the vendor image". A no-op re-flash needs a chip that already
+holds the vendor image. The development panel holds S (`0x42098f28`), so the vendor image is flashed over it
+(`0x42098f28` to `0x99630e41`). It is also the first run of the flash path with the `cstfw.c` of 2026-12-01 (PR #45),
+which the two re-flashes of 2026-11-27 did not exercise. Plain V-t5 (`--cfg vendor`) is for a bench test only.
+Everyday use needs the S configuration (`--cfg S`) and our own equivalent of S's `(0,0)` fix, with the toggle for the
+neighbour-row marking, built clean-room; until then the image goes back to S at the end of the session.
+
+Current state of the gate: the attestations `attestation/step0.json` to `step6.json` are not regenerated since the
+exception 19 grant entered `accept.py`, so `accept.py check` reports them stale. The simulator runs behind them take
+hours and are done when the machine is free.
+
+### Order of the steps and where each one stops
+
+1. Pre-flight, read-only: `panel-cstfw.sh state` shows no `/data/wallview/cstfw-failed`, the lock is free, the driver
+   is bound. The sha256 of the vendor image (`0496946b…bbf1`) in two places, of V-t5 (`2838b6d3…c2b2`) and of the S image
+   `snap-P.bin` (`d2ddc884…ded7`). The kiosk browser is stopped with SIGSTOP. Stop if a marker exists, the lock is not
+   as expected or a sha256 differs.
+2. `info`: all seven rows as on S (`d1f4`..`d208`, `d20c = 0x42098f28`). Stop on a read error or a checksum that is not
+   expected.
+3. `boot-check` and `boot-checksum`: `0xA003 = 0x55`, `0xA000 = 0x01`, `0xA008 = 0x42098f28`, the driver rebinds. Stop if
+   the boot mode is not entered, the checksum differs or the driver does not rebind.
+4. Baseline flash `flash <vendor> 0x42098f28 --erase-and-program`: rc 0, "done and verified, checksum 0x99630e41", the
+   driver rebound, 60 s without touch with 0 interrupts, a touch baseline with `touchprobe`. Stop on rc other than 0
+   (rc 1, 4 or 6: only `recover`, and the session ends), a driver that does not bind, or any interrupt without touch.
+5. V-t5: `flash <vt5> 0x99630e41 --erase-and-program`: rc 0, checksum `0x78188c53`, the driver rebound, then the
+   first-hour protocol below. rc 1, 4 or 6: `recover` at once. rc 2, 3 or 5: nothing was written; stop and diagnose.
+   Any abort criterion of the protocol: flash back at once.
+
+### The way back
+
+`recover` skips `info_read`, pulses the hardware reset line for 10 ms, waits 12 ms and then sends `A0 01 AA` up to 30
+times at about 6.5 ms inside the boot window of G-BOOT-3, up to 5 attempts. It takes over a lock held by the runner.
+
+| Failure of the image | Does `recover` reach the boot loader | Basis |
+|---|---|---|
+| HardFault loop (SYSRESETREQ) | yes | **[I]**, strong |
+| watchdog loop | yes | **[I]**, strong |
+| hang before `i2c_init` | yes | **[I]**, strong |
+| a slave that wedges the bus with SDA low | yes: the reset line is pulsed before any I²C. If the PX30 controller is wedged, reboot the panel; the marker persists | **[I]**, strong |
+| wrong pin configuration | yes | **[I]**, strong |
+| running but mute (wrong checksum, no `info`) | yes | **[C]**, live 2026-11-27 (rc 4) |
+| failure during programming | yes | **[I]**, strong; depends on G-BOOT-2 **[U]** |
+
+If `recover` fails: look at `panel-cstfw.sh state` and the logs, reboot the panel and try again, then a full cold power
+cycle and again. Booting the vendor Android is not an independent way back (its driver needs the chip to answer). The
+last resort is opening the panel, for rescue only.
+
+### First hour with plain V-t5
+
+| Window | Measured | Passes | Flash back at once if |
+|---|---|---|---|
+| 0-2 min | cstfw result, `info`, driver bound, 60 s without touch (`/proc/interrupts`, "Hynitron Touch Int") | rc 0 (`0x78188c53`), seven info rows, driver bound, 0 interrupts | rc other than 0 (rc 1, 4, 6: `recover` only), wrong info, bind fails, one interrupt without touch |
+| 2-5 min | `cstfw watch 200 30` with the driver briefly unbound | `0xD040` rises by one (about 82.8 per second), every checksum ok, no reset | a bad sum, a step back or reset to about 1, a stall over 250 ms |
+| 5-20 min | `evtest` and 30 s of a circling `touchprobe` against the fresh vendor baseline | clean press and release, corners 0-480, period about 13-20 ms (within 5% of the baseline), clean release of 2-3 fingers and a palm, no I²C or check-byte error in `dmesg` | a stuck contact, wrong coordinates, errors, a rate under 50% of the baseline, more than twice the dropouts |
+| 20-25 min | `D105`/`D106` sleep and wake (tests r8-r10 retention on the real chip), `D10E` optional | `D105` holds `0xD040` at N for 5 s, `D106` continues from N, touch works after the rebind | no wake, or `0xD040` back at 1 after `D106` (flash back; add a reload of r8-r10 after `rom_deep_sleep(0)`) |
+| 25-60 min | 35 min of idle and touch (`evtest` at 35, 45, 60 min, `0xD040` at 60) | 0 interrupts without touch, 0 silent resets, no error in `dmesg` | a phantom touch, a silent watchdog or HardFault reset, an I²C error or a wedged bus, worse touch than the baseline |
+
+End of the session, unless Jakub approves a longer soak of plain V-t5: flash back to S (`panel-cstfw.sh flash
+<snap-P.bin> 0x78188c53 --erase-and-program`), check `0x42098f28`, 60 s without touch, resume the kiosk, update
+`local/touchfw-flash-count.txt`, `Done` in #7.
 
 ## 9. Open points that the application needs
 

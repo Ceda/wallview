@@ -208,7 +208,7 @@ Further fallbacks, in order: `wallview-boot android` and a reboot, so the vendor
 
 ## Flashing procedure
 
-CLAUDE.md rules apply in full: explicit approval by Jakub in your own thread for every flash, a review by an independent senior embedded Linux reviewer on Fable 5.2 before any modified image or code patch, a written way back, the panel lock, `Start`/`Done` in issue #7.
+CLAUDE.md rules apply in full: explicit approval by Jakub in your own thread for every flash, a review before any modified image or code patch by Neon for the touch firmware (Jakub, 2026-12-15; other risky panel changes: an independent senior embedded Linux reviewer on Fable 5.2), a written way back, the panel lock, `Start`/`Done` in issue #7.
 
 Preconditions that were established once and must still hold (all met on the development panel since 2026-11-27 [C]; precondition 1 for the current `cstfw` source: see the read-only subcommands under `cstfw`):
 

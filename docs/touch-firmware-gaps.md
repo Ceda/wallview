@@ -30,7 +30,7 @@ history), [touch-firmware.md](touch-firmware.md) (architecture and control flow)
 - **Confidence** as everywhere in the touch documents: **[C]** confirmed from instructions or measurement,
   **[I]** inferred, **[U]** unknown or disputed.
 - **Experiments that need a flash** follow `touch-controller.md`, "Flashing procedure" (Jakub's approval in the
-  thread, `boot-check`, review by the senior embedded reviewer on Fable 5.2, the way back written down) and its
+  thread, `boot-check`, review by Neon (Jakub, 2026-12-15), the way back written down) and its
   "Measurement method". Read-only experiments still take the panel lock, because they unbind the driver.
 - **Settling a gap:** change its status here with the evidence (address, instruction, capture file), carry the
   fact into the owning document, and run `cstre.py check-docs` and `check-symbols`

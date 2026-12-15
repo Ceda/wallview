@@ -1402,7 +1402,7 @@ One flow, with the linker script of 14.2:
 ### 14.7 Staged test plan (each flash needs Jakub's approval)
 
 Every stage uses the existing procedure in [touch-controller.md](touch-controller.md#flashing-procedure) unchanged:
-panel lock, `Start`/`Done` in issue #7, review of the image by the senior embedded reviewer on Fable 5.2 before it
+panel lock, `Start`/`Done` in issue #7, review of the image by Neon (Jakub, 2026-12-15) before it
 is flashed, `boot-check` first, `flash` with the current checksum from `info`, the 60 s no-touch gate, the flash
 log, and the way back (flash S `0x42098f28` with the new image's checksum as `--current-checksum`, or `recover`
 with the vendor image when the application no longer answers). The only addition is a read-only measurement before
