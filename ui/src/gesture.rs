@@ -137,6 +137,14 @@ impl Recognizer {
         self.id().is_some()
     }
 
+    pub fn touched(&self) -> Option<Target> {
+        match self.mode {
+            Mode::Pressed { target, .. } => Some(target),
+            Mode::Slider { slider, .. } => Some(Target::Slider(slider)),
+            _ => None,
+        }
+    }
+
     pub fn drain(&mut self) -> Vec<Output> {
         std::mem::take(&mut self.outputs)
     }
@@ -967,5 +975,21 @@ mod tests {
         assert_eq!(trace.recognizer.frame(), OPEN);
         trace.up(1);
         assert_eq!(trace.recognizer.frame(), OPEN);
+    }
+
+    #[test]
+    fn the_control_under_the_finger_is_known_until_it_lifts() {
+        let mut trace = Trace::opened();
+        assert_eq!(trace.recognizer.touched(), None);
+        trace.down(1, 50.0, 250.0);
+        assert_eq!(trace.recognizer.touched(), Some(Target::Mute));
+        trace.up(1);
+        assert_eq!(trace.recognizer.touched(), None);
+        trace.down(1, 100.0, 140.0);
+        assert_eq!(trace.recognizer.touched(), Some(Target::Slider(Slider::Volume)));
+        trace.to(1, 200.0, 140.0, 60.0);
+        assert_eq!(trace.recognizer.touched(), Some(Target::Slider(Slider::Volume)));
+        trace.up(1);
+        assert_eq!(trace.recognizer.touched(), None);
     }
 }

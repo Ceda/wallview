@@ -13,7 +13,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::fade;
 use crate::gesture;
-use crate::sheetmath;
+use crate::sheetmath::{self, joined, Rows};
 use crate::touch::Contact;
 
 pub const WIDTH: i32 = 480;
@@ -23,6 +23,7 @@ const BUFFER_BYTES: usize = (STRIDE * HEIGHT) as usize;
 const BUFFERS: usize = 2;
 const SOLID_BYTES: usize = 4;
 const SHEET_ROWS: i32 = HEIGHT + 1;
+pub const SHEET_PAINTED: Rows = (0, HEIGHT as u32);
 const SHEET_BYTES: usize = (STRIDE * SHEET_ROWS) as usize;
 const SHEET_FRAME_TIMEOUT_NS: u64 = 100_000_000;
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -121,6 +122,7 @@ struct Drawer {
     layers: Option<Layers>,
     current: Option<usize>,
     attach: Option<usize>,
+    stale: [Option<Rows>; BUFFERS],
     version: Option<u64>,
     scrim_level: Option<usize>,
     serial: u64,
@@ -178,6 +180,7 @@ fn build_drawer(
         layers: None,
         current: None,
         attach: None,
+        stale: [Some(SHEET_PAINTED); BUFFERS],
         version: None,
         scrim_level: None,
         serial: 0,
@@ -578,6 +581,7 @@ impl Presenter {
             drawer.pending = None;
             drawer.current = None;
             drawer.attach = None;
+            drawer.stale = [Some(SHEET_PAINTED); BUFFERS];
             drawer.version = None;
             drawer.scrim_level = None;
             drawer.layers.take()
@@ -600,17 +604,25 @@ impl Presenter {
         self.drawer.is_some()
     }
 
-    pub fn sheet_paint(&mut self, version: u64, fill: impl FnOnce(&mut [u8])) -> bool {
+    pub fn sheet_paint(&mut self, version: u64, dirty: Option<Rows>, fill: impl FnOnce(&mut [u8], Rows)) -> bool {
         let Some(drawer) = self.drawer.as_mut() else {
             return false;
         };
-        if drawer.version == Some(version) {
+        let renewed = drawer.version != Some(version);
+        if !renewed && dirty.is_none() {
             return true;
         }
-        let Some(index) = (0..BUFFERS).find(|&index| !self.state.sheet_busy[index] && Some(index) != drawer.current) else {
+        let free = |index: usize| !self.state.sheet_busy[index] && Some(index) != drawer.current;
+        let Some(index) = drawer.attach.filter(|index| free(*index)).or_else(|| (0..BUFFERS).find(|&index| free(index))) else {
             return false;
         };
-        fill(drawer.memory.sheet(index));
+        let changed = if renewed { Some(SHEET_PAINTED) } else { dirty };
+        for stale in &mut drawer.stale {
+            *stale = joined(*stale, changed);
+        }
+        if let Some(rows) = drawer.stale[index].take() {
+            fill(drawer.memory.sheet(index), rows);
+        }
         drawer.attach = Some(index);
         drawer.version = Some(version);
         true
@@ -687,8 +699,11 @@ impl Presenter {
             return Ok(());
         };
         if let Some(index) = drawer.attach.take() {
+            let rows = drawer.current.map_or(Some(SHEET_PAINTED), |shown| drawer.stale[shown]);
             layers.sheet.surface.attach(Some(&drawer.buffers[index]), 0, 0);
-            layers.sheet.surface.damage_buffer(0, 0, WIDTH, SHEET_ROWS);
+            if let Some((top, bottom)) = rows {
+                layers.sheet.surface.damage_buffer(0, top as i32, WIDTH, (bottom - top) as i32);
+            }
             self.state.sheet_busy[index] = true;
             drawer.current = Some(index);
         }
