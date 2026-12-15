@@ -13,3 +13,7 @@ export const reloadOnce = (reason: string): boolean => {
   location.reload();
   return true;
 };
+
+export const loadFailed = (host: HTMLElement, chunk: "chunk" | "details"): void => {
+  if (!reloadOnce(`${chunk}:${VERSION}`)) host.textContent = "WallView could not load. Reload the page.";
+};
