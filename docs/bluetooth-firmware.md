@@ -41,7 +41,7 @@ Format **[S]**: `le32` magic `0x8723ab55`, `le16` total length, then entries of 
 - The two UART entries differ only in byte 12: `0x5b` in Realtek's file (bit 2 clear), `0x5f` in the vendor's (bit 2 set). The device tree of the panel has `uart-has-rtscts` on UART1, so the board wires RTS/CTS.
 - `h5_btrtl_setup` takes the host's flow control from that bit (`serdev_device_set_flow_control`), so with Realtek's file the host UART runs without RTS/CTS **[S]**.
 - Evidence **[M]**, 2026-12-15: the DesignWare UART's `MCR` register (`0xFF158010`) reads `0x2B` (AFE on) with the vendor pair, and with Realtek's patch with the vendor config and with Realtek's patch with its own config changed to `0x5f`. It reads `0x0B` with Realtek's config unmodified. This was probed with Realtek's unmodified config but not measured under load.
-- The entry `0x00d9` is new. The kernel skips it; it goes to the chip, and its meaning is not documented. Realtek's patch with the vendor config (without it) behaved like the one with Realtek's config in a paired run of 8, with no significant difference **[M]**.
+- The entry `0x00d9` is new. The kernel skips it; it goes to the chip, and its meaning is not documented. In 8 interleaved pairs, Realtek's patch with the vendor config (no `0x00d9`) and with Realtek's config edited to `0x5f` showed no significant difference **[M]**.
 - **Unknown [G]:** whether Realtek left the bit clear on purpose (a different board, a chip that does not need it) or by mistake. This is the question for Realtek in [upstream.md](upstream.md).
 
 Our change: kernel patch `0012` sets the bit in btrtl's own copy of the config (the last `0x000c` entry, as btrtl's own parser reads it) when the UART node has `uart-has-rtscts`, and logs one line when it does, so the file stays as Realtek published it. It changes nothing when the entry is missing or shorter than 13 bytes. One caveat for a submission: `uart-has-rtscts` says only that the host UART has the lines, so on a board where the chip's RTS is not wired to the host's CTS and the config's bit is clear on purpose, the patch would turn on a flow control that stalls the download. For this board the wiring is known (the vendor config sets the bit). Test status on the panel: not yet tested (PR #417).
@@ -65,9 +65,9 @@ Development panel, one access point, RAM only (the two files in the tmpfs `/lib/
 - download: `wget` and ping without an explicit scan;
 - quiet: nothing.
 
-Counters: Wi-Fi rate from `wlan0` `rx_bytes`, UART interrupts (IRQ 24) and received bytes from `/proc/tty/driver/serial`, overruns, beacon loss, kernel log lines per window. Pairs were interleaved and the order swapped in every other pair; numbers are compared only within one session, because the Wi-Fi conditions differed between nights.
+Counters: Wi-Fi rate from `wlan0` `rx_bytes`, UART interrupts (IRQ 24, `/proc/interrupts` in session 2) and received bytes from `/proc/tty/driver/serial`, overruns, beacon loss, kernel log lines per window. Pairs were interleaved and the order swapped in every other pair; numbers are compared only within one session, because the Wi-Fi conditions differed between nights.
 
-Variants: A = vendor patch and config; B = Realtek's patch with Realtek's config changed to `0x5f` (the same file that patch `0012` now produces in memory); C = Realtek's patch with the vendor config.
+Variants: A = vendor patch and config; B = Realtek's patch with Realtek's config changed to `0x5f` (the file patch `0012` is meant to produce in memory); C = Realtek's patch with the vendor config.
 
 ### Session 1, 2026-12-14: Realtek's files unmodified (flow control off), against the vendor pair
 
@@ -106,7 +106,7 @@ Medians **[M]**; "B better / worse" counts pairs.
 | UART overruns, frame or parity errors, beacon loss | 0 | 0 | equal |
 | `Out-of-order` lines in the paired windows | 0 | 1 | |
 
-C against B (8 pairs): no difference reaches significance (Wi-Fi in scan + download 36.8 and 37.1 Mbit/s, p = 0.07; LE devices 28 and 30). The entry `0x00d9` therefore has no measurable effect, and C does not remove the differences between B and A.
+C against B (8 pairs): no difference reaches significance (Wi-Fi in scan + download 36.8 and 37.1 Mbit/s, p = 0.07; LE devices 28 and 30). So no effect of the entry `0x00d9` was seen in these 8 pairs, and C does not remove the differences between B and A.
 
 ### What is better, what is worse
 
@@ -122,7 +122,7 @@ Worse **[M]**, no more than a description of the numbers:
 
 ### Not explained
 
-1. **Ping loss in the soak.** On B (2 h 7 min, 62 cycles, 248 windows, no rebind) 4 of the 124 windows with ping lost packets (24 %, 6 %, 3 % and 22 %), at -53 dBm and with no beacon loss. None of the 32 A, 32 B and 32 C/B windows with ping in the pairs lost any. There was no soak with the vendor pair, so whether the loss belongs to Realtek's patch, to flow control, or to the radio environment is not known **[M]**. A vendor soak is planned.
+1. **Ping loss in the soak.** On B (2 h 7 min, 62 cycles, 248 windows, no rebind) 4 of the 124 windows with ping lost packets (24 %, 6 %, 3 % and 22 %), at -53 dBm and with no beacon loss. None of the 32 A, 32 B and 32 C/B windows with ping in the pairs lost any. There was no soak with the vendor pair, so whether the loss belongs to Realtek's patch, to flow control, or to the radio environment is not known **[M]**. No soak with the vendor pair has been run yet.
 2. **`Out-of-order packet arrived (6 != 7)`.** `hci_h5` logs this when a reliable packet carries the previous sequence number; it drops the packet and acknowledges again, so the chip retransmitted and no data is lost **[S]**. All four lines seen with Realtek's patch read `(6 != 7)` (B: 2 in 3 h, C: 2 in 20 min); the vendor pair logged `(0 != 1)` and `(1 != 2)` in about 1.9 h before the test and 15 lines in 10 h before the first session. The counts are too small to rank the patches, and the reason for the repeated `(6 != 7)` is unknown **[M]**.
 3. **Wi-Fi during scans.** The RTL8723DS shares its antenna between Wi-Fi and Bluetooth. Candidate causes, none of them tested **[G]**: more airtime spent receiving advertisements (1.6 to 1.7 times the UART RX bytes), a different coexistence arbitration in the chip, proxy traffic of the agent over the same Wi-Fi (`tx_bytes` was not recorded), and signal strength (the sampled signal in the first session was weaker for Realtek's runs, -61.5 against -55 dBm, and may itself depend on Bluetooth activity).
 4. One Realtek run in the first session had 67 UART IRQ/s at only 290 RX bytes/s and a ping maximum of 0.76 s, with no error logged **[M]**; it was not reproduced.

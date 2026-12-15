@@ -38,7 +38,7 @@ curl -fsSL -o ~/src/firmware/rtw88/rtw8723d_fw.bin \
   'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8723d_fw.bin?h=20251111'
 ```
 
-Bluetooth firmware for the RTL8723DS (Realtek's pair from linux-firmware commit `80ed7577`, with the licence text; one byte of the config is changed, see [Bluetooth firmware](wallview-os.md#bluetooth-firmware)):
+Bluetooth firmware for the RTL8723DS (Realtek's pair from linux-firmware commit `80ed7577`, with the licence text, unmodified, see [Bluetooth firmware](wallview-os.md#bluetooth-firmware)):
 
 ```
 tools/fetch-bluetooth-firmware.sh
