@@ -8,6 +8,25 @@ pub enum Surface {
     Frame(Kind),
 }
 
+pub const SWITCH_FILE: &str = "/data/wallview/control-centre";
+
+pub fn enabled(contents: Option<&str>) -> bool {
+    contents.is_some_and(|text| text.trim() == "on")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Plan {
+    pub surface: Surface,
+    pub control_centre: bool,
+}
+
+pub fn plan(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool, offered: bool) -> Plan {
+    Plan {
+        surface: surface(screen, situation, time, dark_room),
+        control_centre: offered && matches!(screen, Screen::Dashboard | Screen::Offline),
+    }
+}
+
 pub fn surface(screen: Screen, situation: &Situation, time: Option<LocalTime>, dark_room: bool) -> Surface {
     match screen {
         Screen::Screensaver if time.is_some() => Surface::Frame(Kind::Clock { night: dark_room }),
@@ -126,6 +145,40 @@ mod tests {
         let situation = Situation::default();
         for (screen, expected) in table {
             assert_eq!(surface(screen, &situation, time(), false), expected, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_word_on_enables_the_control_centre() {
+        assert!(enabled(Some("on")));
+        assert!(enabled(Some("on\n")));
+        assert!(enabled(Some(" on \n")));
+        for contents in [None, Some(""), Some("off"), Some("off\n"), Some("ON"), Some("On"), Some("onn"), Some("yes"), Some("1"), Some("on off")] {
+            assert!(!enabled(contents), "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn switched_off_every_screen_has_exactly_the_old_surface_and_no_control_centre() {
+        for screen in EVERY_SCREEN {
+            for situation in [Situation::default(), Situation { signed_out_help: true, ..Situation::default() }] {
+                for time in [time(), None] {
+                    for dark_room in [false, true] {
+                        let expected = surface(screen, &situation, time, dark_room);
+                        assert_eq!(plan(screen, &situation, time, dark_room, false), Plan { surface: expected, control_centre: false });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switched_on_only_the_dashboard_and_offline_get_the_control_centre_and_no_surface_changes() {
+        let situation = Situation::default();
+        for screen in EVERY_SCREEN {
+            let planned = plan(screen, &situation, time(), false, true);
+            assert_eq!(planned.surface, surface(screen, &situation, time(), false), "{screen:?}");
+            assert_eq!(planned.control_centre, matches!(screen, Screen::Dashboard | Screen::Offline), "{screen:?}");
         }
     }
 

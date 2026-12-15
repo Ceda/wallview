@@ -39,6 +39,7 @@ pub struct Options {
     pub socket: PathBuf,
     pub heartbeat: PathBuf,
     pub language: Language,
+    pub control_centre: bool,
 }
 
 fn log(message: impl std::fmt::Display) {

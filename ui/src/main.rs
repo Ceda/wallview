@@ -118,7 +118,8 @@ fn optional_uid(uid: &str) -> Result<Option<u32>, String> {
 #[cfg(target_os = "linux")]
 fn run(fonts: &str, socket: &str, heartbeat: &str, code: &str) -> Result<(), String> {
     let language = chosen_language(code);
-    service::run(service::Options { fonts: fonts.into(), socket: socket.into(), heartbeat: heartbeat.into(), language })
+    let control_centre = plan::enabled(std::fs::read_to_string(plan::SWITCH_FILE).ok().as_deref());
+    service::run(service::Options { fonts: fonts.into(), socket: socket.into(), heartbeat: heartbeat.into(), language, control_centre })
 }
 
 #[cfg(target_os = "linux")]
