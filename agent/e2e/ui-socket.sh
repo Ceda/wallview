@@ -27,6 +27,7 @@ cp /etc/group '$WORK/group'
 echo 'wallview-ui:x:64990:' >> '$WORK/group'
 mount --bind '$WORK/group' /etc/group
 mkdir -p /data/wallview /run/wallview
+'$PYTHON' '$HERE/ui_socket.py' locked '$AGENT'
 touch /run/wallview/storage-ready
 '$AGENT' > '$WORK/agent.log' 2>&1 &
 agent=\$!

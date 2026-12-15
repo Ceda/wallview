@@ -5,16 +5,22 @@
 ## Adding the panel
 
 0. Wi-Fi with [Improv](https://www.improv-wifi.com/) over Bluetooth LE: without a configured network the agent starts the Improv service right away (with a network that gives no address within 120 s, then too). Home Assistant (Improv BLE integration, also through ESPHome Bluetooth proxies) or the Improv web page shows "WallView xxxx"; entering the Wi-Fi password is the only step. The panel writes `/data/wallview/wpa_supplicant.conf` (SSID in hex, PSK as PBKDF2 hash), restarts the network and answers with its address. "Identify" blinks the backlight three times. The service stops 30 s after a successful connection.
-1. The panel announces itself over mDNS as `_esphomelib._tcp` (`wallview-xxxxxx`), advertising `api_encryption_supported` and `api_provisioning=zero-psk` while it has no encryption key.
+1. The panel announces itself over mDNS as `_esphomelib._tcp` (`wallview-xxxxxx`), advertising `api_encryption_supported` and `api_provisioning=zero-psk` while its pairing state is `unprovisioned`.
 2. Home Assistant shows it as a discovered ESPHome device. "Add" is the only step.
-3. Home Assistant first connects without encryption (the panel accepts that only while it has no key), reads the device info and creates the entry. On its next connection it may request logs, then requests device information and an entity list together. It sees `api_encryption_provisionable`, opens a second connection with the well-known all-zero Noise key, generates a key and sends it base64-encoded (`NoiseEncryptionSetKeyRequest`). The panel stores it in `/data/wallview/api.key`; from then on it accepts only that key, answers unencrypted clients with the ESPHome reject frame (`0x01`, "Bad indicator byte") and advertises `api_encryption`.
+3. Home Assistant first connects without encryption (the panel accepts that only while unprovisioned), reads the device info and creates the entry. On its next connection it may request logs, then requests device information and an entity list together. It sees `api_encryption_provisionable`, opens a second connection with the well-known all-zero Noise key, generates a key and sends it base64-encoded (`NoiseEncryptionSetKeyRequest`). The panel stores it in `/data/wallview/api.key`; from then on it accepts only that key, answers unencrypted clients with the ESPHome reject frame (`0x01`, "Bad indicator byte") and advertises `api_encryption`.
 4. With the WallView integration installed (see [Kiosk login](#kiosk-login)), Home Assistant also shows "Kiosk sign-in for WallView xxxx" as discovered; "Submit" signs in the kiosk. This adds no second device: the panel is only a device of the ESPHome integration.
 
 Dashboard URL: as long as `/data/wallview/url` does not exist, the agent looks for Home Assistant over mDNS (`_home-assistant._tcp`, 10 s, again every minute) and writes its `internal_url`, or `http://<IPv4>:<port>` when that is empty; the kiosk then restarts with it. The rootfs has no mDNS name resolution, so `homeassistant.local` (the fallback default) does not resolve on the panel. Tested with Home Assistant 2026.11.3 in the build VM.
 
 Setup connections handle Hello, device identity and versions, keepalive and disconnect. An early log request is ignored. The list ends immediately with no entities or services. Bluetooth and voice capabilities appear on the encrypted reconnect. Only the bootstrap Noise connection can set the initial key. To receive entities, subscribe or issue commands, Home Assistant reconnects with the stored key. Other requests during setup close that connection. A client with the stored key can rotate or clear it. An all-zero key in the key file is invalid.
 
-To hand the panel to another Home Assistant, delete `/data/wallview/api.key` and restart the agent.
+The agent reports `home_assistant.pairing` on the native UI socket. The existing `api_key` field is true only for `paired`.
+
+- `paired` means the panel loaded a valid, nonzero 32-byte key. Home Assistant keeps using its existing key.
+- `unprovisioned` means the key is absent from a writable settings directory on the ready, persistent `/data` mount. This is the setup flow above.
+- `locked` keeps the ESPHome listener and its mDNS advertisement off. The UI socket remains available. The agent waits for storage at startup. An unreadable or damaged key stays locked until recovery. See [Recover ESPHome pairing](recovery.md#recover-esphome-pairing).
+
+To move the panel to another Home Assistant, remove the ESPHome device while connected and remove its WallView entry in the original Home Assistant. See [Automatic WallView integration](#automatic-wallview-integration-recommended).
 
 The panel identifies itself honestly: manufacturer "WallView", model "Sonoff NSPanel Pro", project "WallView.WallView OS" with the agent version, platform `HOST`. ESPHome firmware updates do not apply to it; WallView OS updates are offered and installed through the `update` entity "WallView OS" of the same API ([OTA](ota.md#agent-and-home-assistant)).
 
