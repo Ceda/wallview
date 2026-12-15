@@ -61,7 +61,7 @@ def swipe_outcomes(swipes, replay, sheet):
         later = [start for start in starts[number + 1:] if start]
         end = later[0] if later else float("inf")
         notes = [(ns, rest) for ns, event, rest in sheet if event == "note" and begin <= ns < end]
-        names = [rest[0] for _, rest in notes]
+        names = [rest[0].split("(")[0] for _, rest in notes]
         touched = any(begin <= ns < end and event == "touch-down" for ns, event, _ in sheet)
         pulled = "pull-started" in names
         wanted = NOTE_FOR.get(swipe["expect"])

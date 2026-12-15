@@ -239,6 +239,9 @@ impl Client {
             let surface = compositor.create_surface(&handle, ());
             let viewport = viewporter.get_viewport(&surface, &handle, ());
             let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
+            let none = compositor.create_region(&handle, ());
+            surface.set_input_region(Some(&none));
+            none.destroy();
             Layer { surface, viewport, subsurface }
         };
         let scrim = layer();

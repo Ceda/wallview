@@ -2,7 +2,7 @@ import random
 import sys
 
 STEP_MS = 8.0
-BLOCKS = ("edge50", "edgemiss", "pulls100", "flicks", "catches", "closes", "sliders", "rests", "two", "scroll")
+BLOCKS = ("edge50", "edgemiss", "pulls100", "flicks", "catches", "closes", "sliders", "rests", "two", "scroll", "holds")
 
 
 class Trace:
@@ -108,6 +108,9 @@ def build(block, seed):
             trace.wait(800)
         trace.swipe("sideways", "none", 4, 0, 100, 4, 300, 6, 200)
         trace.wait(600)
+    elif block == "holds":
+        for _ in range(4):
+            pull_and_close(trace, 3, open_ms=12000)
     elif block == "two":
         trace.note("swipe 1 two-fingers y0=4 expect=none")
         trace.swipes = 1
