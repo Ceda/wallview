@@ -308,10 +308,14 @@ ok "s2 stops while sector 64 holds a header"
 original=$stage
 stage=$work/zero-test
 cat > "$stage" <<EOF
+od() {
+	if [ "\$3" = -tx1 ] && [ "\$(cat "$work/fault")" = od ]; then return 1; fi
+	"$work/bin/od" "\$@"
+}
 dd() {
 	case " \$* " in
-	*" of=$loop "*) echo write >> "$work/writes" ;;
-	*" if=$loop "*" skip=64 count=1 "* | *" if=$loop "*" skip=5882879 count=1 "*)
+	*" of=$loop "*) echo write >> "$work/writes"; return 1 ;;
+	*" if=$loop "*" skip=\$(cat "$work/target") count=1 "*)
 		case \$(cat "$work/fault") in
 		unreadable) return 1 ;;
 		truncated) "$work/bin/dd" if=/dev/zero "\$2" bs=511 count=1; return ;;
@@ -332,20 +336,31 @@ cmp() {
 }
 EOF
 cat "$original" >> "$stage"
-for fault in fail short compare unreadable truncated; do
+marker WTRY
+for fault in od fail short compare unreadable truncated; do
 	echo "$fault" > "$work/fault"
 	for command in "s2 $B $I $T" "copy2 $B"; do
+		case $command in
+		s2*) echo 64 > "$work/target" ;;
+		*) echo 5882879 > "$work/target" ;;
+		esac
 		wr_stop $command
+		[ ! -e "$work/writes" ] || fail "$command wrote after $fault"
 		case $fault in
+		od)
+			case $command in
+			s2*) expect_stop 'sector 64 is other-valid' ;;
+			*) expect_stop 'the marker is WTRY' ;;
+			esac ;;
 		fail) expect_stop 'cannot create zero sector' ;;
 		short) expect_stop 'wrong zero comparison length' ;;
 		compare) expect_stop 'zero comparison failed' ;;
 		unreadable) expect_stop 'direct read of 1 sectors' ;;
 		truncated) expect_stop 'short direct read of 1 sectors' ;;
 		esac
-		[ ! -e "$work/writes" ] || fail "$command wrote after $fault"
 	done
 done
+zero 5882879 1
 stage=$original
 rm -f "$work/no-reboot"
 ok "failed and short reads, bad zero references and comparison errors stop header and marker checks before any write"
