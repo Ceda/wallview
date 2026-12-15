@@ -741,7 +741,7 @@ class Exc19Account:
         entered = chip.exc_entries != self.entries and chip.fetch_model
         if self.inside:
             out = [o + a - b for o, a, b in zip(out, counted(chip), self.snapshot)]
-            if entered:
+            if entered and self.top() != IRQ3_EXCEPTION:
                 out[self.VECTORS] -= 1
         if entered and self.top() == IRQ3_EXCEPTION and not self.inside:
             out[self.VECTORS] += 1

@@ -1253,6 +1253,12 @@ class Exc19Grant(unittest.TestCase):
         ours["log"]["handlers"][1]["end"] += 30
         self.assertTrue(self.grant(ours, vendor)["granted"])
 
+    def test_an_invocation_of_the_vendor_without_a_partner_refuses_the_grant(self):
+        ours, vendor = self.pair()
+        vendor["log"]["handlers"].append(handler(19, 2, 500, 560))
+        grant = self.grant(ours, vendor)
+        self.assertEqual((grant["granted"], grant["times"]["unpaired"]), (False, ["(19, 2, 1)"]))
+
     def test_the_switch_turns_the_grant_off(self):
         from unittest import mock
         grant = self.grant(*self.pair())
@@ -1391,6 +1397,24 @@ class Exc19Counting(unittest.TestCase):
         counts = dict(zip(accept.COUNT_KEYS, account.counts()))
         self.assertEqual((counts["fetches"], counts["vectors"]), (6, 1))
         self.assertEqual(sum(counts.values()), 7)
+
+    def test_the_vector_of_an_entry_into_exception_19_from_exception_19_is_its_own(self):
+        chip = self.Chip()
+        account = accept.Exc19Account(chip)
+        chip.enter(accept.IRQ3_EXCEPTION)
+        chip.fetch(vectors=1)
+        account.on_event("exception", 0, None)
+        account.before_instruction()
+        chip.leave()
+        chip.enter(accept.IRQ3_EXCEPTION)
+        chip.fetch(vectors=1)
+        account.on_event("exception", 0, None)
+        account.before_instruction()
+        chip.fetch(fetches=1)
+        chip.leave()
+        account.before_instruction()
+        counts = dict(zip(accept.COUNT_KEYS, account.counts()))
+        self.assertEqual((counts["vectors"], counts["fetches"]), (2, 1))
 
     def test_the_total_carries_what_ran_inside_the_handler(self):
         chip = self.Chip()

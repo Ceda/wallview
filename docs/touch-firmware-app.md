@@ -1013,7 +1013,8 @@ of the frames check, one switch each at the top of `accept.py`:
     it is negative when the vendor is ahead. A timer tick that comes after one more conversion of ours is then not read
     as more work. The credit holds only if every exception 19 entry up to k_o and the next one, k_o + 1, pass strictly,
     the mark is before the last common sleep in both runs, no conversion missed its replay, neither run has a lost
-    wake-up and exception 19 occurs as often as the vendor's. Every credit is listed in the report (`credits`: the mark,
+    wake-up and exception 19 occurs as often as the vendor's. There is no credit when either run had no conversion
+    before the mark (k_o or k_v is 0): the credit used to be the whole start-up cost then. Every credit is listed in the report (`credits`: the mark,
     k_o, k_v, the credit, the strict and the credited excess);
   - inside every handler, from its entry to every conversion start, reload write, INT edge, I²C data write and its
     return, against the vendor's handler of the same source event (`handler_slope_rows`). The cost of a handler leaves
@@ -1106,13 +1107,19 @@ of the frames check, one switch each at the top of `accept.py`:
   - the exception 4 gates hold: cap in flash and ROM code, latency from WFI, and blocked cycles and longest blocked
     stretch not above the vendor's, frame by frame.
 
-  If all four hold, what ran inside exception 19 (instructions, fetch counts, marks, ROM frames, reload counts) is
-  taken from both runs before the ticks are paired and every counter is judged (`strip_exc19`; the counting is done
-  while the simulator runs, `Exc19Account`), and the exception 19 returns and handler-local slopes are exempt. If one
+  If all four hold, what ran inside exception 19 (the fetch counts at every mark and at every reload, the marks, the
+  flash instructions of the ROM frames' handler class) is taken from both runs before the ticks are paired and every
+  counter, the work-paired credit included, is judged on what is left (`strip_exc19`; the counting is done while the
+  simulator runs, `Exc19Account`). The words fetched for the first instruction after the return, and the vector of
+  the entry, count with exception 19, in both runs alike. The returns of exception 19 and its handler-local slopes are
+  exempt. If one
   condition fails nothing is exempt and the old strict counters decide, so the run fails as before. The exemption does
   not cover any other exception, the unmatched causes of the return split (a chain only of the vendor stays a failure
   even when granted) or the ROM thread classes outside the loops (`main_scan`, the instruction wait), which the sweep
-  scripts judge. The grant also needs "no wake-up lost in any run or phase of the host sweep": the sweep scripts judge
+  scripts judge. The ROM region items and the wait-region items still count everything that exception 19 ran, so
+  they stay strict. The grant is decided in the frames check (on the tick-paired vendor run, with the flash fetch
+  wait states) and in the wait-state check (`wait_scenario`, on its own, without the tick pairing); both write it as
+  `exc19_grant`, the first also for the early arm (`early_exc19_grant`), and each check uses its own verdict. The grant also needs "no wake-up lost in any run or phase of the host sweep": the sweep scripts judge
   it, `accept.py` sees one phase per run. Blocked cycles are judged at the run's own phase; whether the sum over the
   host phase sweep may take their place is a question for Jakub (not decided), and until it is answered the
   grant is refused in the three runs whose IRQ4 blocked cycles are longer at one phase.
