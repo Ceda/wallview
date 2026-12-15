@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 
 from aioesphomeapi import APIClient, UpdateCommand
 
@@ -108,11 +109,15 @@ def write_pending(slot="B", boot="00000000", identifier="00000000000000aa"):
         file.write(f"kind=install\nversion=2026.12.1\nfrom=2026.12.0\nslot={slot}\nid={identifier}\nboot={boot}\n")
 
 
-def ui_update():
+def ui_state():
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
         client.connect("/run/wallview/ui.sock")
-        return json.loads(client.makefile("rb").readline())["update"]
+        return json.loads(client.makefile("rb").readline())
+
+
+def ui_update():
+    return ui_state()["update"]
 
 
 def clear_logs():
@@ -393,6 +398,67 @@ async def recover_retirement(panel, check):
         await panel.stop()
 
 
+async def restart_guards(panel, check):
+    set_status()
+    set_running("2026.12.0")
+    clear_logs()
+    operation = os.path.join(STATE, "operation")
+    with open(operation, "w") as file:
+        file.write("installing")
+    await panel.start()
+    restart = panel.entities["Restart"].key
+    panel.client.button_command(restart)
+    await panel.wait(lambda: ui_state().get("operation_refusal") or "reboot" in read(CALLS), 4)
+    reason = ui_state().get("operation_refusal")
+    sensor = panel.entities.get("Operation refusal")
+    check("manual restart refuses live RAUC without a pending file", "reboot" not in read(CALLS) and reason and "RAUC" in reason)
+    check("Home Assistant and the UI receive the same refusal", sensor and await panel.wait(lambda: panel.text(sensor.key) == reason, 4))
+    os.remove(operation)
+    await asyncio.sleep(0.5)
+    check("a refused restart is never queued", "reboot" not in read(CALLS))
+    clear_logs()
+    with open(operation, "w") as file:
+        file.write("unavailable")
+    panel.client.button_command(restart)
+    check("an unreadable operation blocks a restart", await panel.wait(lambda: "system bus" in (ui_state().get("operation_refusal") or ""), 4))
+    os.remove(operation)
+    trial = "/data/wallview/network-pending"
+    with open(trial, "w") as file:
+        file.write(f"{boot_id()} {int(time.clock_gettime(time.CLOCK_BOOTTIME))}\n")
+    panel.client.button_command(PREVIOUS_VERSION)
+    check("a network trial blocks a slot switch", await panel.wait(lambda: "network trial" in (ui_state().get("operation_refusal") or ""), 4)
+          and "wallview-ab" not in read(CALLS))
+    os.remove(trial)
+    os.mkdir(trial)
+    panel.client.button_command(restart)
+    check("an unreadable trial gives a recovery route", await panel.wait(lambda: "network-pending" in (ui_state().get("operation_refusal") or ""), 4))
+    os.rmdir(trial)
+    with open(trial, "w") as file:
+        file.write("00000000 0\n")
+    marker = "/data/wallview/radio-flash"
+    with open(marker, "w") as file:
+        file.write("interrupted")
+    panel.client.button_command(restart)
+    check("an interrupted radio write blocks restart", await panel.wait(lambda: "Radio status" in (ui_state().get("operation_refusal") or ""), 4))
+    os.remove(marker)
+    supervisor = "/run/wallview/no-reboot"
+    with open(supervisor, "w") as file:
+        file.write(str(int(time.clock_gettime(time.CLOCK_BOOTTIME)) + 60))
+    panel.client.button_command(restart)
+    check("maintenance holds block manual restart", await panel.wait(lambda: "maintenance" in (ui_state().get("operation_refusal") or ""), 4)
+          and "reboot" not in read(CALLS))
+    os.remove(supervisor)
+    panel.client.button_command(restart)
+    check("a fresh restart succeeds when idle", await panel.wait(lambda: "reboot" in read(CALLS), 4))
+    check("a previous boot cannot strand a network trial", not os.path.exists(trial))
+    panel.client.button_command(PREVIOUS_VERSION)
+    check("an accepted restart blocks a later slot switch", await panel.wait(lambda: "restart" in (ui_state().get("operation_refusal") or ""), 4)
+          and "wallview-ab" not in read(CALLS))
+    await panel.stop()
+    if os.path.exists(PENDING):
+        os.remove(PENDING)
+
+
 async def main():
     results = []
 
@@ -400,6 +466,7 @@ async def main():
         results.append((name, bool(passed)))
 
     panel = Panel()
+    await restart_guards(panel, check)
     await recover_records(panel, check)
     set_running("2026.12.0")
     set_status()
@@ -508,6 +575,9 @@ async def main():
         phase, detail = await panel.last_update("unknown")
         check(f"RAUC {probe} defers the old {old} slot", phase == "unknown" and read(RESULT) == before and not os.path.exists(HOLD) and os.path.exists(PENDING))
         check(f"RAUC {probe} holds supervisor restarts", await panel.wait(lambda: "wallview-boot hold 900" in read(CALLS)))
+        panel.client.button_command(panel.entities["Restart"].key)
+        check("a pending install blocks manual restart", await panel.wait(lambda: "OS change" in (ui_state().get("operation_refusal") or ""), 4)
+              and "reboot" not in read(CALLS))
         if old == "good":
             set_status(primary="B", b=("trial", "none", "2026.12.1"))
             os.remove(operation)

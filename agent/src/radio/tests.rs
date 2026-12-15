@@ -10,7 +10,7 @@ use super::images::{Firmware, Image};
 use super::simulator::{Chip, Flash, GUARD_LINE, RCP_VERSION, ROUTER_GUARD_LINE};
 use super::ezsp::{self, EchoReport, FlowControl, Info};
 use super::link::Link;
-use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, stored_mode, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, RebootHold, Service, State, FLASHING};
+use super::{border_router_flow, flashing, flow_choice, guard_upload, resolve_flow, stored_mode, FlowGuard, CTS_LOST, probe_after_hand_flash, BridgeKind, FlowChoice, Mode, Radio, Service, State};
 use crate::update::Update;
 
 fn payload(firmware: Firmware) -> Payload {
@@ -533,37 +533,26 @@ fn a_closed_thread_gate_turns_an_unfinished_rcp_flash_into_no_job_and_never_stor
 
 #[test]
 fn a_flash_and_an_os_update_never_run_together() {
-    let update = Update::load();
-    update.set_changing(true);
-    let refusal = RebootHold::take(&update).err().unwrap_or_default();
-    assert!(refusal.contains("WallView OS update"), "{refusal}");
-    assert!(!flashing());
-    let mut bridge = radio(Mode::ZigbeeCoordinator, &[]);
-    bridge.update = update.clone();
+    use crate::operation::Kind;
+    let bridge = radio(Mode::ZigbeeCoordinator, &[]);
+    let update = &bridge.update;
+    let owner = update.operations.reserve(Kind::Install).unwrap();
     let mut hold = None;
     assert!(!guard_upload(&bridge, &[UploadEvent::Began], &mut hold, &super::Gate::default()));
     assert!(hold.is_none());
     assert!(!flashing());
-    update.set_changing(false);
-    FLASHING.store(true, Ordering::SeqCst);
+    drop(owner);
+    let mut state = bridge.state();
+    bridge.admit(&mut state, super::Job::Update);
+    drop(state);
     update.install();
-    let outcome = update.result();
-    FLASHING.store(false, Ordering::SeqCst);
-    assert!(outcome.as_ref().is_some_and(|outcome| outcome.reason.contains("radio is being flashed")), "{:?}", outcome.map(|outcome| outcome.reason));
-    assert!(!update.changing_os());
-    assert!(super::begin_restart());
-    let refusal = RebootHold::take(&update).err().unwrap_or_default();
-    assert!(refusal.contains("restarting"), "{refusal}");
-    assert!(!flashing());
-    super::restart_issued(false);
-    assert!(super::begin_restart());
-    super::restart_issued(true);
-    let refusal = RebootHold::take(&update).err().unwrap_or_default();
-    assert!(refusal.contains("restarting"), "{refusal}");
-    super::RESTARTING.store(false, Ordering::SeqCst);
-    FLASHING.store(true, Ordering::SeqCst);
-    assert!(!super::begin_restart());
-    FLASHING.store(false, Ordering::SeqCst);
+    assert!(update.operations.refusal().unwrap().contains("radio"));
+    assert!(update.operations.reserve(Kind::Restart).is_err());
+    let job = bridge.take_job().unwrap();
+    assert!(update.operations.reserve(Kind::Previous).is_err());
+    drop(job);
+    update.operations.reserve(Kind::Restart).unwrap().restarting();
+    assert!(update.operations.reserve(Kind::Radio).is_err());
 }
 
 #[test]

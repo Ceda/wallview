@@ -124,25 +124,12 @@ impl Mode {
 
 static FLASHING: AtomicBool = AtomicBool::new(false);
 
-static RESTARTING: AtomicBool = AtomicBool::new(false);
-
-pub fn flashing() -> bool {
+fn flashing() -> bool {
     FLASHING.load(Ordering::SeqCst)
 }
 
-pub fn begin_restart() -> bool {
-    RESTARTING.store(true, Ordering::SeqCst);
-    if flashing() {
-        RESTARTING.store(false, Ordering::SeqCst);
-        return false;
-    }
-    true
-}
-
-pub fn restart_issued(succeeded: bool) {
-    if !succeeded {
-        RESTARTING.store(false, Ordering::SeqCst);
-    }
+pub(crate) fn flash_pending() -> Result<bool, &'static str> {
+    std::path::Path::new(FLASH_FILE).try_exists().map_err(|_| "Cannot verify the radio flash record. Check Radio status.")
 }
 
 fn uptime_seconds() -> Option<u64> {
@@ -151,7 +138,7 @@ fn uptime_seconds() -> Option<u64> {
     Some(seconds as u64)
 }
 
-fn reboots_held() -> bool {
+pub(crate) fn reboots_held() -> bool {
     held_until(|| fs::read_to_string(NO_REBOOT_FILE).ok(), uptime_seconds(), HOLD_REREAD)
 }
 
@@ -172,6 +159,7 @@ fn held_until(read: impl Fn() -> Option<String>, now: Option<u64>, reread: Durat
 }
 
 struct RebootHold {
+    _upload: Option<crate::operation::Reservation>,
     held: bool,
     deadline: Option<String>,
     taken: Instant,
@@ -179,15 +167,9 @@ struct RebootHold {
 }
 
 impl RebootHold {
-    fn take(update: &Update) -> Result<RebootHold, String> {
+    fn take(upload: Option<crate::operation::Reservation>) -> Result<RebootHold, String> {
         FLASHING.store(true, Ordering::SeqCst);
-        let mut hold = RebootHold { held: false, deadline: None, taken: Instant::now(), renewed: Instant::now() };
-        if RESTARTING.load(Ordering::SeqCst) {
-            return Err("The panel is restarting: apply the radio mode when it is back.".into());
-        }
-        if update.changing_os() {
-            return Err("A WallView OS update is running: apply the radio mode when it has finished.".into());
-        }
+        let mut hold = RebootHold { _upload: upload, held: false, deadline: None, taken: Instant::now(), renewed: Instant::now() };
         if reboots_held() {
             return Err("Restarts are held for a slot write: apply the radio mode when it has finished.".into());
         }
@@ -270,6 +252,7 @@ enum Job {
 struct State {
     pending: Option<(Mode, Instant)>,
     job: Option<Job>,
+    reservation: Option<crate::operation::Reservation>,
     busy: bool,
     running: Option<Running>,
     step: String,
@@ -469,9 +452,20 @@ impl Radio {
         self.changed();
     }
 
+    fn admit(&self, state: &mut State, job: Job) {
+        match self.update.operations.reserve(crate::operation::Kind::Radio) {
+            Ok(reservation) => {
+                state.reservation = Some(reservation);
+                state.job = Some(job);
+            }
+            Err(reason) => state.last_error = reason.into(),
+        }
+    }
+
     pub fn apply(&self) {
         let mut state = self.state();
         if state.busy || state.job.is_some() || state.reprobe {
+            self.update.operations.refuse("The radio is busy. Check Radio status.");
             return;
         }
         let target = state.pending.map(|(mode, _)| mode).or(state.marker).unwrap_or_else(|| self.mode());
@@ -488,7 +482,7 @@ impl Radio {
             if self.client_connected() {
                 state.last_error = HOST_CONNECTED.into();
             } else {
-                state.job = Some(Job::Resume(firmware, target));
+                self.admit(&mut state, Job::Resume(firmware, target));
             }
             drop(state);
             self.changed();
@@ -505,7 +499,7 @@ impl Radio {
         } else if self.client_connected() {
             state.last_error = HOST_CONNECTED.into();
         } else {
-            state.job = Some(Job::Switch(target));
+            self.admit(&mut state, Job::Switch(target));
         }
         self.changed();
     }
@@ -518,13 +512,17 @@ impl Radio {
 
     pub fn install_update(&self) {
         let mut state = self.state();
-        if state.busy || state.job.is_some() || state.reprobe || self.update_image(&state).is_none() {
+        if state.busy || state.job.is_some() || state.reprobe {
+            self.update.operations.refuse("The radio is busy. Check Radio status.");
+            return;
+        }
+        if self.update_image(&state).is_none() {
             return;
         }
         if self.client_connected() {
             state.last_error = HOST_CONNECTED.into();
         } else {
-            state.job = Some(Job::Update);
+            self.admit(&mut state, Job::Update);
         }
         self.changed();
     }
@@ -824,6 +822,7 @@ impl Radio {
     fn keep_bridge(&self, kind: BridgeKind, host_connected: bool) -> bool {
         let mut state = self.state();
         if host_connected && state.job.take().is_some() {
+            state.reservation = None;
             state.last_error = HOST_CONNECTED.into();
             self.changed();
         }
@@ -990,6 +989,7 @@ impl Radio {
         if let Running::Bootloader(_) = running {
             let image = self.images.iter().find(|image| image.firmware.id() == firmware_id).cloned();
             crate::log_notice!("radio: an interrupted flash left the radio in its bootloader, installing again");
+            let Ok(_reservation) = self.update.operations.reserve(crate::operation::Kind::Radio) else { return };
             self.run_job(|radio| match image {
                 Some(image) => radio.flash(&mut serial, mode, &image, &running),
                 None => Err(format!("the image for the interrupted flash ({firmware_id}) is missing")),
@@ -1091,7 +1091,7 @@ impl Radio {
     }
 
     fn flash(&self, serial: &mut Serial, mode: Mode, image: &Image, running: &Running) -> Result<(), String> {
-        let mut hold = RebootHold::take(&self.update)?;
+        let mut hold = RebootHold::take(None)?;
         let target = Radio::payload(image)?;
         let fallback = running
             .firmware()
@@ -1146,11 +1146,12 @@ impl Radio {
         result
     }
 
-    fn take_job(&self) -> Option<Job> {
+    fn take_job(&self) -> Option<(Job, crate::operation::Reservation)> {
         let mut state = self.state();
-        let job = state.job.take();
-        state.busy |= job.is_some();
-        job
+        let job = state.job.take()?;
+        let reservation = state.reservation.take()?;
+        state.busy = true;
+        Some((job, reservation))
     }
 }
 
@@ -1159,7 +1160,7 @@ pub fn run(radio: Radio, node_name: String, friendly_name: String, serial_number
     let mut retry = RETRY_FIRST;
     let mut last_error = String::new();
     loop {
-        if let Some(job) = radio.take_job() {
+        if let Some((job, _reservation)) = radio.take_job() {
             radio.execute(job);
             continue;
         }
@@ -1573,13 +1574,20 @@ impl Gate {
     }
 }
 
+fn host_upload(radio: &Radio, hold: &mut Option<RebootHold>) -> Result<(), String> {
+    if hold.is_none() {
+        let reservation = radio.update.operations.reserve(crate::operation::Kind::Radio)?;
+        *hold = Some(RebootHold::take(Some(reservation))?);
+    }
+    Ok(())
+}
+
 fn guard_upload(radio: &Radio, events: &[UploadEvent], hold: &mut Option<RebootHold>, gate: &Gate) -> bool {
     for event in events {
         match event {
-            UploadEvent::Began => match RebootHold::take(&radio.update) {
-                Ok(taken) => {
+            UploadEvent::Began => match host_upload(radio, hold) {
+                Ok(()) => {
                     crate::log_notice!("radio: a host uploads firmware to the radio's bootloader");
-                    *hold = Some(taken);
                     gate.complete.store(false, Ordering::SeqCst);
                     gate.uploading.store(true, Ordering::SeqCst);
                     gate.uploaded.store(true, Ordering::SeqCst);
@@ -1631,15 +1639,16 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(Gate::default());
 
+        let upload = Arc::new(Mutex::new(None::<RebootHold>));
+        let uplink_upload = upload.clone();
         let uplink_stop = stop.clone();
         let uplink_radio = radio.clone();
         let uplink_gate = gate.clone();
         let uplink = thread::spawn(move || {
             let mut buffer = [0u8; BUFFER];
             let mut watch = UploadWatch::default();
-            let mut hold: Option<RebootHold> = None;
             while !uplink_stop.load(Ordering::SeqCst) {
-                if let Some(hold) = hold.as_mut() {
+                if let Some(hold) = uplink_upload.lock().unwrap().as_mut() {
                     hold.renew();
                 }
                 let read = from_serial.read(&mut buffer);
@@ -1651,7 +1660,7 @@ impl Session {
                 match read {
                     Ok(0) => {}
                     Ok(count) => {
-                        if !guard_upload(&uplink_radio, &events, &mut hold, &uplink_gate) {
+                        if !guard_upload(&uplink_radio, &events, &mut uplink_upload.lock().unwrap(), &uplink_gate) {
                             break;
                         }
                         if to_client.write_all(&buffer[..count]).is_err() {
@@ -1666,11 +1675,12 @@ impl Session {
                 }
             }
             uplink_stop.store(true, Ordering::SeqCst);
-            if hold.take().is_some() {
+            if uplink_upload.lock().unwrap().take().is_some() {
                 uplink_radio.changed();
             }
         });
 
+        let downlink_radio = radio.clone();
         let downlink_stop = stop.clone();
         let downlink_gate = gate.clone();
         let downlink = thread::spawn(move || {
@@ -1686,6 +1696,12 @@ impl Session {
                             if !dropped_logged {
                                 crate::log_notice!("radio: dropped run (2) from the host: no upload in this connection has completed");
                                 dropped_logged = true;
+                            }
+                        }
+                        if recovery && data.contains(&b'1') {
+                            if let Err(error) = host_upload(&downlink_radio, &mut upload.lock().unwrap()) {
+                                crate::log_notice!("radio: closing the recovery bridge: {error}");
+                                break;
                             }
                         }
                         if let Err(error) = to_serial.write_all(&data) {
