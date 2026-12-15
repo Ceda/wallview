@@ -6,7 +6,6 @@ import { isStrip } from "../names";
 import type { CardConfig } from "../strategy";
 import { tileStyles, tokens } from "../tokens";
 import { WallViewCard } from "./base";
-import { TOGGLE } from "./tile";
 
 export interface GroupConfig extends CardConfig {
   entities: string[];
@@ -17,7 +16,7 @@ export interface GroupConfig extends CardConfig {
 const LIT = (state: string | undefined): boolean => state === "on";
 const OPEN = (state: string | undefined): boolean => state === "open" || state === "opening" || state === "closing";
 
-const GROUP_DOMAINS = new Set([...TOGGLE, "cover"]);
+const HELD_DOMAINS = new Set(["scene", "script", "lock", "alarm_control_panel"]);
 
 export const groupMembers = (hass: HomeAssistant, entities: readonly string[]): string[] => {
   const domain = domainOf(entities[0] ?? "");
@@ -44,8 +43,9 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
   static styles = [tokens, tileStyles];
 
   static getStubConfig(hass: HomeAssistant): GroupConfig {
-    const lights = Object.keys(hass.states).filter((id) => domainOf(id) === "light").slice(0, 3);
-    return { type: "custom:wallview-group", entities: lights.length ? lights : Object.keys(hass.states).slice(0, 2) };
+    const ids = Object.keys(hass.states).filter((id) => !HELD_DOMAINS.has(domainOf(id)));
+    const lights = ids.filter((id) => domainOf(id) === "light");
+    return { type: "custom:wallview-group", entities: (lights.length ? lights : ids).slice(0, 3) };
   }
 
   static getConfigForm() {
@@ -63,7 +63,7 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
 
   protected validate(config: GroupConfig): void {
     if (!Array.isArray(config.entities) || !config.entities.length) throw new Error("entities are required");
-    if (!GROUP_DOMAINS.has(domainOf(config.entities[0]))) throw new Error("unsupported entities");
+    if (HELD_DOMAINS.has(domainOf(config.entities[0]))) throw new Error("unsupported entities");
   }
 
   private get blinds(): boolean {
