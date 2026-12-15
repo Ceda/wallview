@@ -201,7 +201,7 @@ fn finish_switch(outcome: &Outcome, slot: Slot) -> std::io::Result<()> {
     storage::write_durably(RESULT_FILE, complete.format().as_bytes())
 }
 
-fn commit_result(outcome: &Outcome, pending: bool) -> std::io::Result<()> {
+fn commit_result(outcome: &Outcome, pending: bool, retire_switch: bool) -> std::io::Result<()> {
     if !storage::ready() {
         return Err(std::io::Error::other("/data is not ready"));
     }
@@ -215,6 +215,9 @@ fn commit_result(outcome: &Outcome, pending: bool) -> std::io::Result<()> {
     storage::write_durably(RESULT_FILE, outcome.format().as_bytes())?;
     if let Some(slot) = outcome.switched {
         finish_switch(outcome, slot)?;
+    }
+    if retire_switch {
+        storage::remove_durably(SWITCHED_FILE)?;
     }
     if pending {
         storage::remove_durably(PENDING_FILE)?;
@@ -647,10 +650,10 @@ impl Update {
             hold: finished.hold,
             switched: finished.switched,
         };
-        self.save_result(outcome, pending);
+        self.save_result(outcome, pending, false);
     }
 
-    fn save_result(&self, outcome: Outcome, pending: bool) {
+    fn save_result(&self, outcome: Outcome, pending: bool, retire_switch: bool) {
         if let Some(hold) = &outcome.hold {
             let _store = self.shared.store.lock().unwrap();
             let mut state = self.shared.state.lock().unwrap();
@@ -660,7 +663,7 @@ impl Update {
         let mut delay = START_POLL;
         loop {
             let store = self.shared.store.lock().unwrap();
-            let result = commit_result(&outcome, pending);
+            let result = commit_result(&outcome, pending, retire_switch);
             drop(store);
             let Err(error) = result else { break };
             crate::log_warning!("update: cannot store the update result: {error}");
@@ -720,7 +723,7 @@ impl Update {
             }
             let Some(status) = status.filter(|state| state.valid) else { return Ok(None) };
             let mut stored = match saved {
-                Err(_) if !status.switched_by_golden => return Ok(None),
+                Err(_) if status.switched_by_golden == Some(false) => return Ok(None),
                 result => result?.flatten(),
             };
             if let Some(outcome) = stored.as_mut() {
@@ -735,11 +738,9 @@ impl Update {
 
     fn reported_switch(&self, status: Option<&Status>, pending: bool) -> Option<Slot> {
         let status = status.filter(|state| state.valid)?;
-        if !status.switched_by_golden {
-            if fs::symlink_metadata(SWITCHED_FILE).is_ok() {
-                if let Err(error) = storage::remove_durably(SWITCHED_FILE) {
-                    crate::log_warning!("update: cannot retire the old switch marker: {error}");
-                }
+        if !status.switched_by_golden? {
+            if self.retry_record(|| std::path::Path::new(SWITCHED_FILE).try_exists()) {
+                self.retry_record(|| storage::remove_durably(SWITCHED_FILE));
             }
             return None;
         }
@@ -762,7 +763,8 @@ impl Update {
         let stored = self.saved_result(pending.as_ref(), status.as_ref());
         if let (Some(record), Some(outcome)) = (&pending, &stored) {
             if record.id == outcome.id {
-                self.save_result(outcome.clone(), true);
+                let clear = status.as_ref().is_some_and(|state| state.valid && state.switched_by_golden == Some(false));
+                self.save_result(outcome.clone(), true, clear);
                 return None;
             }
         }
@@ -771,7 +773,7 @@ impl Update {
         let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported, os_release::version_or_unknown(), writing);
         let (live, interval) = match resolution {
             Resolution::Nothing => {
-                if let Some(outcome) = stored.filter(|_| status.as_ref().is_some_and(|state| state.valid && state.booted.is_some())) {
+                if let Some(outcome) = stored.filter(|_| status.as_ref().is_some_and(|state| state.valid && state.booted.is_some() && state.switched_by_golden.is_some())) {
                     let mut state = self.shared.state.lock().unwrap();
                     if state.outcome.is_none() {
                         state.outcome = Some(outcome);

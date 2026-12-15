@@ -246,6 +246,7 @@ async def recover_records(panel, check):
         check(f"the watcher retries the {broken} record with its own id", await panel.wait(lambda: not os.path.exists(PENDING)
               and fields(RESULT).get("id") == identifier and fields(RESULT).get("result") == "failed", 10))
         await panel.stop()
+    set_status(switched=1)
     write_pending(identifier="00000000000000ad")
     with open(RESULT, "w") as file:
         file.write("result=good\nversion=2026.12.1\nreason=\nid=00000000000000ad\nhold_version=2026.12.0\nhold_reason=left\nswitched=A\n")
@@ -354,6 +355,41 @@ async def recover_history(panel, check):
         panel.client.button_command(PREVIOUS_VERSION)
         check(f"damaged history at {path} permits a fresh command", await panel.wait(lambda: panel.text(LAST_UPDATE) == "refused"
               and "needs slot B" in (panel.text(LAST_UPDATE_DETAIL) or ""), 4) and not os.path.exists(SWITCHED))
+        await panel.stop()
+
+
+async def recover_retirement(panel, check):
+    for intent in (True, False):
+        set_status()
+        identifier = "00000000000000b1" if intent else "00000000000000b2"
+        write_pending(identifier=identifier)
+        with open(RESULT, "w") as file:
+            file.write(f"result=good\nversion=2026.12.1\nreason=\nid={identifier}\nhold_version=2026.12.0\nhold_reason=left\n")
+            if intent:
+                file.write("switched=A\n")
+        if not intent:
+            os.remove(SWITCHED)
+            os.mkdir(SWITCHED)
+        await panel.start()
+        if not intent:
+            await panel.wait(lambda: panel.text(LAST_UPDATE), 4)
+            check("failed marker retirement keeps pending and hides the result", panel.text(LAST_UPDATE) == "unknown"
+                  and os.path.exists(PENDING) and not panel.events)
+            os.rmdir(SWITCHED)
+            with open(SWITCHED, "w") as file:
+                file.write("A\n")
+        await panel.wait(lambda: panel.event("good"), 10)
+        check(f"clear boot retires the marker before replay with intent {intent}", not os.path.exists(SWITCHED) and not os.path.exists(PENDING)
+              and fields(HOLD) == {"version": "2026.12.0", "reason": "left"} and panel.events
+              and all(event.get("result_id") == identifier for event in panel.events))
+        await panel.stop()
+        set_status(switched=1)
+        await panel.start()
+        await panel.wait(lambda: panel.events, 5)
+        fresh = fields(RESULT).get("id")
+        check(f"the next same-slot switch after intent {intent} reaches every listener", fresh and fresh != identifier and panel.events
+              and all(event.get("result_id") == fresh for event in panel.events) and read(SWITCHED).strip() == "A"
+              and fields(HOLD) == {"version": "2026.12.0", "reason": "left"})
         await panel.stop()
 
 
@@ -546,6 +582,7 @@ async def main():
     await recover_switch(panel, check)
     await recover_write(panel, check)
     await recover_history(panel, check)
+    await recover_retirement(panel, check)
 
     failed = [name for name, passed in results if not passed]
     for name, passed in results:
