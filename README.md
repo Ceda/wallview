@@ -71,7 +71,7 @@ Mainline Linux 6.18 runs on an NSPanel Pro 86 (Gen1) with the original bootloade
 
 What each directory holds is in the [architecture overview](docs/architecture.md#repository-layout).
 
-Backups, firmware dumps and build outputs are intentionally excluded (`.gitignore`). The original ITEAD firmware must not be distributed (apart from the device tree in `reference/vendor/`, see [Licence](#licence)); everyone backs up their own unit. An image built with files from `local/` (any local `tools/build-recovery.sh` run such as the test image of the [bring-up guide](docs/bring-up-guide.md#step-2-build-the-test-image), a local Buildroot build, or `tools/build-slot.sh` with `DEV_FILES=1`) contains your Wi-Fi network name and PSK hash (enough to join your network) and your SSH public key, and its boot image everything in `local/firmware/` (the vendor Bluetooth firmware from your backup, and any touch controller images kept there); never share such an image.
+Backups, firmware dumps and build outputs are intentionally excluded (`.gitignore`). The original ITEAD firmware must not be distributed (apart from the device tree in `reference/vendor/`, see [Licence](#licence)); everyone backs up their own unit. An image built with files from `local/` (any local `tools/build-recovery.sh` run such as the test image of the [bring-up guide](docs/bring-up-guide.md#step-2-build-the-test-image), a local Buildroot build, or `tools/build-slot.sh` with `DEV_FILES=1`) contains your Wi-Fi network name and PSK hash (enough to join your network) and your SSH public key, and its boot image everything in `local/firmware/` (for example touch controller images kept there); never share such an image.
 
 ## Licence
 

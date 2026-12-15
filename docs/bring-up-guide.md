@@ -71,7 +71,7 @@ Local files (never committed, `local/` is in `.gitignore`):
 | `local/wifi/ssid` | Wi-Fi network name |
 | `local/wifi/psk` | Wi-Fi password; the build stores only the derived PSK hash in the image |
 | `local/ssh/authorized_keys` | public SSH key(s) allowed to log in as root |
-| `local/firmware/` | firmware for the image: everything in it is copied to `/lib/firmware` in the initramfs, subdirectories included; the Bluetooth firmware below goes here |
+| `local/firmware/` | firmware for the image: everything in it is copied to `/lib/firmware` in the initramfs, subdirectories included |
 
 The Bluetooth firmware for the RTL8723DS is Realtek's, from linux-firmware ([Bluetooth firmware](wallview-os.md#bluetooth-firmware)). Fetch it before the build; it needs no file from your backup:
 

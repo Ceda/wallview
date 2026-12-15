@@ -45,7 +45,7 @@ fetch() {
 	fi
 	for url in "$KERNEL_ORG/$path?id=$REVISION" "$GITLAB/$path"; do
 		rm -f "$target.part"
-		if curl -sSfL --retry 3 -o "$target.part" "$url" && [ "$(digest "$target.part")" = "$expected" ]; then
+		if curl -sSfL --retry 3 --connect-timeout 20 --max-time 120 -o "$target.part" "$url" && [ "$(digest "$target.part")" = "$expected" ]; then
 			mv "$target.part" "$target"
 			return 0
 		fi
