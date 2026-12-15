@@ -82,24 +82,9 @@ class Scene:
         self.target = target
         self.switch_path = os.path.join(target, SWITCH)
         self.made = []
-        directory = os.path.dirname(self.switch_path)
-        missing = []
-        probe_directory = directory
-        while not os.path.isdir(probe_directory):
-            missing.append(probe_directory)
-            probe_directory = os.path.dirname(probe_directory)
-        if os.path.exists(self.switch_path):
-            raise SystemExit(f"{self.switch_path} exists: refusing to overwrite it")
-        for path in reversed(missing):
-            os.mkdir(path, 0o755)
-            self.made.append(path)
-        if switch is not None:
-            with open(self.switch_path, "w") as file:
-                file.write(f"{switch}\n")
-            os.chmod(self.switch_path, 0o644)
-            self.made.append(self.switch_path)
         self.rig = None
         try:
+            self.create(switch)
             self.rig = Rig(target, probe, output=OUTPUT)
             work = self.rig.work
             self.work = work
@@ -118,6 +103,25 @@ class Scene:
         except BaseException:
             self.close()
             raise
+
+    def create(self, switch):
+        directory = os.path.dirname(self.switch_path)
+        missing = []
+        probe_directory = directory
+        while not os.path.isdir(probe_directory):
+            missing.append(probe_directory)
+            probe_directory = os.path.dirname(probe_directory)
+        if os.path.exists(self.switch_path):
+            raise SystemExit(f"{self.switch_path} exists: refusing to overwrite it")
+        for path in reversed(missing):
+            os.mkdir(path)
+            os.chmod(path, 0o755)
+            self.made.append(path)
+        if switch is not None:
+            with open(self.switch_path, "w") as file:
+                file.write(f"{switch}\n")
+            os.chmod(self.switch_path, 0o644)
+            self.made.append(self.switch_path)
 
     def start_ui(self, log="ui.log"):
         if os.path.exists(self.alive):
