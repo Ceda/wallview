@@ -47,7 +47,7 @@ pub struct Status {
     pub booted: Option<Slot>,
     pub valid: bool,
     pub primary: Option<Slot>,
-    pub switched_by_golden: bool,
+    pub switched_by_golden: Option<bool>,
     pub a: SlotState,
     pub b: SlotState,
 }
@@ -61,7 +61,11 @@ impl Status {
                 "booted" => status.booted = Slot::parse(value),
                 "record" => status.valid = value == "valid",
                 "primary" => status.primary = Slot::parse(value),
-                "switched_by_golden" => status.switched_by_golden = value == "1",
+                "switched_by_golden" => status.switched_by_golden = match value {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                },
                 "slot_a_status" => status.a.status = value.into(),
                 "slot_a_reason" => status.a.reason = value.into(),
                 "slot_a_version" => status.a.version = value.into(),
@@ -316,7 +320,7 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
         return Resolution::Verifying(running.into());
     }
     let Some(pending) = pending else {
-        if status.switched_by_golden && reported_switch != Some(booted) {
+        if status.switched_by_golden == Some(true) && reported_switch != Some(booted) {
             return Resolution::Finished(switched(status, booted, running));
         }
         return Resolution::Nothing;
@@ -324,7 +328,7 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
     let target = status.slot(pending.slot);
     let letter = pending.slot.letter();
     let version = pending.version.clone();
-    let marker = status.switched_by_golden.then_some(booted);
+    let marker = (status.switched_by_golden == Some(true)).then_some(booted);
     let finish = |result: Phase, reason: String, hold: Option<Hold>| {
         Resolution::Finished(Finished { result, version: version.clone(), reason, hold, switched: marker, id: Some(pending.id.clone()) })
     };
@@ -347,7 +351,7 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
             finish(Phase::RolledBack, format!("{version} failed its trial on this panel; {running} runs again"), hold)
         }
         ("bad", reason) => finish(Phase::Failed, format!("the update to {version} was interrupted ({})", reason.replace('-', " ")), None),
-        _ if status.switched_by_golden => Resolution::Finished(Finished { id: Some(pending.id.clone()), ..switched(status, booted, running) }),
+        _ if status.switched_by_golden == Some(true) => Resolution::Finished(Finished { id: Some(pending.id.clone()), ..switched(status, booted, running) }),
         (state, _) => finish(Phase::Failed, format!("{version} did not start; slot {letter} is {state}"), None),
     }
 }
@@ -389,6 +393,8 @@ mod tests {
         assert_eq!(parsed.slot(Slot::B).status, "trial");
         let invalid = Status::parse("booted=A\nrecord=invalid\ntries=0\n");
         assert!(!invalid.valid);
+        assert_eq!(Status::parse("record=valid\n").switched_by_golden, None);
+        assert_eq!(Status::parse("record=valid\nswitched_by_golden=?\n").switched_by_golden, None);
         assert_eq!(Status::parse("booted=none\n").booted, None);
     }
 
