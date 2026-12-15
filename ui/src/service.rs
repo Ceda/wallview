@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::centre::Centre;
-use crate::clock::{ClockStyle, Sweeper, ANALOG_STEP};
+use crate::clock::{Sweeper, ANALOG_STEP};
 use crate::facts::{Facts, Tracker};
 use crate::fade::{Hide, Show};
 use crate::indicator::{Contents, Indicator};
@@ -1053,6 +1053,7 @@ pub fn run(options: Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::ClockStyle;
     use crate::screen::{service_screen, Situation, Sleep};
 
     #[test]
@@ -1368,6 +1369,10 @@ mod tests {
     #[test]
     fn clock_dispatch_respects_the_face_and_dark_room() {
         let clock = |night, style| drawn(Kind::Clock { night, style }, &Facts::default(), None, &Overlay::NONE);
+        for style in ClockStyle::ALL {
+            assert_eq!(sweeps(&clock(false, style)), style.sweeps(false));
+            assert!(!sweeps(&clock(true, style)));
+        }
         assert!(sweeps(&clock(false, ClockStyle::Analog)));
         assert!(!sweeps(&clock(true, ClockStyle::Analog)));
         assert!(!sweeps(&clock(false, ClockStyle::Digits)));
