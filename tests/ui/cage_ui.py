@@ -427,9 +427,12 @@ def main():
         def chroot(user, groups, command, environment, log):
             return spawn(target, work, processes, user, groups, command, environment, log)
 
+        fifo = os.path.join(runtime, "input")
+        os.mkfifo(fifo, 0o600)
+        os.chown(fifo, COMPOSITOR_UID, WAYLAND_GID)
         cage = chroot(COMPOSITOR_UID, str(WAYLAND_GID), ["/usr/bin/cage"], [
             f"XDG_RUNTIME_DIR={inside}/compositor", "WLR_BACKENDS=headless", "WLR_RENDERER=pixman", "WLR_HEADLESS_OUTPUTS=1",
-            "WLR_LIBINPUT_NO_DEVICES=1", f"CAGE_UI_UID={UI_UID}", "PATH=/usr/bin:/bin"], "cage.log")
+            "WLR_LIBINPUT_NO_DEVICES=1", f"CAGE_UI_UID={UI_UID}", f"CAGE_TEST_INPUT={inside}/compositor/input", "CAGE_TEST_OUTPUT=480x480", "PATH=/usr/bin:/bin"], "cage.log")
         if not check(wait(lambda: os.path.exists(os.path.join(runtime, "wayland-0")), 10), "cage makes its socket"):
             return
         os.chmod(runtime, 0o750)
