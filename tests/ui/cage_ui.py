@@ -29,6 +29,14 @@ VM_MARGIN_MS = 30
 failures = []
 
 
+def spawn(target, work, processes, user, groups, command, environment, log, stdin=None):
+    full = ["/usr/sbin/chroot", f"--userspec={user}:{user if user != COMPOSITOR_UID else WAYLAND_GID}", f"--groups={groups}", target, *command]
+    variables = dict(variable.split("=", 1) for variable in environment)
+    process = subprocess.Popen(full, env=variables, stdin=stdin, stdout=open(os.path.join(work, log), "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: os.umask(0o007))
+    processes.append(process)
+    return process
+
+
 def check(condition, message):
     print(("ok   " if condition else "FAIL ") + message, flush=True)
     if not condition:
@@ -197,7 +205,201 @@ def sleep_and_wake(agent, alive, browser_log, ui_log, sleep, clock, screen, surf
     check(count > 10, f"the browser draws again after {label} ({count} frames in 1 s)")
 
 
+class Probe:
+    def __init__(self, rig, name, user, width, height):
+        self.name = name
+        self.log = os.path.join(rig.work, f"{name}.log")
+        environment = [f"XDG_RUNTIME_DIR={rig.inside}/compositor", f"WAYLAND_DISPLAY={rig.inside}/compositor/wayland-0"]
+        self.process = spawn(rig.target, rig.work, rig.processes, user, WAYLAND_GID, [f"{rig.inside}/cage-probe", name, str(width), str(height)], environment, f"{name}.log", stdin=subprocess.PIPE)
+        rig.probes.append(self)
+
+    def events(self):
+        try:
+            with open(self.log) as file:
+                return [line.split(" ", 1)[1].strip() for line in file if line.startswith(self.name + " ")]
+        except OSError:
+            return []
+
+    def count(self, event, start=0):
+        return self.events()[start:].count(event)
+
+    def send(self, command):
+        self.process.stdin.write(f"{command}\n".encode())
+        self.process.stdin.flush()
+
+    def sync(self):
+        before = self.count("synced")
+        self.send("sync")
+        return wait(lambda: self.count("synced") > before, 5)
+
+    def mapped(self):
+        return next((event.split()[1:] for event in self.events() if event.startswith("mapped ")), None)
+
+    def touches(self):
+        return [event for event in self.events() if event.startswith("touch-")]
+
+    def configures(self):
+        return [event for event in self.events() if event.startswith("configure ")]
+
+
+class Rig:
+    def __init__(self, target, probe_binary):
+        self.target = target
+        self.work = tempfile.mkdtemp(prefix="cage-views-", dir=os.path.join(target, "tmp"))
+        os.chmod(self.work, 0o755)
+        self.inside = "/tmp/" + os.path.basename(self.work)
+        self.processes = []
+        self.probes = []
+        self.mounted = False
+        shutil.copy(probe_binary, os.path.join(self.work, "cage-probe"))
+        os.chmod(os.path.join(self.work, "cage-probe"), 0o755)
+        runtime = os.path.join(self.work, "compositor")
+        os.mkdir(runtime, 0o750)
+        os.chown(runtime, COMPOSITOR_UID, WAYLAND_GID)
+        fifo = os.path.join(runtime, "input")
+        os.mkfifo(fifo, 0o600)
+        os.chown(fifo, COMPOSITOR_UID, WAYLAND_GID)
+        for name in ("proc", "dev", "sys"):
+            subprocess.run(["mount", "--rbind", "/" + name, os.path.join(target, name)], check=True)
+        self.mounted = True
+        self.cage = spawn(target, self.work, self.processes, COMPOSITOR_UID, WAYLAND_GID, ["/usr/bin/cage"], [
+            f"XDG_RUNTIME_DIR={self.inside}/compositor", "WLR_BACKENDS=headless", "WLR_RENDERER=pixman", "WLR_HEADLESS_OUTPUTS=1",
+            "WLR_LIBINPUT_NO_DEVICES=1", f"CAGE_UI_UID={UI_UID}", f"CAGE_TEST_INPUT={self.inside}/compositor/input", "PATH=/usr/bin:/bin"], "cage.log")
+        self.ready = wait(lambda: os.path.exists(os.path.join(runtime, "wayland-0")), 10)
+        if self.ready:
+            os.chmod(runtime, 0o750)
+        self.input = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+
+    def inject(self, *commands):
+        for command in commands:
+            os.write(self.input, f"{command}\n".encode())
+
+    def settle(self):
+        time.sleep(0.3)
+        return all(probe.sync() for probe in self.probes if probe.process.poll() is None)
+
+    def close(self):
+        for probe in self.probes:
+            if probe.process.poll() is None:
+                probe.process.stdin.close()
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if self.mounted:
+            for name in ("sys", "dev", "proc"):
+                subprocess.run(["umount", "-R", os.path.join(self.target, name)], check=False)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def run_views(target, probe_binary):
+    rig = Rig(target, probe_binary)
+    try:
+        if not check(rig.ready, "cage with the test input makes its socket"):
+            return
+        ui = Probe(rig, "ui", UI_UID, 200, 100)
+        check(wait(ui.mapped, 10), "the UI's probe maps a 200x100 toplevel")
+        check(ui.configures() == ["configure 0 0"], f"the UI's toplevel is configured without a size, maximised or activated ({ui.configures()})")
+        check(rig.settle(), "the UI's probe answers")
+        check(ui.count("keyboard-enter") == 0, "the UI's toplevel does not take the keyboard focus on map")
+
+        a = Probe(rig, "a", KIOSK_UID, 100, 100)
+        check(wait(a.mapped, 10), "the first browser probe maps")
+        width, height = (int(value) for value in a.mapped())
+        check(width > 200 and height > 100, f"the browser is maximised to the output ({width}x{height})")
+        check(rig.settle() and a.configures()[-1] == f"configure {width} {height} maximized activated", f"the browser is maximised and activated ({a.configures()})")
+        check(a.count("keyboard-enter") == 1, "the browser has the keyboard focus although the UI mapped first")
+
+        rig.inject("touch down 0 150 60", "touch frame")
+        rig.settle()
+        check(ui.touches() == ["touch-down 0 150 60"] and a.count("touch-down") == 0, "a touch at 150,60 reaches the UI's view at its own coordinates, so it is at 0,0")
+        check(a.count("keyboard-leave") == 0 and len(a.configures()) == 2 and a.count("touch-cancel") == 0, "a touch on the UI's view leaves the browser focused and activated")
+        rig.inject("touch up 0", "touch frame")
+        rig.inject("touch down 0 400 300", "touch frame")
+        rig.settle()
+        check(a.touches()[-1:] == ["touch-down 0 400 300"] and ui.count("touch-down") == 1, "a touch beyond the UI's 200x100 buffer reaches the browser: the UI is not stretched")
+        rig.inject("touch up 0", "touch frame")
+
+        b = Probe(rig, "b", KIOSK_UID, 100, 100)
+        check(wait(b.mapped, 10), "the second browser probe maps")
+        rig.settle()
+        check(b.count("keyboard-enter") == 1 and a.count("keyboard-leave") == 1, "a browser that maps takes the focus from the first")
+        ui.send("destroy")
+        check(wait(lambda: ui.count("destroyed") == 1, 5), "the UI's probe destroys its toplevel")
+        ui.send("map")
+        check(wait(lambda: ui.count("mapped 200 100") == 2, 5), "the UI's probe maps again, now first in cage's list")
+        rig.settle()
+        check(ui.count("keyboard-enter") == 0 and b.count("keyboard-leave") == 0, "mapping the UI again does not move the focus")
+
+        b.send("destroy")
+        check(wait(lambda: b.count("destroyed") == 1, 5), "the focused browser's toplevel is destroyed")
+        rig.settle()
+        check(a.count("keyboard-enter") == 2, "after the destroy the focus goes to the first view that is not the UI's")
+        check(ui.count("keyboard-enter") == 0 and ui.configures() == ["configure 0 0", "configure 0 0"], f"the UI did not get the focus ({ui.configures()})")
+
+        a.send("destroy")
+        check(wait(lambda: a.count("destroyed") == 1, 5), "the last browser's toplevel is destroyed")
+        rig.settle()
+        check(ui.count("keyboard-enter") == 0 and len(ui.configures()) == 2, "with only the UI's view left it still gets no focus")
+        rig.inject("touch down 0 150 60", "touch frame")
+        rig.settle()
+        check(ui.count("touch-down") == 2 and rig.cage.poll() is None, "a touch on the UI's view with no focus works and cage stays up")
+        rig.inject("touch up 0", "touch frame")
+
+        c = Probe(rig, "c", KIOSK_UID, 100, 100)
+        check(wait(c.mapped, 10), "a browser maps with only the UI's view in the list")
+        rig.settle()
+        check(c.count("keyboard-enter") == 1, "the browser gets the focus although the UI's view is in the list")
+
+        rig.inject("touch down 0 400 300", "touch down 1 500 400", "touch frame")
+        rig.settle()
+        check(c.count("touch-down") == 2, "two points are held by one client")
+        rig.inject("touch cancel 0", "touch cancel 1", "touch frame")
+        rig.settle()
+        check(c.count("touch-cancel") == 1, f"the cancel of two points held by one client reaches it once ({c.count('touch-cancel')})")
+        rig.inject("touch up 0", "touch up 1", "touch frame")
+        rig.settle()
+        check(c.count("touch-up") == 0, "a lift after the cancel reaches nobody")
+        rig.inject("touch down 0 400 300", "touch up 0", "touch frame")
+        rig.settle()
+        check(c.count("touch-down") == 3 and c.count("touch-up") == 1, "a touch after the cancel works")
+
+        cancels_ui, cancels_c, ups_ui, ups_c = ui.count("touch-cancel"), c.count("touch-cancel"), ui.count("touch-up"), c.count("touch-up")
+        rig.inject("touch down 0 150 60", "touch down 1 400 300", "touch frame")
+        rig.settle()
+        check(ui.count("touch-down") == 3 and c.count("touch-down") == 4, "two points are held by two clients")
+        rig.inject("touch cancel 0", "touch frame")
+        rig.settle()
+        check(ui.count("touch-cancel") == cancels_ui + 1 and c.count("touch-cancel") == cancels_c, "the cancel of the UI's point reaches the UI only")
+        rig.inject("touch cancel 1", "touch frame")
+        rig.settle()
+        check(ui.count("touch-cancel") == cancels_ui + 1 and c.count("touch-cancel") == cancels_c + 1, "the cancel of the browser's point reaches the browser once, and the UI not again")
+        rig.inject("touch cancel 0", "touch cancel 5", "touch frame")
+        rig.settle()
+        check(ui.count("touch-cancel") == cancels_ui + 1 and c.count("touch-cancel") == cancels_c + 1 and rig.cage.poll() is None, "a cancel for a point nobody holds does nothing")
+        rig.inject("touch up 0", "touch up 1", "touch frame")
+        rig.settle()
+        check(ui.count("touch-up") == ups_ui and c.count("touch-up") == ups_c, "lifts after the cancels reach nobody")
+        check(rig.cage.poll() is None, "cage is still running")
+    finally:
+        if failures:
+            for name in ["cage"] + [probe.name for probe in rig.probes]:
+                try:
+                    with open(os.path.join(rig.work, name + ".log"), errors="replace") as file:
+                        print(f"--- {name}\n{file.read()[-3000:]}")
+                except OSError:
+                    pass
+        rig.close()
+
+
 def main():
+    if sys.argv[1:2] == ["views"]:
+        run_views(*(os.path.realpath(path) for path in sys.argv[2:4]))
+        if failures:
+            print(f"{len(failures)} failed")
+            sys.exit(1)
+        print("all passed")
+        return
     target, ui_binary, fonts = (os.path.realpath(path) for path in sys.argv[1:4])
     work = tempfile.mkdtemp(prefix="cage-ui-", dir=os.path.join(target, "tmp"))
     os.chmod(work, 0o755)
@@ -217,11 +419,7 @@ def main():
             subprocess.run(["mount", "--rbind", "/" + name, os.path.join(target, name)], check=True)
 
         def chroot(user, groups, command, environment, log):
-            full = ["/usr/sbin/chroot", f"--userspec={user}:{user if user != COMPOSITOR_UID else WAYLAND_GID}", f"--groups={groups}", target, *command]
-            variables = dict(variable.split("=", 1) for variable in environment)
-            process = subprocess.Popen(full, env=variables, stdout=open(os.path.join(work, log), "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: os.umask(0o007))
-            processes.append(process)
-            return process
+            return spawn(target, work, processes, user, groups, command, environment, log)
 
         cage = chroot(COMPOSITOR_UID, str(WAYLAND_GID), ["/usr/bin/cage"], [
             f"XDG_RUNTIME_DIR={inside}/compositor", "WLR_BACKENDS=headless", "WLR_RENDERER=pixman", "WLR_HEADLESS_OUTPUTS=1",

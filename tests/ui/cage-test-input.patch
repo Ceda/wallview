@@ -1,0 +1,159 @@
+diff --git a/cage.c b/cage.c
+index 812dcec..1eea42e 100644
+--- a/cage.c
++++ b/cage.c
+@@ -182,6 +182,8 @@ cleanup_primary_client(pid_t pid)
+ 	return 0;
+ }
+ 
++void test_input_start(struct cg_server *server);
++
+ bool
+ server_client_is_ui(struct cg_server *server, const struct wl_client *client)
+ {
+@@ -642,6 +644,8 @@ main(int argc, char *argv[])
+ 		goto end;
+ 	}
+ 
++	test_input_start(&server);
++
+ 	if (!wlr_backend_start(server.backend)) {
+ 		wlr_log(WLR_ERROR, "Unable to start the wlroots backend");
+ 		ret = 1;
+diff --git a/meson.build b/meson.build
+index f8ccd76..0f3af33 100644
+--- a/meson.build
++++ b/meson.build
+@@ -115,6 +115,7 @@ cage_sources = [
+   'idle_inhibit_v1.c',
+   'output.c',
+   'seat.c',
++  'test_input.c',
+   'view.c',
+   'xdg_shell.c',
+ ]
+diff --git a/test_input.c b/test_input.c
+new file mode 100644
+index 0000000..f2ae3ce
+--- /dev/null
++++ b/test_input.c
+@@ -0,0 +1,119 @@
++#define _POSIX_C_SOURCE 200809L
++
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/backend.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/interfaces/wlr_touch.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/util/log.h>
++
++#include "server.h"
++
++struct test_input {
++	struct cg_server *server;
++	struct wlr_touch touch;
++	struct wlr_keyboard keyboard;
++	char line[256];
++	size_t length;
++};
++
++static const struct wlr_touch_impl touch_impl = {.name = "test-touch"};
++static const struct wlr_keyboard_impl keyboard_impl = {.name = "test-keyboard"};
++
++static uint32_t
++now_msec(void)
++{
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (uint32_t) (now.tv_sec * 1000 + now.tv_nsec / 1000000);
++}
++
++static void
++layout_to_unit(struct test_input *input, double x, double y, double *unit_x, double *unit_y)
++{
++	struct wlr_box box;
++	wlr_output_layout_get_box(input->server->output_layout, NULL, &box);
++	*unit_x = x / box.width;
++	*unit_y = y / box.height;
++}
++
++static void
++run_command(struct test_input *input, const char *line)
++{
++	int id;
++	double x, y, unit_x, unit_y;
++
++	if (sscanf(line, "touch down %d %lf %lf", &id, &x, &y) == 3) {
++		layout_to_unit(input, x, y, &unit_x, &unit_y);
++		struct wlr_touch_down_event event = {
++			.touch = &input->touch, .time_msec = now_msec(), .touch_id = id, .x = unit_x, .y = unit_y};
++		wl_signal_emit_mutable(&input->touch.events.down, &event);
++	} else if (sscanf(line, "touch motion %d %lf %lf", &id, &x, &y) == 3) {
++		layout_to_unit(input, x, y, &unit_x, &unit_y);
++		struct wlr_touch_motion_event event = {
++			.touch = &input->touch, .time_msec = now_msec(), .touch_id = id, .x = unit_x, .y = unit_y};
++		wl_signal_emit_mutable(&input->touch.events.motion, &event);
++	} else if (sscanf(line, "touch up %d", &id) == 1) {
++		struct wlr_touch_up_event event = {.touch = &input->touch, .time_msec = now_msec(), .touch_id = id};
++		wl_signal_emit_mutable(&input->touch.events.up, &event);
++	} else if (sscanf(line, "touch cancel %d", &id) == 1) {
++		struct wlr_touch_cancel_event event = {.touch = &input->touch, .time_msec = now_msec(), .touch_id = id};
++		wl_signal_emit_mutable(&input->touch.events.cancel, &event);
++	} else if (strcmp(line, "touch frame") == 0) {
++		wl_signal_emit_mutable(&input->touch.events.frame, NULL);
++	} else {
++		wlr_log(WLR_ERROR, "test input: unknown command: %s", line);
++	}
++}
++
++static int
++handle_readable(int fd, uint32_t mask, void *data)
++{
++	struct test_input *input = data;
++	char buffer[256];
++	ssize_t count = read(fd, buffer, sizeof(buffer));
++	for (ssize_t i = 0; i < count; i++) {
++		if (buffer[i] != '\n') {
++			if (input->length < sizeof(input->line) - 1) {
++				input->line[input->length++] = buffer[i];
++			}
++			continue;
++		}
++		input->line[input->length] = '\0';
++		input->length = 0;
++		run_command(input, input->line);
++	}
++	return 0;
++}
++
++void
++test_input_start(struct cg_server *server)
++{
++	const char *path = getenv("CAGE_TEST_INPUT");
++	if (!path || !*path) {
++		return;
++	}
++	int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0) {
++		wlr_log_errno(WLR_ERROR, "test input: cannot open %s", path);
++		return;
++	}
++	struct test_input *input = calloc(1, sizeof(*input));
++	if (!input) {
++		close(fd);
++		return;
++	}
++	input->server = server;
++	wlr_touch_init(&input->touch, &touch_impl, "test-touch");
++	wlr_keyboard_init(&input->keyboard, &keyboard_impl, "test-keyboard");
++	wl_signal_emit_mutable(&server->backend->events.new_input, &input->keyboard.base);
++	wl_signal_emit_mutable(&server->backend->events.new_input, &input->touch.base);
++	struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
++	wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, handle_readable, input);
++}
