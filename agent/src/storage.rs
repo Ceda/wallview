@@ -83,12 +83,14 @@ fn replace_durably(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    if let Some(directory) = path.parent() {
-        if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
-            crate::log_warning!("cannot sync {}: {error}", directory.display());
-        }
-    }
-    Ok(())
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(parent).and_then(|directory| directory.sync_all()).map_err(|error| {
+        io::Error::new(error.kind(), format!("durability uncertain for {}: cannot sync {}: {error}", path.display(), parent.display()))
+    })
 }
 
 pub fn remove_durably(path: impl AsRef<Path>) -> io::Result<()> {
@@ -97,15 +99,10 @@ pub fn remove_durably(path: impl AsRef<Path>) -> io::Result<()> {
     let _guard = lock.lock().unwrap();
     match fs::remove_file(path) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if let Some(directory) = path.parent() {
-        if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
-            crate::log_warning!("cannot sync {}: {error}", directory.display());
-        }
-    }
-    Ok(())
+    sync_parent(path)
 }
 
 pub fn remove_leftovers() {
@@ -183,6 +180,31 @@ mod tests {
         assert!(!path.exists());
         remove_durably(&path).unwrap();
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_visible_change_needs_a_directory_sync_even_when_retrying_removal() {
+        let directory = scratch("sync");
+        let path = directory.join("setting");
+        fs::set_permissions(&directory, Permissions::from_mode(0o300)).unwrap();
+        if File::open(&directory).is_ok() {
+            fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(directory).unwrap();
+            return;
+        }
+        let write = write_private_durably(&path, b"new");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let remove = remove_durably(&path);
+        assert!(!path.try_exists().unwrap());
+        let retry = remove_durably(&path);
+        fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+        remove_durably(&path).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+        for result in [write, remove, retry] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("durability uncertain"));
+        }
     }
 
     #[test]

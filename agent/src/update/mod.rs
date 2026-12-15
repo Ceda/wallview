@@ -573,6 +573,9 @@ impl Update {
         };
         let pending = new_pending(Kind::Previous, &version, &running, target);
         if let Err(reason) = write_pending(&pending) {
+            if read_pending().as_ref() == Some(&pending) {
+                clear_pending();
+            }
             return self.conclude(failed(&version, reason));
         }
         if !command::run(BOOT_TOOL, &["hold", REBOOT_HOLD_SECONDS], TOOL_LIMIT) {
