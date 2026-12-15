@@ -5,9 +5,9 @@ import { domainOf, type HassEntity, type HomeAssistant } from "../hass";
 import { lights, lightsOn, t } from "../i18n";
 import { icon, type IconName } from "../icons";
 import { entityName } from "../names";
-import { type HoldClaim, HoldController } from "../press";
+import { type HoldClaim, HoldController, SCENE_HOLD_MS } from "../press";
 import type { CardConfig } from "../strategy";
-import { disabledOpacity, tokens } from "../tokens";
+import { disabledOpacity, holdBar, tokens } from "../tokens";
 import { FormatCache } from "../updates";
 import { WallViewCard } from "./base";
 
@@ -38,7 +38,6 @@ const AGGREGATE_MS = 500;
 const UNDO_MS = 6000;
 const UNDO_ARM_MS = 600;
 const DONE_MS = 1500;
-const HOLD_MS = 1000;
 const HINT_MS = 1500;
 const OPEN_CLASSES = new Set(["door", "window", "garage_door", "opening"]);
 const COLOR_KEYS: Record<string, string> = { color_temp: "color_temp_kelvin", hs: "hs_color", rgb: "rgb_color", rgbw: "rgbw_color", rgbww: "rgbww_color", xy: "xy_color" };
@@ -117,6 +116,7 @@ const openIcon = (s: HassEntity): IconName => {
 export class WallViewHome extends WallViewCard<HomeConfig> {
   static styles = [
     tokens,
+    holdBar,
     css`
       :host{display:block;position:relative;height:288px}
       .clock{position:absolute;left:0;right:0;top:4px;text-align:center;font-size:88px;font-weight:300;letter-spacing:-3px;line-height:88px;white-space:nowrap}
@@ -148,9 +148,6 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
       .scene.current{border:1.5px solid var(--wv-primary);background:rgba(var(--wv-primary-rgb),.16)}
       .scene.pending:not(.dim){opacity:.6}
       .scene.dim{opacity:${disabledOpacity};pointer-events:none}
-      .scene .bar{position:absolute;left:0;bottom:0;height:4px;width:100%;background:var(--wv-primary);transform-origin:0 0;transform:scaleX(0)}
-      .scene[data-holding] .bar{animation:fill ${HOLD_MS}ms linear forwards;will-change:transform}
-      @keyframes fill{to{transform:scaleX(1)}}
       [data-pressed]::after{content:"";position:absolute;inset:0;border-radius:inherit;background:var(--wv-pressed);pointer-events:none}
       @media (max-aspect-ratio: 5/7){
         :host{height:100%;display:flex;flex-direction:column;justify-content:center;gap:14px}
@@ -296,7 +293,7 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   private holdClaim(id: string | undefined): HoldClaim | undefined {
     if (!id || this.disconnected || this.running.has(id) || !(this.config.hold_scenes ?? []).includes(id)) return undefined;
     if (!this.hass?.states[id] || this.hass.states[id].state === "unavailable") return undefined;
-    return { key: `${id}|${this.hass.states[id].state}`, action: id, ms: HOLD_MS };
+    return { key: `${id}|${this.hass.states[id].state}`, action: id, ms: SCENE_HOLD_MS };
   }
 
   protected onLongPress(): void {}
@@ -470,7 +467,7 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
         const label = hinted ? t(lang, "hold") : entityName(hass, hass.states[id]);
         const running = this.running.has(id);
         const dim = this.showsOffline || hass.states[id].state === "unavailable";
-        return html`<div class="scene${isDone ? " done" : ""}${failed ? " failed" : ""}${dim ? " dim" : ""}${running ? " pending" : ""}" data-press=${`scene:${id}`} data-hold=${held ? id : nothing}>${glyph}<span>${label}</span>${held ? html`<i class="bar"></i>` : nothing}</div>`;
+        return html`<div class="scene${isDone ? " done" : ""}${failed ? " failed" : ""}${dim ? " dim" : ""}${running ? " pending" : ""}" data-press=${`scene:${id}`} data-hold=${held ? id : nothing}>${glyph}<span>${label}</span>${held ? html`<i class="hbar"></i>` : nothing}</div>`;
       });
   }
 

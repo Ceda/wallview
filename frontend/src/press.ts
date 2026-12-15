@@ -2,6 +2,7 @@ export const PRESS_DELAY_MS = 60;
 export const PRESS_HOLD_MS = 80;
 export const LONG_PRESS_MS = 600;
 export const SLOP_DP = 10;
+export const SCENE_HOLD_MS = 1000;
 
 type Listener = (event: PointerEvent) => void;
 
