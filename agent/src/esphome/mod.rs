@@ -1126,11 +1126,17 @@ mod tests {
         for old in [None, Some([5; 32])] {
             for new in [Some([6; 32]), None] {
                 let failures: &[&[&str]] = if new.is_some() {
-                    &[&["create"], &["data"], &["rename"], &["directory", "directory"], &["directory"]]
+                    &[&["create"], &["data"], &["rename"]]
                 } else {
-                    &[&["unlink"], &["directory", "directory"], &["directory"]]
+                    &[&["unlink"]]
                 };
-                for steps in failures {
+                let sync_failures: &[&[&str]] = &[
+                    &["directory"],
+                    &["directory", "directory"],
+                    &["directory", "directory", "directory"],
+                    &["directory", "directory", "restore"],
+                ];
+                for steps in failures.iter().chain(sync_failures) {
                     let keys = load();
                     match old {
                         Some(key) => keys.store(keys.snapshot(), key).unwrap(),
@@ -1143,7 +1149,7 @@ mod tests {
                         None => keys.clear(session),
                     };
                     crate::storage::fail_next(&[]);
-                    let success = *steps == ["directory"];
+                    let success = *steps == ["directory"] || steps.last() == Some(&"restore");
                     let expected = if success { new } else { old };
                     assert_eq!(reply.is_ok(), success, "{steps:?}");
                     assert_eq!(keys.generation() != session.generation, success, "{steps:?}");

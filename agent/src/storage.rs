@@ -163,6 +163,44 @@ fn unlink(path: &Path) -> io::Result<()> {
     }
 }
 
+fn key_matches(path: &Path, next: Option<&[u8]>) -> bool {
+    match (next, fs::read(path)) {
+        (Some(expected), Ok(actual)) => actual == expected,
+        (None, Err(error)) => error.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+fn restore_key(path: &Path, backup: &Path, previous: bool) -> io::Result<()> {
+    #[cfg(test)]
+    inject("restore")?;
+    if previous {
+        fs::rename(backup, path)
+    } else {
+        unlink(path)
+    }
+}
+
+fn confirm_key(path: &Path, next: Option<&[u8]>, backup: &Path, previous: bool) -> io::Result<()> {
+    let Err(error) = sync_parent(path) else {
+        return Ok(());
+    };
+    if key_matches(path, next) && sync_parent(path).is_ok() {
+        return Ok(());
+    }
+    match restore_key(path, backup, previous) {
+        Ok(()) => {
+            sync_parent(path)?;
+            Err(error)
+        }
+        Err(restore) if key_matches(path, next) => {
+            crate::log_warning!("{error}, cannot restore the previous key: {restore}, using the visible change");
+            Ok(())
+        }
+        Err(restore) => Err(restore),
+    }
+}
+
 pub fn change_key(path: &Path, next: Option<&[u8]>) -> io::Result<()> {
     let lock = lock_for(path);
     let _guard = lock.lock().unwrap();
@@ -177,24 +215,7 @@ pub fn change_key(path: &Path, next: Option<&[u8]>) -> io::Result<()> {
         Some(bytes) => replace(path, bytes, PRIVATE_MODE),
         None => remove_entry(path),
     };
-    if change.is_ok() {
-        if let Err(error) = sync_parent(path) {
-            let visible = match (next, fs::read(path)) {
-                (Some(expected), Ok(actual)) => actual == expected,
-                (None, Err(error)) => error.kind() == io::ErrorKind::NotFound,
-                _ => false,
-            };
-            if !visible || sync_parent(path).is_err() {
-                if previous {
-                    fs::rename(&backup, path)?;
-                } else {
-                    unlink(path)?;
-                }
-                sync_parent(path)?;
-                return Err(error);
-            }
-        }
-    }
+    let change = change.and_then(|()| confirm_key(path, next, &backup, previous));
     if previous {
         if let Err(error) = unlink(&backup) {
             crate::log_warning!("cannot remove the temporary key link: {error}");
