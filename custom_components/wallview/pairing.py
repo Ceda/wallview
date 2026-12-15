@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from homeassistant.auth.const import GROUP_ID_USER
+from homeassistant.auth.models import User
 from homeassistant.components import onboarding
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_SERVICE_REGISTERED
@@ -36,6 +37,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+ACCOUNT_ISSUE = "kiosk_account"
 
 PAGE = """<!doctype html>
 <html>
@@ -236,30 +238,57 @@ def async_remove_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, _issue_id(entry))
 
 
+def _dedicated(user: User, token_ids: set[str]) -> bool:
+    """Only WallView's local, regular user with exclusively panel sessions qualifies."""
+    return (
+        user.name == USER_NAME
+        and user.is_active
+        and user.local_only
+        and not user.system_generated
+        and not user.is_owner
+        and not user.is_admin
+        and [group.id for group in user.groups] == [GROUP_ID_USER]
+        and not user.credentials
+        and user.refresh_tokens.keys() <= token_ids
+    )
+
+
 @callback
-def async_revoke(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Revoke the refresh token issued to a panel."""
+def async_revoke(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Revoke only the refresh token recorded for this panel and user."""
     token_id = entry.data.get(CONF_REFRESH_TOKEN_ID)
-    if token_id and (token := hass.auth.async_get_refresh_token(token_id)) is not None:
+    if (
+        token_id
+        and (token := hass.auth.async_get_refresh_token(token_id)) is not None
+        and token.user.id == entry.data.get(CONF_USER_ID)
+    ):
         hass.auth.async_remove_refresh_token(token)
+        return True
+    return False
 
 
 async def async_remove_kiosk_credentials(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> None:
-    """Revoke a panel's token and remove the kiosk user with the last panel."""
-    async_revoke(hass, entry)
+    """Remove only a verified, unchanged kiosk user after its last sign-out."""
     if not (user_id := entry.data.get(CONF_USER_ID)):
         return
-    if any(
-        other.data.get(CONF_USER_ID) == user_id
-        for other in hass.config_entries.async_entries(DOMAIN)
-        if other.entry_id != entry.entry_id
-    ):
-        return
-    user = await hass.auth.async_get_user(user_id)
-    if user is not None and not user.system_generated and not user.is_owner:
-        await hass.auth.async_remove_user(user)
+    pairings = hass.data.get(DATA_PAIRINGS)
+    lock = pairings.account_lock if pairings is not None else asyncio.Lock()
+    async with lock:
+        owned = async_revoke(hass, entry)
+        remaining = {
+            other.data[CONF_USER_ID]
+            for other in hass.config_entries.async_entries(DOMAIN)
+            if other.entry_id != entry.entry_id and other.data.get(CONF_USER_ID)
+        }
+        if user_id in remaining:
+            return
+        if not remaining:
+            ir.async_delete_issue(hass, DOMAIN, ACCOUNT_ISSUE)
+        user = await hass.auth.async_get_user(user_id)
+        if owned and user is not None and _dedicated(user, set()):
+            await hass.auth.async_remove_user(user)
 
 
 class Pairings:
@@ -269,7 +298,7 @@ class Pairings:
         """Initialize the pairing state."""
         self.hass = hass
         self._pending: dict[str, PendingPairing] = {}
-        self._issue_lock = asyncio.Lock()
+        self.account_lock = asyncio.Lock()
 
     def _forget(self, entry_id: str) -> None:
         """Drop expired codes and all codes of a panel."""
@@ -414,35 +443,87 @@ class Pairings:
             return set()
         return {normalized_address(str(result[4][0])) for result in results} - {""}
 
+    def _user_ids(self) -> set[str]:
+        """Return all recorded kiosk identities, including disabled panels."""
+        return {
+            user_id
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            if (user_id := entry.data.get(CONF_USER_ID))
+        }
+
+    def _check_account(self, user: User | None, new_token: str | None = None) -> bool:
+        """Pause sign-in and request a review if the account has changed."""
+        entries = self.hass.config_entries.async_entries(DOMAIN)
+        known = {
+            token_id
+            for entry in entries
+            if user is not None
+            and entry.data.get(CONF_USER_ID) == user.id
+            and (token_id := entry.data.get(CONF_REFRESH_TOKEN_ID))
+        }
+        if new_token:
+            known.add(new_token)
+        if (
+            user is not None
+            and (new_token is None or new_token in user.refresh_tokens)
+            and self._user_ids() <= {user.id}
+            and _dedicated(user, known)
+        ):
+            ir.async_delete_issue(self.hass, DOMAIN, ACCOUNT_ISSUE)
+            return True
+        for entry in entries:
+            async_revoke(self.hass, entry)
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ACCOUNT_ISSUE,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ACCOUNT_ISSUE,
+        )
+        return False
+
+    async def async_check_account(self, event: Event | None = None) -> None:
+        """Check the shared account at startup and when its administrator changes it."""
+        async with self.account_lock:
+            ids = self._user_ids()
+            if ids and (event is None or event.data.get("user_id") in ids):
+                self._check_account(
+                    await self.hass.auth.async_get_user(next(iter(ids)))
+                )
+
     async def async_issue_tokens(
         self, secret: str, client_id: str, remote_ip: str | None
     ) -> TokenResponse | None:
         """Serialize sign-ins and recheck the code after each wait."""
-        async with self._issue_lock:
+        async with self.account_lock:
             if (entry := self.pending_entry(secret)) is None:
                 return None
-            user_ids = [entry.data.get(CONF_USER_ID)] + [
-                other.data.get(CONF_USER_ID)
-                for other in self.hass.config_entries.async_entries(DOMAIN)
-            ]
-            for user_id in filter(None, user_ids):
-                user = await self.hass.auth.async_get_user(user_id)
-                if self.pending_entry(secret) is not entry:
-                    return None
-                if user is not None and user.is_active and not user.system_generated:
-                    break
+            ids = self._user_ids()
+            if ids:
+                user = await self.hass.auth.async_get_user(next(iter(ids)))
             else:
                 user = await self.hass.auth.async_create_user(
                     USER_NAME, group_ids=[GROUP_ID_USER], local_only=True
                 )
-                if self.pending_entry(secret) is not entry:
-                    return None
+            if self.pending_entry(secret) is not entry:
+                if not ids and user is not None and _dedicated(user, set()):
+                    await self.hass.auth.async_remove_user(user)
+                return None
+            if not self._check_account(user) or user is None:
+                del self._pending[secret]
+                return None
 
             refresh_token = await self.hass.auth.async_create_refresh_token(
                 user, client_id=client_id, client_name=entry.title
             )
-            if self.pending_entry(secret) is not entry:
+            if self.pending_entry(secret) is not entry or not self._check_account(
+                user, refresh_token.id
+            ):
                 self.hass.auth.async_remove_refresh_token(refresh_token)
+                self._pending.pop(secret, None)
+                if not ids and _dedicated(user, set()):
+                    await self.hass.auth.async_remove_user(user)
                 return None
             del self._pending[secret]
             async_revoke(self.hass, entry)

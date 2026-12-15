@@ -24,6 +24,10 @@
     }
   },
   "issues": {
+    "kiosk_account": {
+      "title": "Review the WallView kiosk account",
+      "description": "Kiosk sign-in is paused. Check the WallView user in Settings → People → Users. It must be an active, local-only regular user named WallView with no other sign-ins. If the change was intentional, leave sign-in off. To resume, restore the dedicated account and press “Sign in again” on each panel’s ESPHome device. If the user was removed or repurposed, remove all WallView entries and approve the panels again."
+    },
     "esphome_missing": {
       "title": "Add {name} in ESPHome",
       "description": "Kiosk sign-in for {name} is approved, but the panel is not set up in the ESPHome integration yet. Add the discovered panel in ESPHome; the kiosk is signed in as soon as it is connected."
