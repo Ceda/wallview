@@ -158,12 +158,26 @@ export class WallViewTile extends WallViewCard<TileConfig> {
     if (!config.entity || typeof config.entity !== "string") throw new Error("entity is required");
   }
 
-  private get stateObj(): HassEntity | undefined {
+  set hass(hass: HomeAssistant | undefined) {
+    super.hass = hass;
+    if (!this.#stateObj) this.#forget();
+  }
+
+  get hass(): HomeAssistant | undefined {
+    return super.hass;
+  }
+
+  #pressKey = (): string => {
+    const s = this.#stateObj;
+    return s ? [s.entity_id, tileKind(s), s.state, this.pending?.shown ?? s.state, s.attributes.supported_features, hasDetails(s), this.compact, this.#holds].join("|") : "";
+  };
+
+  get #stateObj(): HassEntity | undefined {
     return this.hass?.states[this.config?.entity];
   }
 
   protected onTap(target: HTMLElement): void {
-    const stateObj = this.stateObj;
+    const stateObj = this.#stateObj;
     const hass = this.hass;
     if (!stateObj || !hass) return;
     const action = target.dataset.press;
@@ -215,11 +229,11 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   get #holds(): boolean {
-    return !!this.config.hold && !!this.stateObj && tileKind(this.stateObj) === "run";
+    return !!this.config.hold && !!this.#stateObj && tileKind(this.#stateObj) === "run";
   }
 
   #holdClaim(target: HTMLElement): HoldClaim | undefined {
-    const stateObj = this.stateObj;
+    const stateObj = this.#stateObj;
     if (!this.#holds || !stateObj || this.disconnected || this.#running || stateObj.state === "unavailable" || target.dataset.hold !== stateObj.entity_id || !this.#hold.matches(stateObj)) return undefined;
     return { key: `${stateObj.entity_id}|${stateObj.state}`, action: stateObj.entity_id, ms: SCENE_HOLD_MS };
   }
@@ -232,7 +246,7 @@ export class WallViewTile extends WallViewCard<TileConfig> {
 
   #run(expected?: string): void {
     const hass = this.hass;
-    const stateObj = this.stateObj;
+    const stateObj = this.#stateObj;
     if (!hass || !stateObj || (expected && expected !== stateObj.entity_id) || this.disconnected || this.#running) return;
     const id = stateObj.entity_id;
     const domain = domainOf(id);
@@ -319,14 +333,14 @@ export class WallViewTile extends WallViewCard<TileConfig> {
   }
 
   updated(): void {
-    if (!this.stateObj) this.#forget();
-    this.#hold.rendered(this.stateObj);
+    this.press.bind(this.#pressKey);
+    this.#hold.rendered(this.#stateObj);
     this.toggleAttribute("compact", this.compact);
   }
 
   render() {
     const hass = this.hass;
-    const stateObj = this.stateObj;
+    const stateObj = this.#stateObj;
     if (!hass || !this.config) return nothing;
     if (!stateObj) return html`<div class="tile flat unavailable"><div class="ico">${icon("offc")}</div><div class="name">${this.config.entity}</div></div>`;
     const state = this.pending?.shown ?? stateObj.state;

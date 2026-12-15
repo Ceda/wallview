@@ -27,6 +27,19 @@ export class PressController {
   #pressTimer = 0;
   #longTimer = 0;
   #action?: string;
+  #read?: () => string;
+  #rendered?: string;
+
+  bind(read: () => string): void {
+    this.#read = read;
+    const key = read();
+    if (key !== this.#rendered) this.#reset();
+    this.#rendered = key;
+  }
+
+  #valid(target: HTMLElement): boolean {
+    return target.dataset.press === this.#action && target.isConnected && this.#read?.() === this.#rendered && !target.hasAttribute("disabled") && !target.hasAttribute("data-hold");
+  }
 
   readonly #host: HTMLElement;
   readonly #handlers: PressHandlers;
@@ -56,10 +69,11 @@ export class PressController {
   #down = (event: PointerEvent): void => {
     if (!event.isPrimary) return;
     const target = (event.composedPath().find((node) => node instanceof HTMLElement && node.matches(this.#selector)) as HTMLElement | undefined) ?? undefined;
-    if (!target || target.hasAttribute("disabled") || target.hasAttribute("data-hold")) return;
+    if (!target) return;
     this.#reset();
-    this.#target = target;
     this.#action = target.dataset.press;
+    if (!this.#valid(target)) return;
+    this.#target = target;
     this.#pointerId = event.pointerId;
     this.#x = event.clientX;
     this.#y = event.clientY;
@@ -69,7 +83,7 @@ export class PressController {
       this.#longTimer = window.setTimeout(() => {
         this.#long = true;
         this.#handlers.pressed(target, false);
-        this.#handlers.longPress?.(target);
+        if (this.#valid(target) && target.hasAttribute("data-long")) this.#handlers.longPress?.(target);
       }, LONG_PRESS_MS);
     }
   };
@@ -83,7 +97,7 @@ export class PressController {
     if (!this.#target || event.pointerId !== this.#pointerId) return;
     const target = this.#target;
     const long = this.#long;
-    const same = target.isConnected && target.dataset.press === this.#action && !target.hasAttribute("disabled") && !target.hasAttribute("data-hold");
+    const same = this.#valid(target);
     this.#reset();
     if (long || !same) return;
     this.#handlers.pressed(target, true);

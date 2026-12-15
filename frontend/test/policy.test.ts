@@ -19,6 +19,7 @@ const entities = [
   { id: "cover.right", area: "study", state: "closed", attributes: { device_class: "blind", supported_features: 15 } },
   { id: "scene.movie", area: "study", state: "2026-12-02T00:00:00Z" },
   { id: "scene.evening", state: "2026-12-02T00:00:00Z" },
+  { id: "media_player.tv", state: "playing", attributes: { supported_features: 16385 } },
   { id: "script.night", area: "study", state: "off" },
   { id: "humidifier.room", area: "study", state: "off" },
   { id: "humidifier.bath", area: "study", state: "on" },
@@ -57,6 +58,102 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   document.body.replaceChildren();
+});
+
+describe("ordinary tile presses", () => {
+  const cases = [
+    ["scene.movie", "scene.evening", "", "turn_on"],
+    ["script.night", "scene.movie", "", "turn_on"],
+    ["light.lamp", "light.desk", "", "turn_off"],
+    ["cover.blinds", "cover.shutter", "open", "open_cover"],
+    ["media_player.tv", "light.lamp", "", "media_pause"],
+  ] as const;
+
+  it.each(cases)("keeps a stable %s press across unrelated updates", async (entity, _, button, service) => {
+    const { hass, calls } = make();
+    const card = await mount("wallview-tile", { entity }, hass);
+    const node = button ? tileOf(card).querySelector("button")! : tileOf(card);
+    node.dispatchEvent(pointer("pointerdown"));
+    card.hass = { ...hass, states: { ...hass.states } };
+    await card.updateComplete;
+    node.dispatchEvent(pointer("pointerup"));
+    expect(calls).toEqual([expect.objectContaining({ service, target: { entity_id: entity } })]);
+  });
+
+  it("rejects a stale down even if the original config returns before release", async () => {
+    const { hass, calls } = make();
+    const config = { type: "custom:wallview-tile", entity: "scene.movie" };
+    const card = await mount("wallview-tile", config, hass);
+    card.setConfig({ ...config, entity: "scene.evening" });
+    tileOf(card).dispatchEvent(pointer("pointerdown"));
+    card.setConfig(config);
+    await card.updateComplete;
+    tileOf(card).dispatchEvent(pointer("pointerup"));
+    expect(calls).toEqual([]);
+  });
+
+  it("opens details once for a stable long press", async () => {
+    const { hass, calls } = make();
+    const card = await mount("wallview-tile", { entity: "media_player.tv" }, hass);
+    const opened = vi.fn();
+    card.addEventListener("wallview-details", opened);
+    tileOf(card).dispatchEvent(pointer("pointerdown"));
+    card.hass = { ...hass };
+    await card.updateComplete;
+    vi.advanceTimersByTime(650);
+    tileOf(card).dispatchEvent(pointer("pointerup"));
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([]);
+  });
+
+  for (const timing of ["before down", "before render", "after render"]) {
+    it.each(cases)("blocks retargeting %s " + timing, async (entity, next, button) => {
+      const { hass, calls } = make();
+      const card = await mount("wallview-tile", { entity }, hass);
+      const node = button ? tileOf(card).querySelector("button")! : tileOf(card);
+      const change = () => card.setConfig({ type: "custom:wallview-tile", entity: next });
+      if (timing === "before down") change();
+      node.dispatchEvent(pointer("pointerdown"));
+      vi.advanceTimersByTime(50);
+      if (timing !== "before down") change();
+      if (timing !== "before render") await card.updateComplete;
+      vi.advanceTimersByTime(10);
+      node.dispatchEvent(pointer("pointerup"));
+      expect(calls).toEqual([]);
+    });
+  }
+
+  for (const render of [false, true]) {
+    it.each([
+      ["light.lamp", "off", {}],
+      ["cover.blinds", "opening", {}],
+      ["cover.blinds", "open", { device_class: "garage" }],
+      ["media_player.tv", "paused", {}],
+      ["media_player.tv", "playing", { supported_features: 4096 }],
+    ] as const)("blocks a changed %s action with render=" + render, async (entity, state, attrs) => {
+      const { hass, calls } = make();
+      const card = await mount("wallview-tile", { entity }, hass);
+      const node = tileOf(card).querySelector("button") ?? tileOf(card);
+      node.dispatchEvent(pointer("pointerdown"));
+      const old = hass.states[entity];
+      card.hass = { ...hass, states: { ...hass.states, [entity]: { ...old, state, attributes: { ...old.attributes, ...attrs } } } };
+      if (render) await card.updateComplete;
+      node.dispatchEvent(pointer("pointerup"));
+      expect(calls).toEqual([]);
+    });
+
+    it("blocks retargeted long presses with render=" + render, async () => {
+      const { hass } = make();
+      const card = await mount("wallview-tile", { entity: "cover.blinds" }, hass);
+      const opened = vi.fn();
+      card.addEventListener("wallview-details", opened);
+      tileOf(card).dispatchEvent(pointer("pointerdown"));
+      card.setConfig({ type: "custom:wallview-tile", entity: "cover.shutter" });
+      if (render) await card.updateComplete;
+      vi.advanceTimersByTime(650);
+      expect(opened).not.toHaveBeenCalled();
+    });
+  }
 });
 
 describe("the strategy marks every card of a held target", () => {
@@ -480,7 +577,7 @@ describe("feedback of a tile and of Home follows the run it belongs to", () => {
     expect(scene(card).classList.contains("done")).toBe(true);
   });
 
-  it.each(["home", "tile"])("discards a late reply when the entity disappears on %s", async (kind) => {
+  it.each(["home", "tile", "tile without render"])("discards a late reply when the entity disappears on %s", async (kind) => {
     const { hass } = make();
     const replies = deferred(hass);
     const card = kind === "home" ? await home(hass) : await mount("wallview-tile", { entity: "scene.evening" }, hass);
@@ -488,7 +585,7 @@ describe("feedback of a tile and of Home follows the run it belongs to", () => {
     const states = { ...hass.states };
     delete states["scene.evening"];
     card.hass = { ...hass, states };
-    await card.updateComplete;
+    if (kind !== "tile without render") await card.updateComplete;
     card.hass = hass;
     await card.updateComplete;
     replies[0].resolve();
