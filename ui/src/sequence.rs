@@ -159,7 +159,7 @@ struct Player<'a> {
     under: Option<Vec<u8>>,
     buffers: [Vec<u8>; BUFFERS],
     next_event: usize,
-    fed: u64,
+    fed: [u64; 2],
     frames: usize,
 }
 
@@ -172,22 +172,21 @@ impl<'a> Player<'a> {
             under,
             buffers: std::array::from_fn(|_| vec![0; BUFFER_BYTES]),
             next_event: 0,
-            fed: 0,
+            fed: [0; 2],
             frames: 0,
         }
     }
 
     fn feed(&mut self, elapsed: u64) {
-        while self.fed <= elapsed + SPEECH_AHEAD {
-            for (source, from, to) in &self.scenario.sound {
-                let lead = if *source == Source::Speech { SPEECH_AHEAD } else { 0 };
-                if self.fed >= *from && self.fed < *to && self.fed <= elapsed + lead {
+        for (next, (kind, lead)) in self.fed.iter_mut().zip([(Source::Microphone, 0), (Source::Speech, SPEECH_AHEAD)]) {
+            while *next <= elapsed + lead {
+                if self.scenario.sound.iter().any(|&(source, from, to)| source == kind && (from..to).contains(next)) {
                     if let Some(stage) = &mut self.stage {
-                        stage.level(*source, syllable(self.fed), START + self.fed);
+                        stage.level(kind, syllable(*next), START + *next);
                     }
                 }
+                *next += BLOCK;
             }
-            self.fed += BLOCK;
         }
     }
 
@@ -219,13 +218,13 @@ impl<'a> Player<'a> {
         }
     }
 
-    fn step(&mut self, elapsed: u64) -> Option<usize> {
+    fn step(&mut self, elapsed: u64, glow: bool) -> Option<usize> {
         self.act(elapsed);
         self.feed(elapsed);
         let stage = self.stage.as_mut()?;
         let index = self.frames % BUFFERS;
         self.frames += 1;
-        stage.paint(index, &mut self.buffers[index], START + elapsed);
+        stage.paint_layers(index, &mut self.buffers[index], START + elapsed, glow);
         Some(index)
     }
 }
@@ -293,7 +292,7 @@ fn record(
     let mut player = Player::new(fonts, scenario, scenario.over_clock.then(|| below.clone()));
     let mut next = 0;
     for elapsed in (0..scenario.length).step_by(FRAME as usize) {
-        let Some(index) = player.step(elapsed) else {
+        let Some(index) = player.step(elapsed, true) else {
             continue;
         };
         if elapsed >= next {
@@ -353,22 +352,25 @@ pub fn bench(fonts: &Path) -> Result<(), String> {
     let clock = clock_picture(&fonts);
     voice_screen::background();
     println!("{:<26} {:>7} {:>8} {:>8} {:>8}", "scenario", "frames", "p50 ms", "p99 ms", "max ms");
-    let mut all = Vec::new();
-    for scenario in scenarios() {
-        let mut player = Player::new(&fonts, &scenario, scenario.over_clock.then(|| clock.clone()));
-        let mut times = Vec::new();
-        for elapsed in (0..scenario.length).step_by(FRAME as usize) {
-            let started = thread_time();
-            if player.step(elapsed).is_some() {
-                times.push(thread_time().saturating_sub(started));
+    for glow in [true, false] {
+        println!("glow and halo {}", if glow { "on" } else { "off" });
+        let mut all = Vec::new();
+        for scenario in scenarios() {
+            let mut player = Player::new(&fonts, &scenario, scenario.over_clock.then(|| clock.clone()));
+            let mut times = Vec::new();
+            for elapsed in (0..scenario.length).step_by(FRAME as usize) {
+                let started = thread_time();
+                if player.step(elapsed, glow).is_some() {
+                    times.push(thread_time().saturating_sub(started));
+                }
             }
+            times.sort_unstable();
+            report(scenario.name, &times);
+            all.append(&mut times);
         }
-        times.sort_unstable();
-        report(scenario.name, &times);
-        all.append(&mut times);
+        all.sort_unstable();
+        report("every frame", &all);
     }
-    all.sort_unstable();
-    report("every frame", &all);
     analog_bench(&fonts);
     Ok(())
 }
