@@ -11,14 +11,6 @@ LICENCE_PATH=LICENSES/LICENCE.rtlwifi-firmware.txt
 PATCH_SHA256=455f2616f050a377c6410f5d1b2c83737819b4d2a667288913a1fd7a6102f2ed
 CONFIG_SHA256=d327455f8bea779c461aab361eaa73fced3e488a6379a01d080fc883e8810213
 LICENCE_SHA256=a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e
-FLOW_CONFIG_SHA256=608cbd04c8a407cc4769f2203cb9bab62e4d5cb1755c6d5e97b8112d78e4f238
-
-UART_ENTRY_OFFSET=6
-UART_ENTRY_HEADER=0c0010
-FLOW_BYTE_OFFSET=21
-FLOW_BYTE_OFF=5b
-FLOW_BYTE_ON=5f
-FLOW_BYTE_ON_OCTAL=137
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 dir=${1:-$root/out/bluetooth-firmware}
@@ -33,10 +25,6 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
 	digest() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
 fi
-
-hex_at() {
-	od -An -v -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'
-}
 
 fetch() {
 	local path=$1 expected=$2 target=$3 url
@@ -55,13 +43,6 @@ fetch() {
 	fail "cannot fetch $path at $REVISION"
 }
 
-enable_flow_control() {
-	[ "$(hex_at "$1" "$UART_ENTRY_OFFSET" 3)" = "$UART_ENTRY_HEADER" ] || fail "$1 has no UART entry at byte $UART_ENTRY_OFFSET"
-	[ "$(hex_at "$1" "$FLOW_BYTE_OFFSET" 1)" = "$FLOW_BYTE_OFF" ] || fail "$1 does not have $FLOW_BYTE_OFF at byte $FLOW_BYTE_OFFSET"
-	printf "\\$FLOW_BYTE_ON_OCTAL" | dd of="$1" bs=1 seek="$FLOW_BYTE_OFFSET" count=1 conv=notrunc 2>/dev/null
-	[ "$(hex_at "$1" "$FLOW_BYTE_OFFSET" 1)" = "$FLOW_BYTE_ON" ] || fail "$1 does not have $FLOW_BYTE_ON at byte $FLOW_BYTE_OFFSET"
-}
-
 mkdir -p "$dir/download"
 dir=$(cd "$dir" && pwd)
 
@@ -76,10 +57,8 @@ cp "$dir/download/rtl8723ds_config.bin" "$dir/firmware/rtl_bt/rtl8723ds_config.b
 cp "$dir/download/LICENCE.rtlwifi-firmware.txt" "$dir/firmware/LICENCE.rtlwifi-firmware.txt"
 chmod 0644 "$dir/firmware/rtl_bt/rtl8723ds_fw.bin" "$dir/firmware/rtl_bt/rtl8723ds_config.bin" "$dir/firmware/LICENCE.rtlwifi-firmware.txt"
 
-enable_flow_control "$dir/firmware/rtl_bt/rtl8723ds_config.bin"
-
 [ "$(digest "$dir/firmware/rtl_bt/rtl8723ds_fw.bin")" = "$PATCH_SHA256" ] || fail "the patch changed while it was copied"
-[ "$(digest "$dir/firmware/rtl_bt/rtl8723ds_config.bin")" = "$FLOW_CONFIG_SHA256" ] || fail "the config with flow control has another SHA-256 than $FLOW_CONFIG_SHA256"
+[ "$(digest "$dir/firmware/rtl_bt/rtl8723ds_config.bin")" = "$CONFIG_SHA256" ] || fail "the config changed while it was copied"
 [ "$(digest "$dir/firmware/LICENCE.rtlwifi-firmware.txt")" = "$LICENCE_SHA256" ] || fail "the licence changed while it was copied"
 
 echo "$dir/firmware"
