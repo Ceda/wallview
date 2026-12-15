@@ -25,7 +25,7 @@ For an existing WallView installation, check [safety](#safety-first) and [the la
   - writing a slot while the system runs from it ([autoboot, slots and fallbacks](bring-up-guide.md#autoboot-slots-and-fallbacks));
   - flashing the touch controller ([flashing procedure](touch-controller.md#flashing-procedure), [`tools/touchfw/README.md`](../tools/touchfw/README.md));
   - changing the Zigbee radio firmware: the upgrade from the factory image is one-way, a generic Silicon Labs image locks the radio out, and a partial upload must never be reset or power-cycled ([way back](zigbee-radio-firmware.md#way-back)).
-- **There is no confirmed UART recovery.** The [search outside the shield](incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt) found no usable console. [Reported pads under the shield](board-nspanel-pro-86.md#debug-console) are unconfirmed. There is no known [MaskROM test point](board-nspanel-pro-86.md#maskrom) outside the shields on the 86.
+- **There is no confirmed UART recovery.** The [search outside the shield](incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt) found no usable console. A contributor confirmed the [console under the shield](board-nspanel-pro-86.md#debug-console) on another 86. There is no known [MaskROM test point](board-nspanel-pro-86.md#maskrom) outside the shields on the 86.
 
 ## Identify the layout
 
@@ -112,7 +112,7 @@ Steps marked **(SSH)** need a local build with `local/ssh/authorized_keys` or a 
 
 ## Nothing boots at all
 
-**No usable console was found outside the shield** in the [12 December UART search](incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt). [Issue #446](https://github.com/bzumik1/wallview/issues/446) reports labelled GND, RX and TX pads under the clipped-on SoC shield of an 86. Their voltage and function are [unconfirmed](board-nspanel-pro-86.md#debug-console).
+**No usable console was found outside the shield** in the [12 December UART search](incident-2026-11-11-recovery-boot.md#update-2026-12-12-uart-attempt). On a different NSPanel Pro 86, the contributor in [#446](https://github.com/bzumik1/wallview/issues/446) confirmed the [console under the clip-on shield](board-nspanel-pro-86.md#debug-console). We do not know whether a stuck panel reaches the U-Boot prompt or whether autoboot can be interrupted.
 
 - After a failed manual write or restore, [stop here](#if-a-write-failed). Do not use the former BCB or loader rewrite instructions.
 - On a previously working installation, only if golden may still be loadable and no write or firmware upload is in progress or interrupted, see the [breaker procedure](ota.md#breaker-procedure).

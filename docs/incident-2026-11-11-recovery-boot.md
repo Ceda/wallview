@@ -2,7 +2,7 @@
 
 ## Summary
 
-**The [12 December UART search](#update-2026-12-12-uart-attempt) found no usable console outside the shield.** The first panel lost USB Loader mode after we wrote `recovery` and `misc`. A verified backup exists, but we have no demonstrated way to restore it. The [pads reported under the SoC shield](board-nspanel-pro-86.md#debug-console) remain unconfirmed.
+**The [12 December UART search](#update-2026-12-12-uart-attempt) found no usable console outside the shield.** The first panel lost USB Loader mode after we wrote `recovery` and `misc`. A verified backup exists, but we have no demonstrated way to restore it. A contributor later confirmed the [SoC console under the shield](board-nspanel-pro-86.md#debug-console) on a different 86.
 
 ## What was written to the eMMC
 
@@ -29,8 +29,8 @@ This was our initial interpretation. [Tests on the second unit](#update-2026-11-
 |---|---|
 | BOOT button / UBOOT pad | does not work while our DTB is booted |
 | MaskROM via an eMMC test point | no eMMC line exposed outside the shields (see [board notes](board-nspanel-pro-86.md)); pad "A" tried, no effect |
-| Removing the shield | not attempted during this search. [Issue #446](https://github.com/bzumik1/wallview/issues/446) later reported a clipped-on SoC shield on an 86 |
-| UART console | tried 2026-12-12, no console found (see the update below) |
+| Removing the shield | We left it in place. The contributor in [#446](https://github.com/bzumik1/wallview/issues/446) lifted the clip-on SoC shield on their 86. |
+| UART console | No console found on the exposed pads tested on 12 December. The pads under the shield remain untested on panel 1. |
 
 <a name="recovery-procedure-once-a-usb-uart-adapter-is-available"></a>
 
@@ -72,12 +72,12 @@ Pads, voltages and the console pin analysis are in the [board notes](board-nspan
 
 ### Conclusion
 
-The test did not establish whether the SoC started. We could not recover the unit through any pad tested. The [reported pads under the shield](board-nspanel-pro-86.md#debug-console) were outside the search area. Neither UART nor MaskROM recovery has been demonstrated on this panel. The eMMC was unchanged.
+The test did not establish whether the SoC started. We could not recover the unit through any pad tested. The [console pads under the shield](board-nspanel-pro-86.md#debug-console) were outside the search area. Neither UART nor MaskROM recovery has been demonstrated on this panel. The eMMC was unchanged.
 
 ## Lessons
 
 - Every DTB booted through the vendor U-Boot must contain `saradc` and `adc-keys` with the download ("volume up") key, so the BOOT button keeps working.
-- Do not do blind boot experiments without a serial console. The plan's test station requires a USB-UART adapter for exactly this reason. On this board no console pad is confirmed yet (see the [board notes](board-nspanel-pro-86.md#debug-console)).
+- Do not do blind boot experiments without a serial console. The plan's test station requires a USB-UART adapter for exactly this reason. The [console on another 86](board-nspanel-pro-86.md#debug-console) does not show whether panel 1 reaches the U-Boot prompt.
 - Prefer a recovery path that does not depend on the image under test, for example the BCB `bootonce-bootloader` or a watchdog that clears `misc`.
 - Never write state that makes the vendor U-Boot select our image by itself (BCB in `misc`). Test without persistent changes first. Even a one-shot boot can start software that writes to the panel.
 - Have an independent review before any eMMC write that could remove the way back.
