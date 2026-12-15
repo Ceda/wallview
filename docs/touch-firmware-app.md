@@ -797,13 +797,26 @@ in row 0) and fetched 9 to 50 more words. It now multiplies sums of 48 to 767 by
 the divide's cycles in two-cycle load pads and `nop`s. Other sums still go through `__aeabi_idivmod` at the same
 cycles. The column loop and the pad loops of the copy and the average path are now word-aligned: a loop that starts
 on an odd halfword can cost one more fetch word per pass. `test_cb_row_instruction_and_fetch_counts` holds the most
-instructions and fetch words of one call with eight equal samples (levels 16 to 255, three rows) at 953 and 481 on
-the average path (before: 1059 and 581; the vendor's lowest instruction count there is 961), 321 and 165 on the keep
-path (322 and 179), 469 and 246 on the copy path (470 and 260). Reviewer's count over all conversion intervals of the
+instructions and fetch words of one call with eight equal samples (levels 16 to 255, three rows) at 954 and 482 on
+the average path (before: 1059 and 581; the vendor's lowest instruction count there is 961), 322 and 166 on the keep
+path (322 and 179), 470 and 247 on the copy path (470 and 260); V-t5's split return below adds the one instruction
+and halfword to each. Reviewer's count over all conversion intervals of the
 idle, touch, driver, three and palm scenarios at 0 wait states (3746 intervals, image `6f941c5a`): none fetches more
 words, executes more instructions or takes more cycles than the vendor's; before, 3025 fetched more words (up to
 +50) and 457 executed more instructions (up to +34). Taken branches alone are still higher in some `cb_row` calls;
 words, data beats and branches together never are.
+Interrupt wait in `cb_row` (V-t5). In the `word` model every new flash word costs N, so a run of `ldr rX, [sp]`
+pads, two loads per word, takes 4 + N cycles per word with only two instruction boundaries: an IRQ 4 that arrives
+waits in N + 2 of them. `palm` has many hits, and with the hit pad of 18 loads `main_scan` P(W>=1) was above the
+vendor's (V-t4, sweep of the class 5 corners: 0.4913 / 0.4858 at word N=1 b1 p0, 0.4983 / 0.4956 at line 8 N=2), while
+mean W, P(W>=2), P(W>=3) and max W were not. The hit pad is now twelve `ldr r3, [sp]` / `nop` pairs, 36 cycles at
+N = 0 as before and 3 + N per word. A first-row or last-row hit branches into its last six or four pairs, the same 18
+and 12 cycles as its own pad had, which keeps `beq .Lrow_average` in range. Per hit that is six more instructions and
+three more flash words, 3N more cycles, the same cycles at N = 0. The sweep of V-t4 at `palm` word N=2 b1 p1, not
+measured before, also found max W 12 against the vendor's 10: an exception that returns onto the return
+`pop {r4-r7, pc}` (9 cycles, 11 at N = 2 with the refill) makes it 13 with the word fetched again. The return is now
+`pop {r4-r7}` and `pop {pc}`. Its extra cycle comes off the copy and the average pad (179 and 316 cycles), whose
+remainder now ends in one `nop` in place of a load, so every timed path keeps its cycles at N = 0.
 `tests/test_asm.py` runs the nine asm functions above (`__aeabi_idivmod`, `cb_div`, `cb_mod`, `cb_row`,
 `raised_map_counter`, `noise_stat_cm` with both asm loops, `trk_smooth_post`, `publish`) and `zero_ram` in Unicorn
 without the ROM (the ROM calls they make return at once and are recorded): edge vectors, random vectors against the
