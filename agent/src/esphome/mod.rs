@@ -7,6 +7,7 @@ mod pairing;
 pub use pairing::Pairing;
 
 use std::io;
+use std::os::fd::AsRawFd;
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -246,25 +247,42 @@ pub struct Services {
 }
 
 pub fn serve(device: Device, keys: KeyStore, services: Services) {
-    keys.wait_for_access();
-    let listener = match TcpListener::bind(("0.0.0.0", PORT)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            crate::log_err!("cannot listen on port {PORT}: {error}");
+    loop {
+        keys.wait_for_access();
+        let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)) {
+            Ok(listener) => listener,
+            Err(error) => {
+                crate::log_err!("cannot listen on port {PORT}: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = listener.set_nonblocking(true) {
+            crate::log_err!("cannot configure ESPHome listener: {error}");
             std::process::exit(1);
         }
-    };
-    keys.advertise(&device);
-    for stream in listener.incoming().flatten() {
-        let device = device.clone();
-        let keys = keys.clone();
-        let services = services.clone();
-        thread::spawn(move || {
-            let peer = stream.peer_addr().map(|address| address.to_string()).unwrap_or_default();
-            if let Err(error) = handle_client(stream, &device, &keys, &services) {
-                crate::log_notice!("{peer}: {error}");
+        keys.advertise(&device);
+        while keys.pairing() != Pairing::Locked {
+            let mut ready = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
+                continue;
             }
-        });
+            let Ok((stream, _)) = listener.accept() else { continue };
+            if keys.pairing() == Pairing::Locked {
+                break;
+            }
+            let device = device.clone();
+            let keys = keys.clone();
+            let services = services.clone();
+            thread::spawn(move || {
+                let peer = stream.peer_addr().map(|address| address.to_string()).unwrap_or_default();
+                if let Err(error) = handle_client(stream, &device, &keys, &services) {
+                    crate::log_notice!("{peer}: {error}");
+                }
+            });
+        }
+        drop(listener);
+        keys.expire_setup(Instant::now());
+        keys.advertise(&device);
     }
 }
 
@@ -319,6 +337,9 @@ fn handle_client(
     let socket = stream.try_clone()?;
     socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let key_session = keys.snapshot();
+    if keys.pairing() == Pairing::Locked {
+        return Ok(());
+    }
     let connection = Connection::accept(stream, key_session.key, &device.node_name(), &device.id)?;
     socket.set_read_timeout(None)?;
     let _counted = key_session.key.is_some().then(KeyedConnection::open);
@@ -436,7 +457,7 @@ fn serve_client(
     let mut last_sensors = Instant::now();
     let mut last_states = Instant::now();
     loop {
-        if keys.generation() != key_session.generation {
+        if keys.generation() != key_session.generation || (key_session.key.is_none() && keys.pairing() != Pairing::Unprovisioned) {
             sender.close();
             return Ok(Ending::Closed);
         }
@@ -447,7 +468,7 @@ fn serve_client(
                 if key_session.key.is_some() {
                     *LAST_KEYED_MESSAGE.lock().unwrap() = Some(Instant::now());
                 }
-                if keys.generation() != key_session.generation {
+                if keys.generation() != key_session.generation || (key_session.key.is_none() && keys.pairing() != Pairing::Unprovisioned) {
                     sender.close();
                     return Ok(Ending::Closed);
                 }
@@ -1050,7 +1071,7 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                 .and_then(|request| base64::engine::general_purpose::STANDARD.decode(&request.key).ok())
                 .map_or(KeyChange::Reject, |key| key_change(&key, key_session.key.is_some()));
             let success = match change {
-                KeyChange::Store(key) => keys.store(key_session, key).is_ok(),
+                KeyChange::Store(key) => keys.install(key_session, key).is_ok(),
                 KeyChange::Clear => keys.remove_pairing(device, key_session).is_ok(),
                 KeyChange::Reject => false,
             };

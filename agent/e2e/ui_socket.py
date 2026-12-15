@@ -173,7 +173,7 @@ async def provision_and_watch():
     return before, keyed, key
 
 
-def locked_boot(agent, reason):
+def locked_boot(agent, reason, repair=None):
     process = subprocess.Popen([agent], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         for _ in range(50):
@@ -191,6 +191,12 @@ def locked_boot(agent, reason):
             ha = state["home_assistant"]
             if ha.get("pairing") != "locked" or ha["api_key"] or ha["connected"]:
                 sys.exit("FAIL wrong panel status while " + reason)
+            if repair:
+                repair()
+                client.settimeout(10)
+                if not wait_for(reader, lambda line: line["home_assistant"]["pairing"] == "paired", timeout=10):
+                    sys.exit("FAIL no recovery without restart")
+                print("PASS the same agent recovers the repaired key")
     finally:
         process.terminate()
         log, _ = process.communicate(timeout=5)
@@ -203,13 +209,15 @@ def locked_cases(agent):
     key = Path("/data/wallview/api.key")
     locked_boot(agent, "storage is starting")
     Path("/run/wallview/storage-ready").touch()
+    locked_boot(agent, "the key is absent")
     for reason, content in (("the key is malformed", "bad"), ("the key is zero", ZERO)):
         key.write_text(content)
         locked_boot(agent, reason)
         if key.read_text() != content:
             sys.exit("FAIL key file changed while " + reason)
+    key.write_bytes(base64.b64encode(os.urandom(32)))
     key.chmod(0)
-    locked_boot(agent, "the key file has no read permission")
+    locked_boot(agent, "the key file has no read permission", lambda: key.chmod(0o600))
     key.unlink()
     key.symlink_to("missing")
     locked_boot(agent, "the key is a dangling symlink")

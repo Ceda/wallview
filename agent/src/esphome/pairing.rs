@@ -4,6 +4,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 
@@ -27,8 +28,12 @@ impl Pairing {
     }
 }
 
-#[derive(PartialEq)]
+const SETUP_WINDOW: Duration = Duration::from_secs(120);
+const RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq)]
 enum Startup {
+    SetupUntil(Instant),
     WaitingForStorage,
     Ready,
     Locked,
@@ -54,10 +59,9 @@ fn check_writable(directory: &Path) -> io::Result<()> {
 }
 
 fn read_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let directory = settings_directory(path)?;
+    settings_directory(path)?;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            check_writable(directory)?;
             return Ok(None);
         }
         Ok(metadata) if !metadata.is_file() || metadata.mode() & 0o444 == 0 => {
@@ -67,7 +71,9 @@ fn read_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
         Ok(_) => {}
     }
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-    storage::make_private(path)?;
+    if file.metadata()?.mode() & 0o777 != 0o600 {
+        storage::make_private(path)?;
+    }
     let mut text = String::new();
     file.take(65).read_to_string(&mut text)?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid API key");
@@ -110,80 +116,103 @@ impl KeyStore {
 
     fn read_from_volume(&self) {
         let mut startup = self.access.startup.lock().unwrap();
-        if *startup != Startup::WaitingForStorage {
+        if matches!(*startup, Startup::Ready | Startup::SetupUntil(_)) {
             return;
         }
+        let first = *startup == Startup::WaitingForStorage;
+        *startup = Startup::Locked;
         match read_key(Path::new(&self.path)) {
-            Ok(key) => {
-                *self.key.lock().unwrap() = key;
+            Ok(Some(key)) => {
+                *self.key.lock().unwrap() = Some(key);
                 *startup = Startup::Ready;
             }
-            Err(error) => {
-                *startup = Startup::Locked;
-                crate::log_err!("ESPHome pairing locked: cannot load {}: {error}", self.path);
-            }
+            Ok(None) if first => crate::log_notice!("ESPHome pairing locked: local confirmation required"),
+            Err(error) if first => crate::log_err!("ESPHome pairing locked: cannot load {}: {error}", self.path),
+            _ => {}
         }
     }
 
     pub fn pairing(&self) -> Pairing {
-        if *self.access.startup.lock().unwrap() != Startup::Ready {
-            Pairing::Locked
-        } else if self.current().is_some() {
-            Pairing::Paired
-        } else {
-            Pairing::Unprovisioned
+        match *self.access.startup.lock().unwrap() {
+            Startup::Ready => Pairing::Paired,
+            Startup::SetupUntil(until) if Instant::now() < until => Pairing::Unprovisioned,
+            _ => Pairing::Locked,
         }
     }
 
     pub(super) fn wait_for_access(&self) {
-        if *self.access.startup.lock().unwrap() == Startup::WaitingForStorage {
+        loop {
             storage::wait_until_ready("ESPHome");
             self.read_from_volume();
-        }
-        let mut startup = self.access.startup.lock().unwrap();
-        while *startup != Startup::Ready {
-            startup = self.access.changed.wait(startup).unwrap();
+            let startup = self.access.startup.lock().unwrap();
+            if matches!(*startup, Startup::Ready | Startup::SetupUntil(_)) {
+                return;
+            }
+            drop(self.access.changed.wait_timeout(startup, RETRY).unwrap());
         }
     }
 
     pub(super) fn advertise(&self, device: &Device) {
         let mut advertisement = self.advertisement.lock().unwrap();
         *advertisement = None;
-        *advertisement = mdns::Advertisement::start(device, self.current().is_some());
+        let pairing = self.pairing();
+        if pairing != Pairing::Locked {
+            *advertisement = mdns::Advertisement::start(device, pairing == Pairing::Paired);
+        }
+    }
+
+    pub(super) fn expire_setup(&self, now: Instant) {
+        let mut startup = self.access.startup.lock().unwrap();
+        if matches!(*startup, Startup::SetupUntil(until) if now >= until) {
+            *startup = Startup::Locked;
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn install(&self, session: KeySession, key: [u8; 32]) -> io::Result<()> {
+        let mut startup = self.access.startup.lock().unwrap();
+        match (*startup, session.key) {
+            (Startup::Ready, Some(_)) => {}
+            (Startup::SetupUntil(until), None) if Instant::now() < until => {}
+            _ => return Err(io::Error::other("pairing is closed")),
+        }
+        self.store(session, key)?;
+        *startup = Startup::Ready;
+        Ok(())
     }
 
     pub(super) fn remove_pairing(&self, device: &Device, session: KeySession) -> io::Result<()> {
+        let mut startup = self.access.startup.lock().unwrap();
+        self.check(session)?;
         device.invalidate_sign_in()?;
         self.clear(session)?;
+        *startup = Startup::Locked;
         crate::radio::forget_rest_client();
         device.tokens.sign_out();
         Ok(())
     }
 
-    #[expect(dead_code)]
-    pub fn clear_after_local_confirmation(&self, device: &Device) -> io::Result<()> {
-        let already_serving = self.confirm_removal(storage::ready(), |session| {
-            self.remove_pairing(device, session)?;
+    pub fn confirm_setup(&self, device: &Device) -> io::Result<()> {
+        self.open_setup(storage::ready(), || {
+            device.invalidate_sign_in()?;
+            crate::radio::forget_rest_client();
+            device.tokens.sign_out();
             device.restart_kiosk_signed_out();
             Ok(())
-        })?;
-        if already_serving {
-            self.advertise(device);
-        }
-        Ok(())
+        })
     }
 
-    fn confirm_removal(&self, ready: bool, remove: impl FnOnce(KeySession) -> io::Result<()>) -> io::Result<bool> {
+    fn open_setup(&self, ready: bool, reset: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut startup = self.access.startup.lock().unwrap();
-        if !ready || *startup == Startup::WaitingForStorage {
-            return Err(io::Error::other("settings storage is not ready"));
+        if !ready || *startup != Startup::Locked || read_key(Path::new(&self.path))?.is_some() {
+            return Err(io::Error::other("setup requires ready storage and an absent key"));
         }
         check_writable(settings_directory(Path::new(&self.path))?)?;
-        remove(self.snapshot())?;
-        let already_serving = *startup == Startup::Ready;
-        *startup = Startup::Ready;
+        reset()?;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *startup = Startup::SetupUntil(Instant::now() + SETUP_WINDOW);
         self.access.changed.notify_all();
-        Ok(already_serving)
+        Ok(())
     }
 }
 
@@ -202,11 +231,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_key_in_a_writable_settings_directory_is_unprovisioned() {
+    fn missing_or_damaged_keys_stay_locked() {
         let directory = scratch("missing");
         let path = directory.join("api.key");
         let load = || KeyStore::load(path.to_str().unwrap());
-        assert_eq!(load().pairing(), Pairing::Unprovisioned);
+        assert_eq!(load().pairing(), Pairing::Locked);
         for data in [b"".as_slice(), b"broken", &[0xff], &[b'x'; 65]] {
             fs::write(&path, data).unwrap();
             assert_eq!(load().pairing(), Pairing::Locked);
@@ -222,12 +251,42 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_key_and_a_recreated_volume_both_need_confirmation() {
+        let directory = scratch("loss");
+        let path = directory.join("api.key");
+        let load = || KeyStore::load(path.to_str().unwrap());
+        fs::write(&path, base64::engine::general_purpose::STANDARD.encode([9; 32])).unwrap();
+        assert_eq!(load().pairing(), Pairing::Paired);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load().pairing(), Pairing::Locked);
+        fs::remove_dir_all(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(load().pairing(), Pairing::Locked);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_read_failure_recovers_only_to_a_verified_key_in_the_same_process() {
+        let directory = scratch("retry");
+        let path = directory.join("api.key");
+        fs::write(&path, base64::engine::general_purpose::STANDARD.encode([9; 32])).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        let keys = KeyStore::load(path.to_str().unwrap());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        keys.read_from_volume();
+        assert_eq!(keys.current(), Some([9; 32]));
+        assert_eq!(keys.pairing(), Pairing::Paired);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn late_storage_loads_the_existing_pairing_before_serving() {
         let directory = scratch("delayed");
         let path = directory.join("api.key");
         let keys = KeyStore::waiting(path.to_str().unwrap());
         assert_eq!(keys.pairing(), Pairing::Locked);
-        assert!(keys.confirm_removal(true, |_| panic!()).is_err());
+        assert!(keys.open_setup(true, || panic!()).is_err());
         fs::write(&path, base64::engine::general_purpose::STANDARD.encode([8; 32])).unwrap();
         keys.read_from_volume();
         assert_eq!(keys.pairing(), Pairing::Paired);
@@ -236,25 +295,42 @@ mod tests {
     }
 
     #[test]
-    fn local_removal_requires_storage_and_success_before_releasing_the_listener() {
-        let directory = scratch("recovery");
+    fn setup_expires_and_an_old_connection_cannot_use_another_window() {
+        let directory = scratch("window");
         let path = directory.join("api.key");
-        fs::write(&path, b"broken").unwrap();
         let keys = KeyStore::load(path.to_str().unwrap());
+        assert!(keys.install(keys.snapshot(), [8; 32]).is_err());
+        assert!(keys.open_setup(false, || panic!()).is_err());
+        assert!(keys.open_setup(true, || Err(io::Error::other("cannot sign out"))).is_err());
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        keys.open_setup(true, || Ok(())).unwrap();
+        assert_eq!(keys.pairing(), Pairing::Unprovisioned);
+        assert!(keys.open_setup(true, || panic!()).is_err());
         let stale = keys.snapshot();
+        keys.expire_setup(Instant::now() + SETUP_WINDOW);
         assert_eq!(keys.pairing(), Pairing::Locked);
-        assert!(keys.confirm_removal(false, |_| panic!()).is_err());
-        assert!(keys.confirm_removal(true, |_| Err(io::Error::other("cannot clear"))).is_err());
-        assert_eq!(keys.pairing(), Pairing::Locked);
-        assert_eq!(fs::read(&path).unwrap(), b"broken");
-        assert!(!keys.confirm_removal(true, |session| keys.clear(session)).unwrap());
-        assert_eq!(keys.pairing(), Pairing::Unprovisioned);
+        assert!(keys.install(stale, [8; 32]).is_err());
+        keys.open_setup(true, || Ok(())).unwrap();
+        assert!(keys.install(stale, [8; 32]).is_err());
         assert!(!path.exists());
-        assert!(keys.store(stale, [8; 32]).is_err());
-        keys.store(keys.snapshot(), [8; 32]).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn only_one_concurrent_setup_can_commit() {
+        let directory = scratch("single");
+        let path = directory.join("api.key");
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        let session = keys.snapshot();
+        let attempts = [8, 9].map(|marker| {
+            let keys = keys.clone();
+            std::thread::spawn(move || keys.install(session, [marker; 32]))
+        });
+        assert_eq!(attempts.map(|attempt| attempt.join().unwrap()).iter().filter(|result| result.is_ok()).count(), 1);
         assert_eq!(keys.pairing(), Pairing::Paired);
-        assert!(keys.confirm_removal(true, |session| keys.clear(session)).unwrap());
-        assert_eq!(keys.pairing(), Pairing::Unprovisioned);
+        assert_eq!(read_key(&path).unwrap(), keys.current());
+        assert!(keys.open_setup(true, || panic!()).is_err());
         fs::remove_dir_all(&directory).unwrap();
     }
 }
