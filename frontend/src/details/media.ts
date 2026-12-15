@@ -92,7 +92,8 @@ export class WallViewMediaDetail extends WallViewDetail {
   }
 
   protected flushPending(): void {
-    this.throttle.settle();
+    if (this.drag && !this.isConnected) this.resetVolume();
+    else this.throttle.settle();
   }
 
   protected resetState(): void {
@@ -150,7 +151,8 @@ export class WallViewMediaDetail extends WallViewDetail {
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
-    if (!this.drag && Date.now() >= this.ignoreUntil) this.volume = undefined;
+    if (this.inactive || !(this.features() & VOLUME_SET)) this.resetVolume();
+    else if (!this.drag && Date.now() >= this.ignoreUntil) this.volume = undefined;
   }
 
   private track(): HTMLElement | null {
@@ -194,7 +196,7 @@ export class WallViewMediaDetail extends WallViewDetail {
   private sendVolume(): void {
     const s = this.stateObj;
     if (this.dropIfInactive()) return;
-    if (!s || !this.hass || this.volume === undefined) return;
+    if (!s || !this.hass || this.volume === undefined || !(this.features() & VOLUME_SET)) return;
     this.ignoreUntil = Date.now() + ECHO_IGNORE_MS;
     this.hass.callService("media_player", "volume_set", { volume_level: Math.round(this.volume * 100) / 100 }, { entity_id: s.entity_id });
   }
