@@ -14,7 +14,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
-from .const import CONF_SHOW_DASHBOARD, DOMAIN
+from .const import CONF_GENERATE_FILLERS, CONF_SHOW_DASHBOARD, DOMAIN
 from .dashboard import (
     DashboardUrlError,
     async_apply_dashboard_option,
@@ -51,12 +51,20 @@ class WallViewConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask the user to approve the kiosk sign-in."""
+        """Ask for kiosk approval and separate consent to synthesize filler words."""
         if user_input is not None:
-            return self.async_create_entry(title=self._name, data={})
-        self._set_confirm_only()
+            return self.async_create_entry(
+                title=self._name,
+                data={
+                    CONF_GENERATE_FILLERS: user_input.get(CONF_GENERATE_FILLERS, False)
+                },
+            )
         return self.async_show_form(
-            step_id="confirm", description_placeholders={"name": self._name}
+            step_id="confirm",
+            description_placeholders={"name": self._name},
+            data_schema=probatio.Schema(
+                {probatio.Required(CONF_GENERATE_FILLERS, default=False): bool}
+            ),
         )
 
     async def async_step_user(

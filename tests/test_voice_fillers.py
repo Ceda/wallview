@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import time
 from typing import Any
 from unittest.mock import patch
 import wave
@@ -37,12 +38,17 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.components.assist_pipeline import async_update_pipeline
 from homeassistant.components.assist_pipeline.pipeline import async_get_pipeline
 from homeassistant.components.tts import TextToSpeechEntity, TtsAudioType
 from homeassistant.components.tts.const import DATA_COMPONENT, DATA_TTS_MANAGER
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.core import Context, HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+)
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -613,7 +619,7 @@ async def test_selects(
 
     hass.states.async_set("select.panel_pipeline", "Gone")
     await _settle(hass)
-    assert panel.uses[-1]["key"] == czech
+    assert panel.uses[-1]["key"] == ""
 
 
 async def test_engine_removed_and_added(
@@ -1070,10 +1076,21 @@ async def test_regenerate(
     assert len(speech.spoken) == 2 * len(CZECH)
 
     forget_recent_speech()
-    await hass.services.async_call(
-        DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
-    )
-    await _settle(hass)
+    with patch.object(voice_fillers, "time", wraps=time) as clock:
+        now = time.monotonic()
+        clock.monotonic.return_value = now + 290
+        with pytest.raises(ServiceValidationError) as error:
+            await hass.services.async_call(
+                DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
+            )
+        assert error.value.translation_key == "regeneration_rate_limit"
+        await _settle(hass)
+        assert len(panel.commits) == 2
+        clock.monotonic.return_value = now + 300
+        await hass.services.async_call(
+            DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
+        )
+        await _settle(hass)
     assert len(panel.commits) == 3
     assert len(speech.spoken) == 3 * len(CZECH)
 
@@ -1285,3 +1302,122 @@ def test_rejected_audio(data: bytes, reason: str) -> None:
     """Test audio the panel cannot play as a filler word."""
     with pytest.raises(RejectedAudioError, match=reason):
         prepare(data)
+
+
+@pytest.mark.parametrize(
+    "selection", [None, "unknown", "unavailable", "Gone", "Duplicate"]
+)
+async def test_unresolved_pipeline(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+    selection: str | None,
+) -> None:
+    """Only explicit, unambiguous pipeline choices can start synthesis."""
+    if selection is None:
+        hass.states.async_remove("select.panel_pipeline")
+    else:
+        if selection == "Duplicate":
+            data = async_get_pipeline(hass).to_json()
+            del data["id"]
+            data["name"] = selection
+            for _ in range(2):
+                await hass.data["assist_pipeline"].pipeline_store.async_create_item(
+                    dict(data)
+                )
+        hass.states.async_set("select.panel_pipeline", selection)
+    await _setup(hass, wallview_entry)
+    await hass.services.async_call(
+        DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
+    )
+    await _settle(hass)
+    assert not speech.spoken
+    assert panel.uses[-1]["key"] == ""
+    hass.states.async_set("select.panel_pipeline", "preferred")
+    await _settle(hass)
+    assert panel.commits
+
+
+@pytest.mark.parametrize("consent", [False, True])
+async def test_generation_consent(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    panel_device: dr.DeviceEntry,
+    wallview_entry: MockConfigEntry,
+    consent: bool,
+) -> None:
+    """A panel's setup choice applies to automatic and manual generation."""
+    hass.config_entries.async_update_entry(
+        wallview_entry, data={"generate_fillers": consent}
+    )
+    await _setup(hass, wallview_entry)
+    assert bool(speech.spoken) is consent
+    assert bool(panel.uses[-1]["key"]) is consent
+    assert bool(panel.uses[-1]["key_2"]) is consent
+    hass.bus.async_fire(EVENT_VOICE_FILLERS_WANTED, {"device_id": panel_device.id})
+    await hass.services.async_call(
+        DOMAIN, SERVICE_REGENERATE_VOICE_FILLERS, blocking=True
+    )
+    await _settle(hass)
+    assert len(panel.commits) == (2 if consent else 0)
+    assert bool(speech.spoken) is consent
+
+
+async def test_regeneration_permissions(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    panel_device: dr.DeviceEntry,
+    wallview_entry: MockConfigEntry,
+) -> None:
+    """Only administrators can regenerate, with a shared limit across reloads."""
+    await _setup(hass, wallview_entry)
+    user = await hass.auth.async_create_user("User", group_ids=[GROUP_ID_USER])
+    admin = await hass.auth.async_create_user("Admin", group_ids=[GROUP_ID_ADMIN])
+
+    async def regenerate(user_id: str, device: bool = False) -> None:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_REGENERATE_VOICE_FILLERS,
+            {"device_id": panel_device.id} if device else {},
+            context=Context(user_id=user_id),
+            blocking=True,
+        )
+
+    with pytest.raises(Unauthorized):
+        await regenerate(user.id)
+    await regenerate(admin.id)
+    with pytest.raises(ServiceValidationError):
+        await regenerate(admin.id, device=True)
+    await _settle(hass)
+    assert len(panel.commits) == 2
+    assert await hass.config_entries.async_reload(wallview_entry.entry_id)
+    await _settle(hass)
+    with pytest.raises(ServiceValidationError):
+        await regenerate(admin.id)
+    assert len(panel.commits) == 2
+
+
+async def test_selection_lost_while_waiting(
+    hass: HomeAssistant,
+    speech: FakeTTS,
+    panel: FakePanel,
+    wallview_entry: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recheck the selection before paying for a phrase after a quiet wait."""
+    monkeypatch.setattr(voice_fillers, "QUIET_SECONDS", 0.05)
+    hass.states.async_set("assist_satellite.kitchen", "processing")
+    hass.states.async_set("select.panel_pipeline", async_get_pipeline(hass).name)
+    store = hass.data["assist_pipeline"].pipeline_store
+    with patch.object(store, "async_add_listener", side_effect=AttributeError):
+        assert await hass.config_entries.async_setup(wallview_entry.entry_id)
+        await _until(lambda: panel.uses)
+    assert panel.uses[-1]["key"]
+    await _update_pipeline(hass, name="Renamed")
+    hass.states.async_set("assist_satellite.kitchen", "idle")
+    await _settle(hass)
+    assert not speech.spoken
+    assert panel.uses[-1]["key"] == ""

@@ -3,7 +3,13 @@
     "flow_title": "Přihlášení kiosku {name}",
     "step": {
       "confirm": {
-        "description": "Přihlašovat kiosek panelu {name} do Home Assistantu automaticky? Vytvoří se uživatel Home Assistantu „WallView“ (bez práv správce, jen z místní sítě) a panel zobrazí jeho dashboardy bez zadávání hesla. Samotný panel je zařízením integrace ESPHome; přidej ho i tam, přihlášení se odešle, jakmile jsou nastavené obě. Tato integrace žádné vlastní zařízení nepřidává. Pro nové přihlášení kiosku později stiskni „Sign in again“ na zařízení panelu v ESPHome. Dashboard WallView na panelu zapneš přes Konfigurovat u této položky."
+        "description": "Přihlašovat kiosek panelu {name} do Home Assistantu automaticky? Vytvoří se uživatel Home Assistantu „WallView“ (bez práv správce, jen z místní sítě) a panel zobrazí jeho dashboardy bez zadávání hesla. Samotný panel je zařízením integrace ESPHome; přidej ho i tam, přihlášení se odešle, jakmile jsou nastavené obě. Tato integrace žádné vlastní zařízení nepřidává. Pro nové přihlášení kiosku později stiskni „Sign in again“ na zařízení panelu v ESPHome. Dashboard WallView na panelu zapneš přes Konfigurovat u této položky.",
+        "data": {
+          "generate_fillers": "Generovat výplňová slova pomocí Assist"
+        },
+        "data_description": {
+          "generate_fillers": "Vybraná služba převodu textu na řeč může účtovat poplatek za každou sadu krátkých frází, i po změně hlasu. Fráze se generují, i když je přehrávání vypnuté."
+        }
       }
     },
     "abort": {
@@ -21,6 +27,9 @@
     },
     "not_a_panel": {
       "message": "Toto zařízení není panel WallView."
+    },
+    "regeneration_rate_limit": {
+      "message": "Od poslední žádosti o nové vygenerování počkej pět minut. Limit platí pro všechny panely dohromady."
     }
   },
   "issues": {
@@ -76,7 +85,7 @@
   "services": {
     "regenerate_voice_fillers": {
       "name": "Znovu vygenerovat výplňová slova",
-      "description": "Znovu namluví výplňová slova panelu hlasem z jeho Assist pipeline a pošle je do panelu.",
+      "description": "Znovu vygeneruje výplňová slova pro panely, u kterých je generování povolené. Služba převodu textu na řeč může být placená. Akci může spustit jen správce, a to jednou za pět minut pro všechny panely dohromady.",
       "fields": {
         "device_id": {
           "name": "Panel",

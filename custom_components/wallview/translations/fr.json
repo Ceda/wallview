@@ -3,7 +3,13 @@
     "flow_title": "Connexion du kiosque de {name}",
     "step": {
       "confirm": {
-        "description": "Connecter automatiquement le kiosque de {name} à Home Assistant ? Un utilisateur Home Assistant « WallView » (sans droits d'administrateur, réseau local uniquement) est créé et le panneau affiche ses tableaux de bord sans saisie de mot de passe. Le panneau lui-même est un appareil de l'intégration ESPHome ; ajoutez-le aussi là-bas, la connexion est envoyée une fois les deux configurés. Cette intégration n'ajoute aucun appareil. Pour reconnecter le kiosque plus tard, appuyez sur « Sign in again » sur l'appareil ESPHome du panneau. Pour afficher le tableau de bord WallView sur le panneau, utilisez Configurer sur cette entrée."
+        "description": "Connecter automatiquement le kiosque de {name} à Home Assistant ? Un utilisateur Home Assistant « WallView » (sans droits d'administrateur, réseau local uniquement) est créé et le panneau affiche ses tableaux de bord sans saisie de mot de passe. Le panneau lui-même est un appareil de l'intégration ESPHome ; ajoutez-le aussi là-bas, la connexion est envoyée une fois les deux configurés. Cette intégration n'ajoute aucun appareil. Pour reconnecter le kiosque plus tard, appuyez sur « Sign in again » sur l'appareil ESPHome du panneau. Pour afficher le tableau de bord WallView sur le panneau, utilisez Configurer sur cette entrée.",
+        "data": {
+          "generate_fillers": "Générer les mots de remplissage avec Assist"
+        },
+        "data_description": {
+          "generate_fillers": "Le service de synthèse vocale choisi peut facturer chaque série de phrases courtes, y compris après un changement de voix. Les phrases peuvent être générées même si la lecture est désactivée."
+        }
       }
     },
     "abort": {
@@ -21,6 +27,9 @@
     },
     "not_a_panel": {
       "message": "Cet appareil n'est pas un panneau WallView."
+    },
+    "regeneration_rate_limit": {
+      "message": "Attendez cinq minutes après la dernière demande de régénération. Cette limite est commune à tous les panneaux."
     }
   },
   "issues": {
@@ -76,7 +85,7 @@
   "services": {
     "regenerate_voice_fillers": {
       "name": "Régénérer les mots de remplissage",
-      "description": "Synthétise à nouveau les mots de remplissage d'un panneau avec la synthèse vocale de son pipeline Assist et les envoie au panneau.",
+      "description": "Régénère les mots de remplissage des panneaux pour lesquels la génération est activée. Le service de synthèse vocale peut facturer cette opération. Seuls les administrateurs peuvent lancer cette action, une fois toutes les cinq minutes pour l’ensemble des panneaux.",
       "fields": {
         "device_id": {
           "name": "Panneau",
