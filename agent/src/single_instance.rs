@@ -100,10 +100,12 @@ mod tests {
             .spawn()
             .unwrap();
         let output = BufReader::new(holder.stdout.take().unwrap());
-        assert!(output.lines().map_while(Result::ok).any(|line| line == "locked"));
-        assert_eq!(acquire(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let announced = output.lines().map_while(Result::ok).any(|line| line == "locked");
+        let refusal = acquire(&path).err().map(|error| error.kind());
         holder.kill().unwrap();
         holder.wait().unwrap();
+        assert!(announced);
+        assert_eq!(refusal, Some(io::ErrorKind::WouldBlock));
         drop(acquire(&path).unwrap());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

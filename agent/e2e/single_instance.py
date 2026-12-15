@@ -34,8 +34,21 @@ def wait_until_serving():
 
 
 def socket_identity():
-    status = os.stat(SOCKET)
+    try:
+        status = os.stat(SOCKET)
+    except FileNotFoundError:
+        return None
     return status.st_ino, status.st_mtime_ns
+
+
+def wait_for_new_socket(old):
+    deadline = time.time() + TIMEOUT
+    while time.time() < deadline:
+        identity = socket_identity()
+        if identity not in (None, old) and serving():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def run(*arguments):
@@ -71,8 +84,7 @@ def main():
     first.send_signal(signal.SIGKILL)
     first.wait(TIMEOUT)
     third = start_agent()
-    check("an agent starts at once after the first one was killed", wait_until_serving() and third.poll() is None)
-    check("the restarted agent made its own socket", socket_identity() != identity)
+    check("an agent starts at once after the first one was killed and makes its own socket", wait_for_new_socket(identity) and third.poll() is None)
     refused_again = run()
     check("the restarted agent holds the lock", refused_again.returncode != 0 and third.poll() is None and serving())
 
