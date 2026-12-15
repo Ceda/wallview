@@ -12,6 +12,8 @@
 
 Dashboard URL: as long as `/data/wallview/url` does not exist, the agent looks for Home Assistant over mDNS (`_home-assistant._tcp`, 10 s, again every minute) and writes its `internal_url`, or `http://<IPv4>:<port>` when that is empty; the kiosk then restarts with it. The rootfs has no mDNS name resolution, so `homeassistant.local` (the fallback default) does not resolve on the panel. Tested with Home Assistant 2026.11.3 in the build VM.
 
+Setup connections handle Hello, device information, keepalive and disconnect. Only the bootstrap Noise connection can set the initial key. To list entities, subscribe or issue commands, Home Assistant reconnects with the stored key. Other requests during setup close that connection. A client with the stored key can rotate or clear it. An all-zero key in the key file is invalid.
+
 To hand the panel to another Home Assistant, delete `/data/wallview/api.key` and restart the agent.
 
 The panel identifies itself honestly: manufacturer "WallView", model "Sonoff NSPanel Pro", project "WallView.WallView OS" with the agent version, platform `HOST`. ESPHome firmware updates do not apply to it; WallView OS updates are offered and installed through the `update` entity "WallView OS" of the same API ([OTA](ota.md#agent-and-home-assistant)).

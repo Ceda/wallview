@@ -5,11 +5,12 @@ import sys
 
 from aioesphomeapi import APIClient
 
+from pairing import ZERO, refused_during_setup
+
 HOST = "127.0.0.1"
 DATA = sys.argv[1]
 KEY_FILE = os.path.join(DATA, "api.key")
 SIGN_IN_FILE = os.path.join(DATA, "sign-in")
-ZERO = base64.b64encode(bytes(32)).decode()
 
 
 def sign_in_generation():
@@ -29,25 +30,47 @@ async def main():
     results = []
     new_key = base64.b64encode(os.urandom(32))
 
-    client = await session(ZERO)
+    for label, psk in (("plaintext", None), ("bootstrap Noise", ZERO)):
+        for name, command in (
+            ("entity listing", lambda api: api.list_entities_services()),
+            ("mode", lambda api: api.select_command(23, "Button only")),
+            ("mute", lambda api: api.switch_command(57, True)),
+            ("Listen", lambda api: api.button_command(25)),
+            ("states", lambda api: api.subscribe_states(lambda state: None)),
+            ("voice", lambda api: api.subscribe_voice_assistant(handle_start=None, handle_stop=None)),
+        ):
+            results.append((f"{label} setup closes on {name}", await refused_during_setup(command, psk)))
+
+    client = await session(None)
     info = await client.device_info()
+    results.append(("plaintext discovery offers provisioning", info.api_encryption_provisionable))
+    await client.disconnect()
+    refused = await refused_during_setup(lambda api: api.noise_encryption_set_key(new_key), None)
+    if not refused or os.path.exists(KEY_FILE):
+        sys.exit("FAIL plaintext setup must leave the panel ready for Noise provisioning")
+    results.append(("initial key provisioning requires Noise", True))
+
+    client = await session(ZERO)
     refused = await client.noise_encryption_set_key(b"")
     results.append(("empty key refused on a zero-psk session", refused is False))
     stored = await client.noise_encryption_set_key(new_key)
     results.append(("key stored", stored is True and os.path.exists(KEY_FILE)))
-    await client.disconnect()
+    client.force_disconnect()
     await asyncio.sleep(1)
 
     before = sign_in_generation()
     client = await session(new_key.decode())
     info = await client.device_info()
     results.append(("encrypted session with the stored key", bool(info.name)))
+    rotated = base64.b64encode(os.urandom(32))
+    results.append(("a keyed session rotates the key", await client.noise_encryption_set_key(rotated)))
+    client.force_disconnect()
+    client = await session(rotated.decode())
+    entities, _ = await client.list_entities_services()
+    results.append(("the rotated key gives access to the voice controls", any(entity.object_id == "listen" for entity in entities)))
     cleared = await client.noise_encryption_set_key(b"")
     results.append(("empty key clears on the keyed session", cleared is True))
-    try:
-        await client.disconnect()
-    except Exception:
-        pass
+    client.force_disconnect()
     await asyncio.sleep(1)
     results.append(("api.key removed", not os.path.exists(KEY_FILE)))
     results.append(("kiosk signed out", sign_in_generation() == before + 1))
@@ -61,7 +84,7 @@ async def main():
     client = await session(ZERO)
     again = await client.noise_encryption_set_key(new_key)
     results.append(("can be provisioned again", again is True))
-    await client.disconnect()
+    client.force_disconnect()
 
     for name, ok in results:
         print(("PASS " if ok else "FAIL ") + name)

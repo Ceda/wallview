@@ -17,7 +17,7 @@ use prost::Message;
 
 use crate::api::{
     BluetoothLeRawAdvertisement, BluetoothLeRawAdvertisementsResponse, DeviceInfoResponse, DisconnectResponse, ExecuteServiceRequest, ExecuteServiceResponse,
-    GetTimeRequest, GetTimeResponse, HelloResponse, HomeassistantActionRequest, HomeassistantServiceMap, ListEntitiesDoneResponse, NoiseEncryptionSetKeyRequest,
+    GetTimeRequest, GetTimeResponse, HelloRequest, HelloResponse, HomeassistantActionRequest, HomeassistantServiceMap, ListEntitiesDoneResponse, NoiseEncryptionSetKeyRequest,
     NoiseEncryptionSetKeyResponse, PingRequest, PingResponse, SubscribeLogsRequest, SubscribeLogsResponse, SubscribeVoiceAssistantRequest,
     VoiceAssistantAnnounceFinished,
 };
@@ -36,6 +36,7 @@ pub use frame::Sender;
 use logs::{LiveLogs, Refusal};
 
 const PORT: u16 = 6053;
+const LEGACY_AUTHENTICATION_REQUEST: u16 = 3;
 const ESPHOME_VERSION: &str = "2025.9.0";
 const SENSOR_INTERVAL: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -267,6 +268,7 @@ pub fn serve(device: Device, keys: KeyStore, services: Services) {
 
 #[derive(Default)]
 struct Subscriptions {
+    hello: bool,
     states: bool,
     actions: bool,
     fillers_wanted_sent: bool,
@@ -322,8 +324,10 @@ fn handle_client(
     let sender = connection.sender();
     let mut session = incidents.session(peer, Instant::now());
     let result = serve_client(connection, &sender, device, keys, key_session, advertisement, services, &mut session, link);
-    device.tokens.api_closed(link.id);
-    device.voice.fillers().closed(link.id);
+    if sender.keyed() {
+        device.tokens.api_closed(link.id);
+        device.voice.fillers().closed(link.id);
+    }
     sender.close();
     let timed_out = sender.write_timed_out()
         || match &result {
@@ -392,8 +396,6 @@ fn serve_client(
     link: ApiLink,
 ) -> io::Result<Ending> {
     let incidents = &services.incidents;
-    device.tokens.connection_opened();
-    device.engine.api_connection_opened();
     let (incoming, messages) = mpsc::channel();
     let presence_changed = incoming.clone();
     device.presence.on_near_change(move || presence_changed.send(Incoming::Presence).is_ok());
@@ -875,12 +877,31 @@ fn execute_service(context: &ClientContext, data: &[u8], subscriptions: &mut Sub
     }
 }
 
+fn setup_message(message_type: u16, encrypted: bool) -> bool {
+    use message_type::*;
+    matches!(message_type, HELLO_REQUEST | DEVICE_INFO_REQUEST | PING_REQUEST | PING_RESPONSE | DISCONNECT_REQUEST | DISCONNECT_RESPONSE)
+        || (encrypted && message_type == NOISE_ENCRYPTION_SET_KEY_REQUEST)
+}
+
 fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subscriptions: &mut Subscriptions, session: &mut Session) -> io::Result<bool> {
     use message_type::*;
     let ClientContext { sender, device, keys, key_session, advertisement, services, .. } = *context;
     let incidents = &services.incidents;
+    if !subscriptions.hello && message_type != HELLO_REQUEST {
+        return Ok(false);
+    }
+    if message_type == LEGACY_AUTHENTICATION_REQUEST {
+        return Ok(data.is_empty());
+    }
+    if !sender.keyed() && !setup_message(message_type, sender.encrypted()) {
+        return Ok(false);
+    }
     match message_type {
         HELLO_REQUEST => {
+            if subscriptions.hello || HelloRequest::decode(data).is_err() {
+                return Ok(false);
+            }
+            subscriptions.hello = true;
             send_message(
                 sender,
                 HELLO_RESPONSE,
@@ -892,7 +913,9 @@ fn handle_message(context: &ClientContext, message_type: u16, data: &[u8], subsc
                     ..Default::default()
                 },
             )?;
-            if key_session.key.is_some() && subscriptions.rest_session.is_none() {
+            if sender.keyed() {
+                device.tokens.connection_opened();
+                device.engine.api_connection_opened();
                 subscriptions.rest_session = crate::radio::open_rest_client(session.peer());
             }
         }
@@ -1084,6 +1107,16 @@ mod tests {
     fn reports_proxy_features_only_when_enabled() {
         assert_eq!(proxy_feature_flags(false), 0);
         assert_eq!(proxy_feature_flags(true), 0b10_0001);
+    }
+
+    #[test]
+    fn setup_allows_discovery_and_connection_control_and_only_noise_can_set_a_key() {
+        use message_type::*;
+        let common = [HELLO_REQUEST, DEVICE_INFO_REQUEST, PING_REQUEST, PING_RESPONSE, DISCONNECT_REQUEST, DISCONNECT_RESPONSE];
+        for id in 0..=u16::MAX {
+            assert_eq!(setup_message(id, false), common.contains(&id), "plaintext {id}");
+            assert_eq!(setup_message(id, true), common.contains(&id) || id == NOISE_ENCRYPTION_SET_KEY_REQUEST, "Noise {id}");
+        }
     }
 
     #[test]
