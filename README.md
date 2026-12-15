@@ -56,6 +56,7 @@ Mainline Linux 6.18 runs on an NSPanel Pro 86 (Gen1) with the original bootloade
 - [Board notes and test points](docs/board-nspanel-pro-86.md): photos and measured voltages of both board sides
 - [Incident 2026-11-11](docs/incident-2026-11-11-recovery-boot.md): panel stuck booting the first test image, recovery plan
 - [WallView OS](docs/wallview-os.md): eMMC layout, boot flow, root file system, data partition, kiosk
+- [Bluetooth firmware: findings](docs/bluetooth-firmware.md): Realtek's RTL8723DS files, the flow control bit, measurements against the vendor pair
 - [Over-the-air updates](docs/ota.md): A/B slots without touching the loader, RAUC, signing, Home Assistant update entity (design and implementation)
 - [Home Assistant integration](docs/home-assistant.md): the agent's ESPHome native API, entities, configuration, optional MQTT
 - [Touch controller](docs/touch-controller.md): CST226SE wiring, the controller image on the development panel, safe flashing, experiment history; entry to the touch firmware documents

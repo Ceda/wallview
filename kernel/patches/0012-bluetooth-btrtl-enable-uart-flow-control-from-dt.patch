@@ -1,5 +1,5 @@
 diff --git a/drivers/bluetooth/btrtl.c b/drivers/bluetooth/btrtl.c
-index 44b1c69..a50d52a 100644
+index 44b1c69..df4659c 100644
 --- a/drivers/bluetooth/btrtl.c
 +++ b/drivers/bluetooth/btrtl.c
 @@ -1444,6 +1444,49 @@ static unsigned int btrtl_convert_baudrate(u32 device_baudrate)
@@ -11,6 +11,7 @@ index 44b1c69..a50d52a 100644
 +{
 +	struct rtl_vendor_config *config;
 +	struct rtl_vendor_config_entry *entry;
++	struct rtl_vendor_config_entry *uart_entry = NULL;
 +	int i, total_data_len;
 +
 +	total_data_len = btrtl_dev->cfg_len - sizeof(*config);
@@ -30,22 +31,21 @@ index 44b1c69..a50d52a 100644
 +		if (i + sizeof(*entry) + entry->len > total_data_len)
 +			break;
 +
-+		if (le16_to_cpu(entry->offset) == 0xc) {
-+			if (entry->len < 13)
-+				return -EINVAL;
-+
-+			if (!(entry->data[12] & BIT(2))) {
-+				entry->data[12] |= BIT(2);
-+				rtl_dev_info(hdev, "UART flow control enabled in the config");
-+			}
-+
-+			return 0;
-+		}
++		if (le16_to_cpu(entry->offset) == 0xc)
++			uart_entry = entry->len >= 13 ? entry : NULL;
 +
 +		i += sizeof(*entry) + entry->len;
 +	}
 +
-+	return -ENOENT;
++	if (!uart_entry)
++		return -ENOENT;
++
++	if (!(uart_entry->data[12] & BIT(2))) {
++		uart_entry->data[12] |= BIT(2);
++		rtl_dev_info(hdev, "UART flow control enabled in the config");
++	}
++
++	return 0;
 +}
 +EXPORT_SYMBOL_GPL(btrtl_enable_uart_flow_control);
 +
@@ -53,7 +53,7 @@ index 44b1c69..a50d52a 100644
  			    struct btrtl_device_info *btrtl_dev,
  			    unsigned int *controller_baudrate,
 diff --git a/drivers/bluetooth/btrtl.h b/drivers/bluetooth/btrtl.h
-index a2d9d34..d9d3295 100644
+index a2d9d34..db7a91d 100644
 --- a/drivers/bluetooth/btrtl.h
 +++ b/drivers/bluetooth/btrtl.h
 @@ -143,6 +143,8 @@ void btrtl_set_quirks(struct hci_dev *hdev,
@@ -72,7 +72,7 @@ index a2d9d34..d9d3295 100644
 +static inline int btrtl_enable_uart_flow_control(struct hci_dev *hdev,
 +						 struct btrtl_device_info *btrtl_dev)
 +{
-+	return -ENOENT;
++	return -EOPNOTSUPP;
 +}
 +
  static inline int btrtl_get_uart_settings(struct hci_dev *hdev,
