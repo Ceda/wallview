@@ -222,9 +222,8 @@ fn glows(figure: &Figure) -> [Option<Sprite>; 6] {
 }
 
 fn eye_area(eye: &Eye) -> Area {
-    let (sine, cosine) = eye.tilt.to_radians().sin_cos();
-    let half_width = (eye.width * cosine.abs() + eye.height * sine.abs()) / 2.0 + 1.0;
-    let half_height = (eye.width * sine.abs() + eye.height * cosine.abs()) / 2.0 + 1.0;
+    let half_width = (eye.width + eye.lean.abs()) * 0.5 + 1.0;
+    let half_height = eye.height * 0.5 + 0.58 * eye.tilt.abs() + 0.54 * eye.bow.abs() + 1.0;
     let left = (eye.x - half_width).floor() as i32;
     let top = (eye.y - half_height).floor() as i32;
     Area::around(left, top, (eye.x + half_width).ceil() as i32 - left, (eye.y + half_height).ceil() as i32 - top)
@@ -387,17 +386,100 @@ fn paint_upright(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, targ
     }
 }
 
-fn paint_tilted(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, target: &mut [u8]) {
-    let (sine, cosine) = eye.tilt.to_radians().sin_cos();
-    for y in area.top..area.bottom {
-        let dy = y as f32 + 0.5 - eye.y;
-        let row = &mut target[(y * SIDE + area.left) * 4..(y * SIDE + area.right) * 4];
-        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let dx = (area.left + x) as f32 + 0.5 - eye.x;
-            let (across, along) = (dx * cosine + dy * sine, dy * cosine - dx * sine);
-            let cover = capsule.cover(across, along);
-            if cover > 0 {
-                over(pixel, shade(figure, along / eye.height + 0.5), cover);
+const SPAN: usize = 96;
+const ROWS: usize = 208;
+const SAMPLES: usize = 4;
+const QUARTER: [(f32, f32); 11] = [
+    (1.0, 0.0),
+    (0.98768836, 0.15643446),
+    (0.95105654, 0.309017),
+    (0.8910065, 0.4539905),
+    (0.809017, 0.58778524),
+    (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+    (0.58778524, 0.809017),
+    (0.4539905, 0.8910065),
+    (0.309017, 0.95105654),
+    (0.15643446, 0.98768836),
+    (0.0, 1.0),
+];
+
+fn edge(rows: &mut [[i16; SPAN]], start: (f32, f32), end: (f32, f32)) {
+    if start.1 == end.1 {
+        return;
+    }
+    let (a, b, sign) = if start.1 < end.1 { (start, end, -1) } else { (end, start, 1) };
+    let scale = SAMPLES as f32;
+    let first = (scale * a.1 - 0.5).ceil().max(0.0) as usize;
+    let last = ((scale * b.1 - 0.5).ceil().max(0.0) as usize).min(rows.len() * SAMPLES);
+    if first >= last {
+        return;
+    }
+    let step = (b.0 - a.0) / (b.1 - a.1) / scale;
+    let mut x = a.0 + (first as f32 + 0.5 - scale * a.1) * step;
+    for sample in first..last {
+        let row = &mut rows[sample / SAMPLES];
+        let fraction = (x.max(0.0) * 64.0 + 0.5) as usize;
+        let column = fraction >> 6;
+        if column < SPAN - 1 {
+            let part = (fraction & 63) as i16;
+            row[column] += sign * (64 - part);
+            row[column + 1] += sign * part;
+        }
+        x += step;
+    }
+}
+
+fn paint_contour(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
+    let mut storage = [[0_i16; SPAN]; ROWS];
+    let rows = &mut storage[..area.height()];
+    let (w, h) = (eye.width * 0.5, eye.height * 0.5);
+    let radius = w.min(h);
+    let top = radius * (1.0 - 0.54 * eye.lid.clamp(0.0, 1.0));
+    let offset = (eye.x - area.left as f32, eye.y - area.top as f32);
+    let point = |x: f32, y: f32| {
+        let u = x / w;
+        let q = u * u;
+        let bow = eye.bow * (q * (1.68 - 0.78 * q) - 0.38);
+        (offset.0 + x + eye.lean * y / eye.height, offset.1 + y + 0.58 * eye.tilt * u + bow)
+    };
+    let first = point(w - top, -h);
+    let mut prev = first;
+    let mut line = |next| {
+        edge(rows, prev, next);
+        prev = next;
+    };
+    for corner in 0..4 {
+        let sx = if corner < 2 { 1.0 } else { -1.0 };
+        let sy = if corner == 0 || corner == 3 { -1.0 } else { 1.0 };
+        let r = if sy < 0.0 { top } else { radius };
+        let x = sx * (w - r);
+        for (c, s) in QUARTER {
+            let (dx, dy) = match corner {
+                0 => (s, -c),
+                1 => (c, s),
+                2 => (-s, c),
+                _ => (-c, -s),
+            };
+            line(point(x + r * dx, sy * (h - r) + r * dy));
+        }
+        if corner % 2 == 1 && eye.bow.abs() > 0.01 {
+            for n in 1..14 {
+                line(point(x * (1.0 - n as f32 / 7.0), sy * h));
+            }
+        }
+    }
+    line(first);
+    let alpha = (figure.opacity * 256.0) as u16;
+    for (y, deltas) in (area.top..area.bottom).zip(rows) {
+        let color = shade(figure, (y as f32 + 0.5 - eye.y) / eye.height + 0.5);
+        let row = &mut target[4 * (y * SIDE + area.left)..4 * (y * SIDE + area.right)];
+        let mut coverage = 0_i16;
+        for (pixel, change) in row.as_chunks_mut::<4>().0.iter_mut().zip(deltas) {
+            coverage += *change;
+            if coverage >= 256 && alpha == 256 {
+                *pixel = color;
+            } else if coverage > 0 {
+                over(pixel, color, ((u32::from(alpha) * coverage.min(256) as u32 + 128) >> 8) as u16);
             }
         }
     }
@@ -411,10 +493,10 @@ fn paint_eye(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
     let radius = eye.width.min(eye.height) / 2.0;
     let straight = (eye.width / 2.0 - radius, eye.height / 2.0 - radius);
     let capsule = Capsule { straight, radius, opacity: figure.opacity * 256.0 };
-    if eye.tilt.abs() < UPRIGHT {
+    if eye.tilt.abs().max(eye.bow.abs()).max(eye.lean.abs()) < UPRIGHT && eye.lid < 0.002 {
         paint_upright(figure, eye, &capsule, area, target);
     } else {
-        paint_tilted(figure, eye, &capsule, area, target);
+        paint_contour(figure, eye, area, target);
     }
 }
 

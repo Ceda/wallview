@@ -32,6 +32,14 @@ All sizes in dp (1 dp = 1.5 px, [physical frame](../panel-ui.md#physical-frame))
 
 The chip and the words are the only text. Status that has to be read from 2 m is 16 dp Medium with a shaped icon, as everywhere on the panel.
 
+## Native eye motion
+
+The native actor supersedes the repeated loops, blink intervals and fixed pose curves in the original storyboard below. State priority, chip timing, the presentation clock and the audio path are unchanged. A seeded choice with memory varies the entrance, focus, thought changes, emphasis and release. A blink in progress finishes even on a cut. New speech above 0.105 defers an unstarted listening blink for 260 ms. Closed microphone and voice-off lines keep moving without opening.
+
+Each eye follows position, dimensions, tilt, curvature, lid and lean with critically damped springs. Retargeting keeps their velocities. Speech adapts to a decaying peak once per timestamped block with a floor for quiet passages. The eyes anticipate playback by up to 50 ms while the halo follows the presented level. A 28 ms attack and 132 ms release drive accents with a refractory period set by recent spacing. Silence releases a phrase after 145 ms. A quiet answer, chime hold or error continues to breathe. No animation schedules audio or controls microphone access.
+
+Body coverage and light use fixed scratch space. The face reuses the transcript and cached label between changes. See [the benchmark and panel gate](voice-face-measurement.md).
+
 ## Motion vocabulary
 
 | Name | Curve | Used for |
