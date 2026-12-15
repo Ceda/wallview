@@ -49,13 +49,6 @@ pub const CLOSE: Area = Area::new(112.0, 276.0, 96.0, 44.0);
 pub const INFO: Area = Area::new(276.0, 276.0, 44.0, 44.0);
 pub const SEGMENTS: usize = 3;
 
-pub fn slider_area(slider: Slider) -> Area {
-    match slider {
-        Slider::Brightness => BRIGHTNESS,
-        Slider::Volume => VOLUME,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     cuts: Option<[f64; SEGMENTS - 1]>,

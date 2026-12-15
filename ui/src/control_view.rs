@@ -1,11 +1,10 @@
 use tiny_skia::{Color, Pixmap};
 
 use crate::control::{self, Area, Layout, SHEET};
-use crate::paint::{rgb, rgba, Canvas, Frame, Icon, SIZE};
+use crate::paint::{rgb, rgba, Canvas, Frame, Icon};
 use crate::strings::Strings;
 use crate::text::{plain, Align, Fonts, Style, Weight};
 
-pub const ROWS: u32 = SIZE + 1;
 const SURFACE: u32 = 0x0F172A;
 const ELEVATED: u32 = 0x1E293B;
 const BORDER: u32 = 0x2E3A4D;

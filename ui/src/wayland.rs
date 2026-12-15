@@ -24,7 +24,6 @@ const BUFFERS: usize = 2;
 const SOLID_BYTES: usize = 4;
 const SHEET_ROWS: i32 = HEIGHT + 1;
 const SHEET_BYTES: usize = (STRIDE * SHEET_ROWS) as usize;
-pub const SHEET_BUFFER_BYTES: usize = SHEET_BYTES;
 const SHEET_FRAME_TIMEOUT_NS: u64 = 100_000_000;
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -142,7 +141,15 @@ fn build_drawer(
     let pool = shm.create_pool(fd.as_fd(), (SHEET_BYTES * BUFFERS) as i32, handle, ());
     let buffers = (0..BUFFERS)
         .map(|index| {
-            pool.create_buffer((index * SHEET_BYTES) as i32, WIDTH, SHEET_ROWS, STRIDE, wl_shm::Format::Argb8888, handle, SheetBuffer(index))
+            pool.create_buffer(
+                (index * SHEET_BYTES) as i32,
+                WIDTH,
+                SHEET_ROWS,
+                STRIDE,
+                wl_shm::Format::Argb8888,
+                handle,
+                SheetBuffer(index),
+            )
         })
         .collect();
     pool.destroy();

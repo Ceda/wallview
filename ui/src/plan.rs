@@ -153,7 +153,9 @@ mod tests {
         assert!(enabled(Some("on")));
         assert!(enabled(Some("on\n")));
         assert!(enabled(Some(" on \n")));
-        for contents in [None, Some(""), Some("off"), Some("off\n"), Some("ON"), Some("On"), Some("onn"), Some("yes"), Some("1"), Some("on off")] {
+        for contents in
+            [None, Some(""), Some("off"), Some("off\n"), Some("ON"), Some("On"), Some("onn"), Some("yes"), Some("1"), Some("on off")]
+        {
             assert!(!enabled(contents), "{contents:?}");
         }
     }

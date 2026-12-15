@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod centre;
 mod control;
 mod control_view;
 mod facts;

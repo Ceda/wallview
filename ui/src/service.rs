@@ -6,10 +6,12 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::centre::Centre;
 use crate::facts::{Facts, Tracker};
 use crate::fade::{Hide, Show};
 use crate::indicator::{Contents, Indicator};
 use crate::motion::Source;
+use crate::plan::{self, Surface};
 use crate::screen::{self, Screen, Sleep};
 use crate::screens::{Kind, View};
 use crate::stage::Stage;
@@ -18,8 +20,7 @@ use crate::text::Fonts;
 use crate::touch::{Action, Contact, Tap, Touches};
 use crate::voice::{Message, Overlay, Voice};
 use crate::voice_render::BUFFER_BYTES;
-use crate::wayland::{copy_pixmap, Event, Presenter};
-use crate::plan::Surface;
+use crate::wayland::{self, copy_pixmap, missing_for_control_centre, Event, Presenter};
 
 const MAX_LINE: usize = 64 * 1024;
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
@@ -464,6 +465,14 @@ fn monotonic_ms() -> u64 {
     crate::wayland::now_ns() / 1_000_000
 }
 
+fn uncovered(presenter: &mut Presenter, strip: bool, frame: crate::gesture::Frame) -> Result<(), String> {
+    if strip {
+        presenter.show_strip(frame)
+    } else {
+        presenter.unmap()
+    }
+}
+
 fn show(presenter: &mut Presenter, screen: Screen) -> Result<bool, String> {
     if presenter.mapped() {
         return Ok(false);
@@ -483,6 +492,16 @@ pub fn run(options: Options) -> Result<(), String> {
     std::thread::spawn(crate::screens::prepare);
     let mut presenter = Presenter::connect(options.control_centre)?;
     log(format!("connected to the compositor, {} globals", presenter.globals.len()));
+    let control_centre = options.control_centre && presenter.control_centre_available();
+    if control_centre {
+        log("the control centre is on");
+    } else if options.control_centre {
+        log(format!(
+            "the control centre stays off: the compositor has no {}",
+            missing_for_control_centre(&presenter.globals).unwrap_or("usable globals")
+        ));
+    }
+    let mut centre = Centre::default();
     let mut clock_checked = false;
     let start = Instant::now();
     let mut agent = Agent::new(options.socket.clone(), start);
@@ -543,12 +562,25 @@ pub fn run(options: Options) -> Result<(), String> {
         agent.report(screen, now);
         let time = current.zone.as_deref().filter(|_| current.time_synchronized).and_then(crate::local_time);
         let minute = time.as_ref().map(|time| (time.day, time.hour, time.minute));
-        let wanted = match crate::plan::surface(screen, &situation, time, current.dark_room) {
+        let offered = control_centre && !silent && current.api_key;
+        let plan = plan::plan(screen, &situation, time, current.dark_room, offered);
+        let centre_active = plan.control_centre && hiding.is_none() && stage.is_none();
+        if !centre_active {
+            if centre.reset() {
+                log(format!("control-centre: closed at once on screen {}", screen.name()));
+            }
+            presenter.sheet_close_now()?;
+        }
+        let wanted = match plan.surface {
             Surface::Frame(kind) => Some(drawn(kind, &current, minute, &overlay)),
             Surface::Black => Some(Drawn::Black),
             Surface::Nothing => None,
         };
-        let strings = current.language(options.language).strings();
+        let language = current.language(options.language);
+        let strings = language.strings();
+        if plan.control_centre {
+            centre.paint(&mut presenter, &fonts, language);
+        }
         match (&wanted, stage.as_mut()) {
             (Some(drawn @ Drawn::Frame(Kind::Voice, _, _, voiced)), active) if voiced.look.is_some() => {
                 let label = || crate::voice_screen::layer(&fonts, voiced, strings);
@@ -598,7 +630,7 @@ pub fn run(options: Options) -> Result<(), String> {
             left_for = None;
             shown = None;
             if wanted.is_none() {
-                presenter.unmap()?;
+                uncovered(&mut presenter, plan.control_centre, centre.frame())?;
                 committed_at = None;
                 touches = Touches::default();
             }
@@ -701,7 +733,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     Uncover::Fade(alpha) => pending = Some(Pending::Fading(alpha)),
                     Uncover::Wait => {}
                     Uncover::Remove => {
-                        presenter.unmap()?;
+                        uncovered(&mut presenter, plan.control_centre, centre.frame())?;
                         sleep_committed = false;
                         let steps = if timing.steps > 0 { format!(" after {}", timing.summary()) } else { String::new() };
                         log(format!("screen {}, surface removed{steps}", screen.name()));
@@ -718,6 +750,11 @@ pub fn run(options: Options) -> Result<(), String> {
                 pending = None;
                 committed_at = None;
                 showing = None;
+                if plan.control_centre {
+                    presenter.show_strip(centre.frame())?;
+                } else if presenter.striped() {
+                    presenter.unmap()?;
+                }
             }
         }
         if let Some(next) = pending.take() {
@@ -815,6 +852,11 @@ pub fn run(options: Options) -> Result<(), String> {
         if let Some(since) = agent.stalled_since {
             timeout = timeout.min((since + AGENT_STALL).saturating_duration_since(now));
         }
+        if centre_active {
+            if let Some(wait) = centre.wait(presenter.sheet_waiting()) {
+                timeout = timeout.min(wait);
+            }
+        }
         let after_render = monotonic_ms();
         if let Some(change) = voice.next_change(after_render) {
             timeout = timeout.min(change);
@@ -847,6 +889,8 @@ pub fn run(options: Options) -> Result<(), String> {
                 Event::Discarded => committed_at = None,
                 Event::Feedback { serial, presented: true } => confirmations.extend(indicator.presented(serial)),
                 Event::Feedback { serial, presented: false } => indicator.discarded(serial, monotonic_ms()),
+                Event::SheetPresented { at } => centre.presented(at),
+                Event::SheetDiscarded => centre.discarded(),
                 Event::Callback(serial) => {
                     if let Some(active) = stage.as_mut() {
                         active.callback(serial);
@@ -867,6 +911,9 @@ pub fn run(options: Options) -> Result<(), String> {
                         log("a touch during the hold counts as the wake's own touch");
                     }
                     last_touch = Some(now);
+                    if centre_active {
+                        centre.touch(contact, wayland::now_ns() as f64 / 1e6);
+                    }
                     let shown_since = stage.as_ref().filter(|active| !active.leaving()).map(|_| voice_since);
                     let at = monotonic_ms();
                     if tap.handle(contact, !touches.held(), shown_since, at) {
@@ -882,6 +929,13 @@ pub fn run(options: Options) -> Result<(), String> {
                 }
                 _ => {}
             }
+        }
+        if centre_active {
+            centre.step(wayland::now_ns() as f64 / 1e6);
+            if let Some(serial) = presenter.sheet_expire(wayland::now_ns()) {
+                centre.timed_out(serial);
+            }
+            presenter.sheet_present(centre.frame())?;
         }
         if let Some(serial) = newest_callback {
             confirmations.extend(indicator.presented(serial));

@@ -5,7 +5,6 @@ pub const SCALE: f64 = 1.5;
 const PULL_START: f64 = 6.0;
 const PULL_STEEP: f64 = 2.0;
 const CLOSE_START: f64 = 8.0;
-const TAP_SLOP: f64 = 8.0;
 const SLIDER_START: f64 = 6.0;
 const SLIDER_STEEP: f64 = 1.5;
 const FLICK: f64 = 0.4;
