@@ -333,6 +333,42 @@ describe("detail screens on their own", () => {
     expect(element.shadowRoot.querySelector(".value")!.textContent).toBe("On");
   });
 
+  it.each(["pointercancel", "lostpointercapture"])("discards volume taps and queued changes on %s", async (end) => {
+    const hass = home();
+    const calls = recording(hass);
+    const id = "media_player.speaker";
+    hass.states[id] = { ...hass.states[id], attributes: { supported_features: 4, volume_level: 0.4 } };
+    const element = await standalone("wallview-media-impl", hass, id);
+    const slider = element.shadowRoot.querySelector<HTMLElement>(".vol")!;
+    slider.setPointerCapture = vi.fn();
+    const pointer = (type: string, clientX = 0, pointerId = 1) =>
+      slider.dispatchEvent(new PointerEvent(type, { isPrimary: true, clientX, pointerId }));
+    vi.useFakeTimers();
+    try {
+      pointer("pointerdown");
+      pointer(end);
+      pointer("pointerup");
+      expect(calls).toHaveLength(0);
+
+      pointer("pointerdown");
+      pointer("pointermove", 30);
+      pointer("pointermove", 60);
+      expect(calls).toHaveLength(1);
+      pointer(end);
+      vi.advanceTimersByTime(500);
+      expect(calls).toHaveLength(1);
+      expect(slider.querySelector(".n")!.textContent).toBe("40");
+
+      pointer("pointerdown");
+      pointer(end, 0, 2);
+      pointer("pointerup", 100);
+      expect(calls.map((call) => call.service)).toEqual(["volume_set", "volume_set"]);
+      expect(calls[1].data.volume_level).toBe(0.45);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops a playing player that cannot pause", async () => {
     const hass = home();
     const calls = recording(hass);
