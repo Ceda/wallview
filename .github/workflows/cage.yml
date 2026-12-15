@@ -91,7 +91,7 @@ jobs:
           mkdir "$RUNNER_TEMP/probe"
           wayland-scanner client-header "$xml" "$RUNNER_TEMP/probe/xdg-shell-client-protocol.h"
           wayland-scanner private-code "$xml" "$RUNNER_TEMP/probe/xdg-shell-protocol.c"
-          gcc -O2 -Wall -Werror -static -I"$RUNNER_TEMP/probe" -o "$RUNNER_TEMP/probe/cage-probe" tests/ui/cage-probe.c "$RUNNER_TEMP/probe/xdg-shell-protocol.c" $(pkg-config --cflags --libs --static wayland-client)
+          gcc -O2 -Wall -Werror -I"$RUNNER_TEMP/probe" -o "$RUNNER_TEMP/probe/cage-probe" tests/ui/cage-probe.c "$RUNNER_TEMP/probe/xdg-shell-protocol.c" $(pkg-config --cflags --libs wayland-client)
 
       - name: Build the test cage
         run: |
