@@ -23,6 +23,7 @@ const STRIDE: i32 = WIDTH * 4;
 const BUFFER_BYTES: usize = (STRIDE * BUFFER_ROWS) as usize;
 const BUFFERS: usize = 2;
 const SOLID_BYTES: usize = 4;
+const FRAME_TIMEOUT_NS: u64 = 100_000_000;
 const POLL_BUSY: Duration = Duration::from_millis(2);
 const POLL_HELD: Duration = Duration::from_millis(20);
 const POLL_IDLE: Duration = Duration::from_millis(250);
@@ -86,6 +87,7 @@ struct Client {
     placement: Placement,
     serial: u64,
     frame_pending: bool,
+    pending_since: u64,
     committed: Option<Frame>,
     cage_pid: Option<u32>,
 }
@@ -266,6 +268,7 @@ impl Client {
             placement,
             serial: 0,
             frame_pending: false,
+            pending_since: 0,
             committed: None,
             cage_pid: std::env::var("SHEET_CAGE_PID").ok().and_then(|pid| pid.parse().ok()),
         };
@@ -351,14 +354,15 @@ impl Client {
         region.destroy();
 
         self.serial += 1;
-        self.parent.frame(&self.handle, self.serial);
+        self.sheet.surface.frame(&self.handle, self.serial);
         if let Some(presentation) = &self.presentation {
-            presentation.feedback(&self.parent, &self.handle, self.serial);
+            presentation.feedback(&self.sheet.surface, &self.handle, self.serial);
         }
         self.scrim.surface.commit();
         self.sheet.surface.commit();
         self.parent.commit();
         self.frame_pending = true;
+        self.pending_since = now_ns();
         self.committed = Some(frame);
         let attached = self.current.map_or(-1, |index| index as i32);
         log(format_args!(
@@ -533,6 +537,10 @@ pub fn run(uid: Option<u32>, placement: Placement, drive: Drive) -> Result<(), S
                 other => format!("{other:?}").to_lowercase(),
             };
             log(format_args!("note {line}"));
+        }
+        if client.frame_pending && now_ns() - client.pending_since > FRAME_TIMEOUT_NS {
+            log(format_args!("frame-timeout {}", client.serial));
+            client.frame_pending = false;
         }
         let frame = recognizer.frame();
         if !client.frame_pending && client.committed != Some(frame) {
