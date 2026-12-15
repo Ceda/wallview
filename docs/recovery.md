@@ -6,6 +6,8 @@ Most steps below were written for the development setup. Two layouts exist: the 
 
 ## Safety first
 
+The current [legacy layout check](bring-up-guide.md#legacy-layout-check) refuses the legacy installer, BCB changes and counter resets on A/B or ambiguous media. Older copies can still perform the dangerous operations described below. Keep the running rescue system intact if the check refuses.
+
 - **The panel runs on mains voltage (230 V AC).** Switch it off at the breaker before you take it off the wall, and never connect mains while it is open ([bring-up guide](bring-up-guide.md#what-you-need)). Everything that needs USB or the BOOT button needs the panel opened.
 - **These steps can leave the panel without a way back. Do not take them to "try something":**
   - writing a BCB command into `misc` while `recovery` holds an image whose `RSCE` resource (block 13) does not carry the vendor device tree, or writing such an image into `recovery` while the BCB is set: U-Boot hangs on the mainline device tree and then ignores the BOOT button ([incident 2026-11-11](incident-2026-11-11-recovery-boot.md), [vendor U-Boot behaviour](phase0-findings.md#vendor-u-boot-behaviour), [two-stage boot](bring-up-guide.md#two-stage-boot));

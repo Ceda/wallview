@@ -1,5 +1,7 @@
 # Migration of the development panel: runbook
 
+**Compatibility warning.** The current [legacy layout check](../bring-up-guide.md#legacy-layout-check) refuses the historical `install-panel.sh` recovery steps once A/B migration starts, even in golden. This affects the M4 and M5 repair instructions and the full return to legacy below. Before using this runbook again, replace those steps with a reviewed recovery path. Leave both records and the running rescue system intact on refusal.
+
 The procedure files for migration steps M0–M6 of [`docs/ota.md`](../ota.md#migration-of-the-development-panel). The design and its reasons are there; these files are what an agent runs. One file per step, run in this order:
 
 | Step | File | Writes | Review before it runs | Jakub |
