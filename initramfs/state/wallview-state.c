@@ -193,6 +193,7 @@ static int lock_fd = -1;
 static long write_count;
 static long cut_after_write;
 static long corrupt_readback_of_write;
+static long drop_write;
 static struct logged_write logged_writes[MAX_LOGGED_WRITES];
 static uint8_t *bounce;
 static sigset_t previous_signals;
@@ -921,6 +922,7 @@ static void load_test_hooks(void)
 {
 	if (major(partitions[METADATA].disk_number) != LOOP_DEVICE_MAJOR)
 		return;
+	drop_write = environment_number("WALLVIEW_STATE_TEST_DROP_WRITE");
 	cut_after_write = environment_number("WALLVIEW_STATE_TEST_CUT_AFTER_WRITE");
 	corrupt_readback_of_write = environment_number("WALLVIEW_STATE_TEST_CORRUPT_READBACK");
 }
@@ -1022,7 +1024,7 @@ static void write_partition(enum target target, uint64_t offset, const uint8_t *
 	writes_started = 1;
 	while (done < length) {
 		uint64_t size = length - done < CHUNK_SIZE ? length - done : CHUNK_SIZE;
-		uint64_t written = 0;
+		uint64_t written = write_count + 1 == drop_write ? size : 0;
 
 		memcpy(bounce, data + done, size);
 		while (written < size) {
@@ -1794,6 +1796,7 @@ static void write_boot_image(enum target target, struct boot_image *copy, int se
 		return;
 	}
 	write_partition(target, 0, zero, SECTOR_SIZE);
+	verify_partition(target, 0, zero, SECTOR_SIZE);
 	write_partition(target, SECTOR_SIZE, copy->data + SECTOR_SIZE, copy->length - SECTOR_SIZE);
 	sync_partition(target);
 	if (!dry_run) {
