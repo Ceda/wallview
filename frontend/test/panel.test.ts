@@ -41,7 +41,7 @@ describe("wallview panel", () => {
     const hass = home();
     hass.connection.sendMessagePromise = async () => Promise.reject({ code: "config_not_found" });
     const panel = await mount(hass, { dashboard: "dashboard-missing" });
-    expect(pages(panel)).toHaveLength(2);
+    expect(pages(panel)).toHaveLength(3);
     await new Promise((r) => setTimeout(r, 100));
     expect(location.hash).toBe("#wallview-ready");
   });
@@ -83,14 +83,14 @@ describe("wallview panel", () => {
   it("does not freeze when the browser cancels a touch that never scrolls", async () => {
     const hass = home();
     const panel = await mount(hass);
-    panel.jump(1);
+    panel.jump(2);
     await settle();
     panel.shadowRoot!.getElementById("pager")!.dispatchEvent(new Event("pointercancel"));
     await new Promise((r) => setTimeout(r, 300));
     const next = { ...hass, states: { ...hass.states, "light.lamp": { ...hass.states["light.lamp"], state: "on" } } };
     panel.hass = next;
     await settle();
-    const lamp = [...pages(panel)[1].querySelectorAll("wallview-tile")].find((t) => (t as unknown as { config: { entity: string } }).config.entity === "light.lamp") as unknown as { hass: HomeAssistant };
+    const lamp = [...pages(panel)[2].querySelectorAll("wallview-tile")].find((t) => (t as unknown as { config: { entity: string } }).config.entity === "light.lamp") as unknown as { hass: HomeAssistant };
     expect(lamp.hass).toBe(next);
   });
 
@@ -128,7 +128,7 @@ describe("wallview panel", () => {
   it("keeps delivering states after Home Assistant detaches and re-attaches it", async () => {
     const hass = home();
     const panel = await mount(hass);
-    panel.jump(1);
+    panel.jump(2);
     await settle();
     panel.remove();
     await settle();
@@ -137,7 +137,73 @@ describe("wallview panel", () => {
     const next = { ...hass, states: { ...hass.states, "light.lamp": { ...hass.states["light.lamp"], state: "on" } } };
     panel.hass = next;
     await settle();
-    const lamp = [...pages(panel)[1].querySelectorAll("wallview-tile")].find((t) => (t as unknown as { config: { entity: string } }).config.entity === "light.lamp") as unknown as { hass: HomeAssistant };
+    const lamp = [...pages(panel)[2].querySelectorAll("wallview-tile")].find((t) => (t as unknown as { config: { entity: string } }).config.entity === "light.lamp") as unknown as { hass: HomeAssistant };
     expect(lamp.hass).toBe(next);
+  });
+});
+
+describe("Dusk", () => {
+  const household = () => fakeHass({
+    areas: [["hall", "Hall"], ["bed", "Bedroom"], ["other", "Other"]],
+    entities: [
+      { id: "light.hall", area: "hall" },
+      { id: "light.bed", area: "bed", state: "on" },
+      { id: "light.hidden", area: "other", state: "on" },
+      { id: "light.private", area: "bed", hidden: true, state: "on" },
+      { id: "cover.blind", area: "bed", attributes: { device_class: "blind" } },
+      { id: "cover.gate", area: "hall", attributes: { device_class: "gate" } },
+      { id: "climate.a", area: "bed", state: "heat" },
+      { id: "climate.b", area: "bed", state: "heat" },
+      { id: "weather.local", state: "snowy" },
+    ],
+  });
+
+  it("uses the filtered strategy scope for each directory and Home", async () => {
+    const hass = household();
+    hass.connection.sendMessagePromise = async () => ({ strategy: { type: "custom:wallview", hidden_areas: ["other"] } }) as never;
+    const panel = await mount(hass, { dashboard: "dashboard-scope" });
+    const root = panel.shadowRoot!;
+    const card = root.querySelector("wallview-home")!.shadowRoot!;
+    expect(card.querySelector(".num")!.textContent).toBe("1");
+    expect(card.querySelector("img")!.src).toContain("#winter-lit");
+    expect([...root.querySelectorAll(".house")].map(el => el.textContent)).toEqual(["Whole house · 2", "Whole house · 1", "Whole house · 2"]);
+    const lights = pages(panel)[1];
+    (card.querySelector(".shortcuts button") as HTMLElement).click();
+    await settle();
+    expect(lights.querySelector(".rooms span")!.textContent).toBe("Bedroom");
+    panel.hass = { ...hass, states: { ...hass.states, "light.bed": { ...hass.states["light.bed"], state: "off" }, "light.hall": { ...hass.states["light.hall"], state: "on" } } };
+    await settle();
+    expect(lights.querySelector(".rooms span")!.textContent).toBe("Bedroom");
+    expect(lights.querySelector(".rooms b")!.parentElement!.textContent).toContain("Hall");
+    panel.jump(0);
+    panel.jump(1);
+    expect(lights.querySelector(".rooms span")!.textContent).toBe("Hall");
+  });
+
+  it("opens a thermostat without toggling it and returns Home from the lower edge", async () => {
+    const hass = household();
+    const calls: string[] = [];
+    hass.callService = async (domain, service) => calls.push(domain + "." + service);
+    const panel = await mount(hass);
+    const root = panel.shadowRoot!;
+    panel.jump(3);
+    pages(panel)[3].querySelector<HTMLButtonElement>(".rooms button")!.click();
+    await settle();
+    const list = root.querySelector(".ov.open wallview-list-impl")!;
+    expect(list.shadowRoot!.querySelector("[data-press=all-off]")).toBeNull();
+    (list as unknown as {onPress(action: string): void}).onPress("row:climate.b");
+    await settle();
+    expect(root.querySelector(".ov.open wallview-climate-impl")).not.toBeNull();
+    const edge = root.querySelector(".edge")!;
+    const touch = (type: string, y: number) => edge.dispatchEvent(new PointerEvent(type, { bubbles: true, composed: true, isPrimary: true, pointerId: 2, clientY: y }));
+    touch("pointerdown", 315);
+    touch("pointercancel", 300);
+    touch("pointerup", 250);
+    expect(root.querySelector(".ov.open")).not.toBeNull();
+    touch("pointerdown", 315);
+    touch("pointerup", 250);
+    expect(root.querySelector(".ov.open")).toBeNull();
+    expect(panel.hasAttribute("on-home")).toBe(true);
+    expect(calls).toEqual([]);
   });
 });

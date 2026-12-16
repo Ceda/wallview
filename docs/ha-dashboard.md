@@ -1,255 +1,225 @@
 # Home Assistant dashboard
 
-Design of the dashboard people use on the panel: the WallView look, own lightweight cards, a strategy that builds the screens from Home Assistant areas, and a full-screen kiosk page without Home Assistant's toolbar. It is phase 4 of the [project plan](plan/plan.md#ui-in-home-assistant-decided). The screens that must work without Home Assistant (boot, setup, offline, update, screensaver) are native and described in [panel-ui.md](panel-ui.md) (PR #64).
+WallView ships the navy Dusk dashboard with the Home Assistant integration. The full-screen kiosk builds Home, illustrated directories and room pages from Home Assistant areas. The integration also registers WallView cards and a view for ordinary Lovelace dashboards. Boot, setup, offline, update and screensaver screens belong to the [native panel UI](panel-ui.md).
 
-Status: design reviewed until no findings remained (Home Assistant frontend, web performance on Cortex-A35, small touch-screen UX); implementation in progress (PR #75). Mockups of every screen at the panel's full 480×480 px: [`design/ha-dashboard/mockups.html`](design/ha-dashboard/mockups.html). Issue #68.
+## Start with the generated dashboard
 
-## Decisions
+1. Assign devices to areas in Home Assistant. An entity's own area overrides its device's area. Assign the panel device too if it should favour its own room.
+2. Open `/wallview` on the existing Home Assistant origin for automatic generation. The integration's **Show the WallView dashboard** option sets the kiosk route and adds the panel device ID. If the URL already points to a WallView dashboard, it keeps that path and updates the ID.
+3. For custom settings, create a storage dashboard with a URL path such as `dashboard-studio`. Put one of the following examples in its raw configuration editor. Open `/wallview/dashboard-studio?panel=studio_device` on the kiosk. Replace all example paths, device IDs, area IDs and entity IDs with your own. Use the Home Assistant device registry ID for `panel`, distinct from an area ID or display light entity ID.
 
-Jakub left the detailed design to the implementing team (2026-12-02). The team decided the look and concept with the three reviewers:
+**Check the path before relying on room filters.** If the named configuration is missing (`config_not_found`), the kiosk falls back to the default strategy without your exclusions. A dashboard using a different strategy is unsupported. The kiosk accepts the flat form below or a strategy with only `type` and an `options` mapping containing all other settings.
 
-| Question | Decision | Why |
-|---|---|---|
-| Tiles per room page | four (2×2, 144×112 dp); six (2×3) only as a strategy option | values stay 26 dp, blinds keep their buttons, every target is ≥ 44 dp |
-| What a tap on a tile does | the tile's main action, details behind "⋯" ([tile rule](#tile-rule)) | the panel replaces wall switches; one rule for guests and children |
-| Rooms with more things than fit | the main light keeps its tile, the other lights (then blinds) merge into a group tile; a second page only when the room still overflows | one tap for the main light, no long page chains |
-| First page | clock page continuous with the native offline screen, home values, status slot, scenes | the first glance answers "what time, is anything on or open" |
-| Getting to a room | swiping plus the room index behind the room title and the dots; the panel's own room right after Home | 12–16 pages are too many for swiping alone |
-| Back to the first page | after 2 min without a touch, instantly, overlays except the intercom close (settable per panel) | the panel rests where the household expects it |
+### Local panel
 
-Technical (settled by the review rounds):
+For a panel assigned to `studio` in a home with three areas, hide the other two. The panel rests on its room page and returns there after a minute. Home remains reachable. An empty scenes list leaves room for shortcuts.
 
-| Question | Decision |
-|---|---|
-| Where the kiosk shows it | a full-screen panel of the WallView integration that renders a Lovelace dashboard's configuration ([why](#why-a-panel-and-not-a-plain-dashboard)) |
-| Distribution | inside the WallView integration, no separate HACS repository |
-| Theme | tokens built into the cards and the panel; Home Assistant's own dialogs in its default dark theme, selected once for the kiosk user; a theme file for the rest of Home Assistant as an option |
-| Swipe paging | native horizontal scrolling with scroll snapping, measured on a static prototype before implementation ([prototype](#prototype-first)) |
-| Cards inside the panel | WallView cards only in this version |
+```yaml
+strategy:
+  type: custom:wallview
+  panel: studio_device
+  rest_page: panel
+  return_home_after: 60
+  hidden_areas: [hall, kitchen]
+  home:
+    scenes: []
+```
 
-## Physical frame
+The URL's non-empty `?panel=` overrides the strategy's `panel`. It selects the first room, default indoor readings and display tracking. **It does not restrict which rooms appear.** New areas appear automatically unless hidden. If the panel has no generated room page, the rest page falls back to Home.
 
-- Display 480×480 px, 72 mm wide (6.67 px/mm). Both engines lay the page out at **320×320 CSS px with `devicePixelRatio` 1.5** (Chromium through its default zoom of 150 %, WebKit through its device scale). This is a contract with the Chromium thread (#60, agreed in #7) and the on-panel UI (#63): **1 dp = 1 CSS px = 1.5 px = 0.225 mm**.
-- Geometry uses even dp values only (12, 8, 44, 112, 144…), so every edge lands on a whole device pixel.
-- Touch targets at least 44 dp (66 px, 9.9 mm) in both directions, at least 12 dp between targets with opposite actions; main buttons 56–72 dp.
-- The top 8 dp stay free of touch targets for the pull from the edge (#232): the room and detail bars sit at 8–52 dp, a detail bar is drawn above the detail's content and takes touches only on its buttons (so the dimmer's band under its lower edge stays 44 dp), lists under a detail bar start at 56 dp, the room grid at 52 dp.
-- Home Assistant sees a narrow screen (under 870 CSS px): its sidebar is a closed drawer, its dialogs open full screen.
-- The kiosk disables pinch zoom, overscroll navigation, pull-to-refresh and touch drag-and-drop (Chromium thread); its overlay scrollbars are hidden by the page (`scrollbar-width: none`).
+### Central panel
 
-## Look
+Use Home as the starting point for the whole household. With no panel ID in the strategy or URL, `area_order` determines the first rooms. With an ID, the panel's own included room comes first and the remaining rooms follow the specified order. Unlisted areas follow in registry order.
 
-- Colours from the [design kit](design/README.md#colour-tokens), dark only. Derived tokens for state: lights on `#FBBF24` (warm), heating `#F97316`, media `#8B5CF6`; blinds open and selections Primary `#0A84FF`; locked, done and confirmations Success; warnings Warning; errors Error.
-- Cards: Elevated at 66 % over the background (`rgba(30, 41, 59, 0.66)`), a 1 px line `rgba(148, 163, 184, 0.22)`, radius 20 dp (16 dp for small elements). Read-only values are flat (no card fill), so they never look like buttons.
-- Glass: one static background (soft blue light at the bottom edges over Surface): CSS gradients with the stops and glows of `wallview-ui`'s picture, which that one renders dithered at 480×480. No `backdrop-filter`, no live blur, no animated background.
-- Glow: only a static gradient inside a tile whose thing is on (warm for a light, blue for open blinds, violet for playing media) and the halo behind the dimmer value. Nothing glows in motion.
-- Type: Inter, one scale shared with `wallview-ui`: 13, 14, 16, 18, 22 dp for text, 26, 44, 60 and 88 dp for display values. 13 dp is the floor. Clock 88 dp Light (as the native offline clock); in 12-hour time the day period stays on the same line at 26 dp Regular (16 dp where that does not fit, as for Thai or Tamil), after the time or before it as the language orders it; tile values 26 dp Semibold, room temperature in the bar 18 dp Semibold in Text colour, tile names 16 dp Medium. Numbers use tabular figures and the locale's formatting.
-- Icons: own line icons in the design kit's style (24 dp grid, 2 dp stroke) for domains and device classes, 36 dp circles on tiles; an icon set on an entity in Home Assistant (`mdi:…`) is shown through `ha-icon` in a fixed box.
-- WallView's own screens never show the Home Assistant logo; empty and error states use the WallView logo or a home icon. Home Assistant's launch screen (before its frontend starts) and its "Connection lost" toast are not WallView's; the native screens cover the first ([load](#load-reload-and-reconnect)).
+```yaml
+strategy:
+  type: custom:wallview
+  area_order: [hall, kitchen, studio]
+  rest_page: home
+  home:
+    weather: weather.courtyard
+    temperature: sensor.hall_temperature
+    humidity: sensor.hall_humidity
+    scenes: []
+```
 
-### Shared design tokens
+The default idle timeout is 120 seconds. Set `return_home_after: 0` to disable the timed return. Without a panel ID there is no panel display tracking. Explicit indoor sensors still work.
 
-The offline screen of `wallview-ui` and the Home page replace each other without a jump: the same background (gradient and glows), the same clock (88 dp Light, centred, top edge at 4 dp), date line and value chips in the same places (the native values are planned). One token file, [`design/tokens.json`](design/tokens.json) (colours, type scale, radii, spacing, clock block, background gradient and glows), is the reference for both: the dashboard's stylesheet takes its colours (with their RGB channels for tints), the pressed overlay, the disabled opacity and the background (gradient and glows) from it when the bundle loads; type, spacing, the clock block, the tint alphas and the other state opacities are copied from it by hand; a unit test fails on any colour literal outside a short list of one-offs, on a `var(--wv-…)` that nothing defines and on a radius that is not a dashboard radius, half the element's shorter side or `50%`, except a few listed one-offs (#249); and another unit test compares `wallview-ui`'s colours, clock and background with it ([design tokens](design/README.md#design-tokens)). Agreed in #7 with the on-panel UI thread, which follows the file where the two differ. Positions and sizes are in dp; the background is described by its gradient and glows, which `wallview-ui` renders as a dithered 480×480 picture and the dashboard draws with CSS gradients.
+### Mixed use across several panels
+
+Share one dashboard between `/wallview/dashboard-shared?panel=kitchen_device` and `/wallview/dashboard-shared?panel=hall_device`. Each rests in its own room and can reach the same shared directories. Use separate dashboards for different exclusion lists.
+
+```yaml
+strategy:
+  type: custom:wallview
+  hidden_areas: [workshop]
+  rest_page: panel
+  home:
+    scenes: [scene.reading, scene.dinner, script.finish_evening]
+  hold_scenes: [script.finish_evening]
+  doorbell:
+    camera: camera.porch
+    ring: binary_sensor.porch_visitor
+```
+
+**Scenes and modes.** Home shows up to four existing scenes or scripts in the order you supply. Without `home.scenes`, the strategy selects up to four visible scenes without an area. Set `home.mode: input_select.house_mode` to show the first four options of an existing helper instead, with its current option highlighted. When neither produces buttons, the generated kiosk shows directory shortcuts and access to Rooms. Swiping still reaches the directories with scenes or a mode displayed. On Home, `hold_scenes` requires a one-second hold. A separate room tile for the same entity can still run on tap.
+
+**Doorbell.** The example adds a manual Home shortcut and listens for a visitor sensor changing from off to on. Keep just `camera` for manual use. See [Door intercom](intercom.md) for event filtering, display wake, audio requirements, snapshot fallback and optional hold-to-unlock. The intercom is a generated kiosk overlay. It uses one explicitly configured camera and starts muted.
+
+## Home values and activities
+
+### Dynamic weather
+
+Home defaults to the first weather entity in Home Assistant's states. Set `home.weather` as in the central example to choose a specific one. Indoor readings default to the first eligible temperature and humidity sensors in the panel's area. Home uses Home Assistant's time zone, `sun.sun` for day and night, and solar azimuth when available. The daylight fallback runs from 06:00 to 18:00. The house lights up with the scoped lights and switches to winter artwork in December through February or when the weather state contains snow.
+
+Local SVG artwork supplies clouds, fog, rain, snow, lightning and night effects. Room windows and the blinds view share the outside backdrop. The weather entity and sun drive changes, with a minute tick for time-based updates.
+
+### Automatic activities
+
+No activity configuration is required. This minimal dashboard can show `vacuum.floor_robot`, `binary_sensor.dishwasher_running` and `sensor.washing_machine_operation_state` as they become active.
+
+```yaml
+strategy:
+  type: custom:wallview
+```
+
+- Vacuums appear while cleaning, paused or returning. Tap an activity to expand it. Pause is available while cleaning and return to base while cleaning or paused, only when the vacuum advertises each action.
+- SmartThings washers and dryers use the machine state from the entity registry, regardless of sensor or device names. Running and paused cycles appear separately for each device. A job phase, progress or estimated completion time alone never starts a job. Tap a running cycle to see its phase when Home Assistant provides a translation. For devices reporting both washer and dryer signals under one device ID, map the intended cycle and metrics explicitly.
+- For other washers and dishwashers, discovery looks for English appliance names in entity IDs or device names. It prefers a running binary sensor and also recognises status or state sensors such as `_operation_state` and `_job_state`. Common active values include `on`, `running`, `washing`, `rinsing`, `spinning`, `drying` and `paused`. These appliances show status only.
+- Home shows up to two jobs per page, with a progress bar when a percentage is available. The outside reading moves beside the date while jobs are shown. Use the more button to cycle through jobs and available weather and indoor readings. Activities disappear when inactive, unavailable or unknown. The activity strip works independently of `allow_more_info` and room tile generation.
+
+### Map an appliance explicitly
+
+Use the raw state values from Home Assistant when discovery misses a device or its integration uses different names. The mapping below replaces automatic discovery for the mapped device. Other devices remain automatic.
+
+```yaml
+strategy:
+  type: custom:wallview
+  home:
+    activities:
+      - kind: washer
+        entity: sensor.laundry_cycle
+        name: Laundry
+        active_states: [agitate, final_spin]
+        progress: sensor.laundry_percent
+        remaining: sensor.laundry_finish
+      - kind: dryer
+        entity: sensor.drying_cycle
+        active_states: [run, pause]
+        phase: sensor.drying_stage
+        remaining: sensor.drying_finish
+      - kind: dishwasher
+        entity: binary_sensor.kitchen_cycle
+        active_states: ["on"]
+      - kind: vacuum
+        entity: vacuum.floor_robot
+        name: Floor cleaner
+```
+
+Use `washer`, `dryer`, `dishwasher` or `vacuum`. For laundry and dishwashing, `active_states` replaces the default match with exact, case-sensitive strings. Vacuum states are fixed. Quote YAML strings such as `"on"`.
+
+Progress is a percentage from 0 to 100. Remaining time can be a duration with a recognised unit (minutes by default) or a finish timestamp. WallView looks for same-device sensors such as `_progress`, `_remaining_time` and `_end_time`, with explicit IDs taking precedence. It can also read `progress` and `remaining_time` attributes from the activity entity. Missing or invalid values can leave just the status. Pause and return states suppress metrics. WallView never invents a cycle duration.
 
 ## Screens
 
-See the mockups for each.
+Swipe horizontally from Home through the available Lights, Blinds and Climate directories, then through the room pages. The room title opens the index and the back arrow on a page goes Home. The Lights directory lists lit rooms first, then sorts by most recent state change, keeping the order stable while you view the directory. Door, garage and gate covers stay on room pages.
 
-- **Home:** clock and date (the native offline screen's layout), weather, and indoor temperature and humidity as flat value chips (indoor values only when the panel's area or chosen sensors are known); a fixed status slot; up to four scenes.
-- **Status slot (Home):** never disappears, so the scenes never move. While lights are on it always shows their count, the rooms and "Turn off" ("Zhasnout"); something open (door, window, unlocked lock, garage) then goes on its second line in Warning colour. Only when no lights are on does an open item take the whole slot; otherwise it says "All lights off". Its body opens the list of what it counts.
-- **Room:** one page per area, the room title as a button that opens the room index, the room's temperature (18 dp) and the time in the bar (the time is left out when the title would not fit: pure CSS, the time wraps out of the fixed-height bar, nothing is measured), at most four tiles.
-- **Room index (overlay):** Home and every room as 144×52 dp buttons in two columns, names up to two lines, the number of lights on as a badge, rows of 52 dp with 8 dp gaps so that half of the next row shows when the list scrolls. Opened from the room title and from the dots strip at the bottom of every page, which carries a small index glyph at its right end.
-- **Group list (overlay):** rows of 60 dp (about four and a half visible, so a cut-off row shows that the list scrolls); the whole row toggles, its icon colour and value line show the state; a trailing 48×60 dp "⋯" zone opens the item's details (only for things that have details).
-- **Details (overlays):** circular dimmer for lights (brightness, colour temperature or colours when supported, see below), blinds with large buttons and a draggable window, climate with − and + and up to four mode segments (with more modes the fourth is "More", which opens an own list of all modes), media player. Opaque, each with its own copy of the background.
-- **Detail commands:** every command on a detail screen follows the tile's pending rule: the expected state at once at 60 % (power ring, preset, "Opening", play glyph, a dragged blind's target as "→ 33 %" with the grip there), confirmed by Home Assistant within 5 s or "Not responding" for 4 s on the subtitle line (the thermostat's on its action line). A dragged blind keeps its target until the position is within 2 %, the blind stops after moving, or 5 s pass without movement. After a hold the bar stays full with a check mark and the expected state ("Unlocking…"), and the button takes no new hold until it is confirmed or fails. Buttons for services the entity does not support are disabled. A tap on the dimmer's knob does nothing; a tap elsewhere on the band steps 10 %. While Home Assistant is disconnected (after 2 s, at once on a touch), the subtitle says "Connecting to Home Assistant…" in Warning colour and the controls are dimmed to 45 %; the back arrow stays.
-- **Colour lights:** a light whose `supported_color_modes` contain a colour mode (hs, xy, rgb, rgbw, rgbww) gets a Colour button in the dimmer's bar: 44 dp, round, with the same neutral background as the power button and 12 dp left of it, accessible name "Colour". While the light is on in a colour mode with saturation above 20 % and no effect runs, it holds a 28 dp disc in the colour of the marked field (see below) and a Primary ring; otherwise a static rainbow disc. A light group gets it only when every member supports a colour mode. The bottom row stays as on any dimmer: Warm, Neutral and Cool when the light has `color_temp` (they send `color_temp_kelvin`); a colour light without `color_temp` gets one White chip of 144 dp instead. White sends `white: true` when the light has the `white` mode (a group: every member has it), with `brightness_pct` at the last known level, else 50 %, while the light is off; otherwise `hs_color` 0/0, which Home Assistant turns into the white channel(s) on rgbw and rgbww lights and an RGB mix otherwise. White is highlighted and confirmed in `white` mode or in a colour mode with saturation up to 20 %; colour temperature presets are highlighted only in `color_temp` mode; nothing is highlighted while the light is off. The halo and the bulb take the colour of the marked field (pastel or vivid by the reported saturation) while the light shows a colour, and the static warm tone otherwise, also while an effect runs.
-- **Colour choice:** the Colour button opens it in the same overlay; its own back arrow returns to the dimmer, and the bar keeps the power button. Twelve hues as 68×56 dp fields in four columns, 8 dp apart (red 0°, orange 25°, amber 42°, yellow 55°, lime 90°, green 125°, teal 165°, cyan 190°, blue 225°, indigo 255°, purple 280°, pink 320°), each with a Czech and an English accessible name, no wheel and no dragging. Below, Pastel (50 %) and Vivid (100 %): the choice is set once when the colour choice opens (Vivid when the light shows a colour with saturation of at least 65 % or shows no colour, else Pastel), later reports never change it, and every field tap uses it; the fields are drawn pastel while Pastel is chosen, and the chips' dots take the marked field's hue. Choosing Pastel or Vivid while the light shows a colour re-sends the marked field's hue, never the reported one. A field tap sends `light.turn_on` with `hs_color`, which also turns an off light on (the power button then shows on, pending); taps are throttled to 4 a second, the last one always sent.
-- **Marking and confirmation:** the tapped field is marked while its command is pending, and after confirmation until a state with another context reports a hue more than 10° from the latest state that carried the call's context, or another saturation class, leaves a colour mode, turns off or starts an effect (Hue and other xy lights report a clipped colour that can be nearer a neighbouring field, and an integration can write several states with the call's context, the last one final). Otherwise (no tap in this screen, "Not responding", a change from elsewhere, white, off, an effect) the field nearest to the reported hue by circular distance is marked while the light is on in a colour mode with saturation above 20 % and no effect runs; there is always a nearest field, since no hue is more than 20° from one. The mark is a 2 dp `outline` in Text colour, 2 dp from the field, and a white check in a 24 dp dark circle; while pending, ring and check are at 60 % alpha and the field's colour never changes. A command (colour, White, preset) is confirmed by the context of the last call sent: when its promise resolves, the current state's `context.id` is checked at once (states written during the call arrive before the result), then every later state. As a fallback, a colour is confirmed by a state newer than the one at tap time (`last_updated`) in a colour mode whose nearest field is the tapped one, with the chosen saturation class (Vivid at 65 % and above); Hue and other xy lights clip colours to their gamut and report them shifted, so the field, not the exact hue, is compared. Every tap is sent. It is shown as confirmed at once (no pending look) only when the light already reports what the call produces, since Home Assistant writes no state for a call that changes nothing: a temperature chip within 3 % of its kelvin, White in `white` mode or at saturation up to 2 %, a field kept marked by a confirmed tap with the same saturation class. A nearest field or preset that is not exact (a scene's 12°, 3500 K) goes through the normal pending look. When the 5 s pass and the light still reports what it did at tap time and that already matches the command (a colour mode with a hue within 25° of the tapped field's hue, which need not be the nearest field, and the same saturation class, a temperature within 3 %), it counts as done, not "Not responding", and the tapped field stays marked, measured from the current state: an unchanged state is what a call that changes nothing looks like, for example a clipped colour tapped again after the overlay was reopened. Effects: while `effect` is set and, compared case-insensitively, not `off`, `none` or `solid`, the subtitle says "Effect: <name>" and nothing is marked; colours are still sent (whether the effect keeps running is the integration's choice). The detail always opens at the dimmer, also when reopened for another light. Room tiles keep the warm "on" tone for every light.
-- **Favourite colours:** Home Assistant's own favourite colours of a light (entity registry `options.light.favorite_colors`, all lights in one `config/entity_registry/get_entries` call, which the kiosk user may make) exist only once a user has edited them; otherwise Home Assistant's frontend derives defaults from the light's modes. A built-in set is needed anyway, and favourites in xy or kelvin need conversion code, so the first version uses the fixed twelve.
-- **One screen per kind:** each detail kind is one element, reused for every entity. Opening it for another entity first sends a value still waiting to be sent (a thermostat step, a throttled brightness) to the entity it belongs to, then clears every per-entity state. Open overlays are stacked with `z-index`; they are never moved in the DOM.
-- **Door intercom (overlay over anything):** opens on a ring event (phase 5): camera picture, Talk, Listen, Unlock (hold), close.
-- **States:** pressed, pending, failed, unavailable, moving blinds, read-only, a scene that ran, Undo after "Turn off", and Home Assistant disconnected are drawn in the mockups.
-- **Home Assistant's more-info dialog:** a fallback for things without own details (water heaters among them), for locks and alarm panels with a code, and when the detail chunk cannot load. It takes about 1 s to open on the panel. Generated pages contain no tile that needs it unless the strategy option allows it.
-- **Not here:** screensaver with photos (a later card in Home Assistant), offline and update screens (`wallview-ui`).
+### Scope and hidden areas
+
+The generated kiosk builds each directory from the included room pages, including individual IDs collected into WallView group tiles. Select a room for its devices or the house button for all included rooms in that directory. A single blind or thermostat opens its own editor directly. In a list, tap a light to toggle it, use its more button for details, or tap a blind or thermostat for its editor.
+
+- Home's light count, **Turn off**, **Undo** and the room index light badges use eligible individual lights from the generated scope. Turn off offers Undo for six seconds. Undo restores saved settings only for lights still eligible and off.
+- Generated list commands recheck registry visibility and the original area before sending. Missing entries, hidden or categorised entities, WallView devices, Home Assistant groups and entities that moved out of their assigned area are excluded. Directory counts can still reflect the generated membership until a rebuild.
+- `hidden_areas` removes room pages and excludes activities and their metric sensors in those areas. Activities without an area may still appear. Home's open-item warnings scan visible door and window sensors, locks and garage or gate covers across areas, including hidden rooms. Explicit Home sensors, the panel's default readings and actions inside scenes or scripts can also reach beyond the displayed rooms. Use Home Assistant permissions for access control.
+
+### Group sliders and presets
+
+No slider configuration is needed. Controls depend on the selected list and each device's current capabilities. A dash means the eligible devices have different or missing readings. Drag to preview a value and release to send it. Cancelling the gesture or changing the slider's target set or allowed values during the drag can discard the change.
+
+| List | What the control sends | Example and fallback |
+|---|---|---|
+| Lights | Power for on/off lights, brightness for dimmable lights, five hue presets for colour-capable lights | With a relay light, dimmer and RGB lamp, 50% affects the dimmer and RGB lamp. A hue affects only the RGB lamp. Zero brightness turns off the dimmable subset. Positive values and hues can turn lights on. |
+| Blinds | Vertical position from 0% closed to 100% open, with 0%, 50% and 100% presets. Stop uses its own capability. | A blind that only opens and closes stays accessible individually. One that supports Stop but lacks position control can still receive Stop. |
+| Climate | A single target temperature shared by compatible active thermostats in the Home Assistant temperature unit | A 0.5 °C thermostat and a 1 °C thermostat with whole-degree minima share whole degrees within their overlapping range. Off, range-only and incompatible units are skipped. With no common target the slider disappears. |
+
+Unknown and unavailable devices are skipped for group controls. Individual rows remain available for inspection when a shared control is missing. A room's **Other lights** list covers just those members, so its slider leaves the separately displayed main light alone.
 
 ### Tile rule
 
-One rule for every tile, so guests and children learn it once:
-- The body does the tile's main action: a light, switch, fan or group toggles; media plays or pauses; a scene or script runs.
-- When the main action is ambiguous (blinds: up or down), the tile shows its buttons and the body opens the details. Climate, locks, garage doors, gates and door covers have no one-tap action: the body opens the details, where moving or unlocking needs a hold.
-- "⋯" in the top right corner (a visible 36 dp circle, 48×48 dp target) appears only on tiles whose body does something else than opening details, and only when there are details (not on an on/off-only light). It is the only thing that corner ever does.
-- A group tile: if any of its lights is on, a tap turns them all off; if none is on, a tap turns on its lights that are not LED strips (all of them if every one is a strip).
-- Read-only states (sensors, a washer's status) are flat tiles without a circle fill, without "⋯", and do nothing on tap.
+Tap a light, switch or fan to toggle it. A media tile plays or pauses and a scene or script runs. The more button opens details when available. Tap the body of a blind, thermostat, door cover or lock tile to open its controls. In the cover editor, opening or closing a door, gate or garage requires a hold.
+
+The **Other lights** tile turns off lit members. If all are off, it turns on the non-strip lights, or all members if every light is a strip. These direct tile actions use the tile's configured entities. Home Assistant groups can have members in other rooms. Check group membership separately from the directory filters.
 
 ## Interaction
 
-- **Touch rules:** pointer events only (no `touchstart`, `touchmove` or `wheel` listeners); `touch-action: pan-x` on the pager, `pan-y` on lists, `none` on drag surfaces (dimmer, window, volume) with `setPointerCapture`. The root prevents the browser's context menu and text selection (`contextmenu`, `user-select: none`, `-webkit-touch-callout: none`, images not draggable); Chromium 156 cannot remove the menu itself.
-- **Top edge:** the top 8 dp (`space.edge-gesture` in the tokens) belong to the panel's [control centre](panel-ui.md#control-centre) strip and never reach the page, so no touch target starts above 8 dp: the bar's buttons (back arrow, close, room title, "All off") start at 8 dp, and the bar's 52 dp leave room for a 44 dp target below that. Home Assistant's own pages and its more-info dialog lose their top 8 dp the same way.
-- **Tap:** acts on touch-up within 10 dp of touch-down. The pressed look (a flat 8 % lighter overlay) appears 60 ms after touch-down if the finger has not moved, or at touch-up for a quicker tap and stays 80 ms, so a swipe that starts on a tile does not repaint it twice.
-- **Long press:** 600 ms opens the details as an accelerator for "⋯"; it opens at the threshold and never toggles afterwards.
-- **Swipe** sideways between pages; dots at the bottom (8 dp, at most seven shown, the rest windowed) show the position; a tap on the dots strip opens the room index. Lists scroll vertically inside overlays; nothing scrolls vertically on pages.
-- **Back:** the arrow at the top left closes an overlay; the page under it is unchanged.
-- **Commands:** the tile shows the expected state at once, with its value at 60 % opacity until Home Assistant confirms it; if no confirming state comes within 5 s, the tile returns to the real state and its value line says "Not responding" in Warning colour for 4 s. Unavailable things say "Unavailable", take no taps and never show an optimistic state. A group toggle, "Turn off" and Undo are one service call each with a list of entities (Undo batches lights with equal settings).
-- **Dimmer:** the knob or the arc's 44 dp band (radius 70–114 dp) is grabbed and dragged relative to where the finger landed; a tap on the band moves one step (10 %) towards the touch, never jumps to it. The arc runs 1–100 %; off only through the power button; dragging on a light that is off turns it on at the released value. While dragging it sends at most four commands a second and the exact value on release, and ignores brightness echoes from Home Assistant from touch-down until 1 s after the last command.
-- **Volume:** relative drag only, same throttling; a tap on the band moves one step of 5 towards the touch.
-- **Blinds:** send on release only (no commands while dragging the window). While a blind moves, the button of its direction becomes Stop; Stop in details is as large as Open and Close.
-- **Climate:** − and + change the shown target at once (pending look) and send 0.8 s after the last press.
-- **Turn off and scenes:** "Turn off" turns the lights off at once and offers Undo in its place for 6 s (static text, no countdown). Undo ignores the touch that triggered "Turn off" and arms 600 ms after it appears (dimmed until then); it restores each light's on/off, brightness and colour, sending only the colour attribute that matches the light's `color_mode` (`color_temp_kelvin` for colour temperature), and skips light groups (entities with an `entity_id` attribute) whose members it restores; a light in `white` mode, which reports no colour attribute, is restored with `white` and its brightness. Scenes run on tap with a 1.5 s confirmation (a check mark), never a persistent highlight; a scene row can instead be bound to a mode entity (`input_select`), whose current option is then highlighted. Scenes can be set to need a 1 s hold (strategy option); a plain tap on such a scene shows "Hold" for 1.5 s.
-- **Holds:** unlock, garage and gate movement, alarm actions, held scenes: a single contact and a filling bar (a compositor `transform: scaleX` animation; completion decided by a timestamp, not by the animation's end), 1 s in the intercom overlay and for scenes, 1.5 s elsewhere; cancelled when the finger moves more than 10 dp or leaves the button; fires at completion and shows the result ("Unlocked"); one action per touch. Locks and alarms are left out of generated pages unless the strategy option allows them; a per-entity option can forbid them on the panel.
-- **Return to Home:** after 2 minutes without a touch (default; settable per panel, or off), overlays except the intercom close and the pager jumps to its rest page without animation; never while a finger is down or a command is pending. The rest page is Home, or the panel's own room when set. An open more-info dialog is closed first with `history.back()` while `history.state.dialog` is set (Home Assistant pushes a history entry for each dialog).
-- **Intercom:** stays until it is closed or the call ends. Touches that started before it opened are ignored; its buttons are shown dimmed and arm 600 ms after its first frame.
-- **Unavailable:** an unavailable entity sends nothing. Its tile says so and its buttons are disabled; in its details every control (buttons, dial, sliders, modes, swatches) is at the Disabled 45 % and takes no touch, except the way back; an unavailable row of a list, a Home scene or the Home mode select is dimmed the same way; a blinds group whose members are all unavailable disables its buttons.
-- **Disconnected:** when `hass.connected` turns false, commands are disabled at once, while nothing changes on screen yet; a value still waiting to be sent (a target temperature, a brightness or volume drag, a colour) is dropped, and a control in a detail shows no press or hold fill. After 2 s (or at once when someone taps), the state shows: on room pages a "Connecting to Home Assistant…" strip replaces the bar and the tiles dim to the Disabled 45 % (a disabled button or a pending value on them is not dimmed a second time); on Home the status slot says it and the clock block stays; on overlays the back arrow stays (a sub-view such as the climate modes can still be left), the room index stays live as swiping does, the controls dim to 45 % and take no touch, and the text goes on the subtitle line; on the intercom a tag over the picture. After 45 s the native offline screen takes over (#63).
-- **Leaving the panel page:** links inside Home Assistant's more-info dialog can navigate to other Home Assistant pages, which unmounts the WallView panel. The kiosk supervisor is asked for a URL guard that returns to the Dashboard URL after 10 s on any page outside `/wallview` (#60). In addition, a panel that runs with `?panel` and has been disconnected while `location.pathname` no longer starts with `/wallview` returns after 30 s without a touch (counted by one passive `window` pointer listener) through Home Assistant's own in-app navigation (`history.pushState` and a `location-changed` event), without the ready hash. Being disconnected alone is not a navigation: Home Assistant also detaches a panel after 5 minutes of `document.hidden` and puts it back later. On disconnect the panel stops every timer and observer and drops its update index; only the return timer and that listener stay, and nothing of the old instance stays reachable from a new one.
+- Swipe horizontally to change pages. Up to five dots appear during scrolling and disappear after 850 ms. Directories and lists scroll vertically. Swipe up from the bottom edge to return Home. An overlay's back arrow returns to the previous screen.
+- The pressed feedback uses a light overlay. Pending controls can show the requested value while waiting for Home Assistant. A “Not responding” message means confirmation did not arrive. Check the actual device state before repeating an action.
+- In the individual dimmer, drag the arc or tap the band for a 10% step. The dial runs from 1% to 100% and the power button switches the light off. Available controls depend on the light's colour modes.
+- The colour editor offers twelve hues and Pastel or Vivid saturation. White or colour temperature presets depend on the device. Integrations can report a nearby hue after converting the request to their supported gamut. The editor uses the service context and reported colour to track the selected field. An active effect can obscure the colour indication.
+- Drag an individual blind's window to set its position on release. Use the thermostat's minus and plus buttons for target temperature and the mode controls for supported HVAC modes. Media controls depend on the player.
+- On loss of the Home Assistant connection, controls are disabled. The connection notice appears after a delay or on interaction. Idle navigation waits for the intercom to close. See [Answering](intercom.md#answering) for call controls and behaviour on disconnect.
 
 ## Architecture
 
-```
-Home Assistant
- ├─ WallView integration (custom_components/wallview, installed through HACS)
- │   ├─ serves wallview.js and the font under /wallview_static/<version>/ (long cache)
- │   ├─ add_extra_js_url (the same URL string as the panel's module_url): cards, strategy
- │   │  and view are defined on every Home Assistant page, so they work in any dashboard
- │   │  and in the editor
- │   ├─ panel_custom "wallview" (no sidebar entry, any user), config {version}
- │   └─ options flow per panel: "Show the WallView dashboard" rewrites the path and query
- │      of the panel's Dashboard URL entity to /wallview?panel=<device id>, keeping its origin
- └─ Lovelace dashboard (optional, storage mode, e.g. dashboard-wallview): strategy
-    custom:wallview, or its taken-over configuration edited in the dashboard editor
-
-Kiosk (Chromium, signed in as the WallView user) → /wallview[/<url_path>]?panel=<device id>
- └─ wallview-panel: reads the dashboard configuration (lovelace/config), runs the strategy
-    (or the default strategy when no dashboard is named or found), renders the pages full
-    screen, follows lovelace_updated and registry changes
-```
-
 ### Why a panel and not a plain dashboard
 
-A Lovelace dashboard always shows Home Assistant's toolbar (56 CSS px, 17 % of the screen, with tabs, menu, search and Assist buttons). Home Assistant's kiosk mode (`hass.kioskMode`, set by the companion apps' external bus, add-on pages or a `hass-kiosk-mode` window event) hides the menu button and the Add, Search and Edit items and makes the drawer modal; the toolbar stays. No URL parameter or view option hides it; `hui-root`'s `embedded` property and `toolbar` slot are internal. Hiding it from a dashboard means changing `hui-root`'s inner DOM (what the kiosk-mode and WallPanel plugins do), which breaks with Home Assistant releases.
-
-A custom panel is a documented extension point: Home Assistant gives it `hass`, `narrow`, `route` and the panel's configuration, and on a narrow screen shows nothing else around it. The panel renders the same dashboard configuration the editor edits; on a computer the dashboard shows with the toolbar as usual, with the same cards.
-
-What the panel does not get from Lovelace, and how it handles it:
-- `hui-card` and `hui-view` behaviour: the panel implements card `visibility` conditions as Home Assistant 2026.11 does (`state`, `numeric_state`, `screen`, `user`, `time`, `location`, `and`, `or`, `not`, and the legacy form without a `condition` key; an unknown type hides the card and logs a warning; so do conditions Home Assistant evaluates on the server, such as `template`, `sun`, `zone` and a state condition with `for`), view `visible`, and an error tile when `setConfig` throws. Every kiosk is the same user, so `user` conditions and view `visible` cannot tell panels apart. Subviews, badges and view strategies are not supported; a dashboard with another dashboard strategy gets a clear message.
-- Third-party and built-in cards: `window.loadCardHelpers()` exists only after the Lovelace panel module has loaded, and loading it from a custom panel needs Home Assistant internals and the whole Lovelace bundle. The panel creates WallView cards directly (`document.createElement`, `setConfig`, `hass`); any other card type shows as a neutral flat tile. In the editor, the WallView view marks such cards "Not shown on the panel".
-- Home Assistant's more-info dialog opens from the panel through the `hass-more-info` event, as from any card.
-
-### Panel
-
-- **Route:** `/wallview` shows the dashboard named in the panel's configuration or, if none is set or it does not exist (`config_not_found`), the default strategy with no stored configuration, so a new panel shows a useful dashboard without any setup. `/wallview/<url_path>` shows a given storage dashboard (Home Assistant requires a hyphen in its URL, for example `dashboard-wallview`).
-- **Panel identity:** every kiosk signs in as the same Home Assistant user, so the page learns which panel it runs on only from `?panel=<device id>`. The panel passes it to the strategy as the config key `panel` (the strategy never reads the URL). With it: the panel's area becomes the page after Home (and optionally the rest page), the indoor value chips default to that area, and the display state (for pausing timers) comes from the panel's Display entity. Without it the indoor chips are hidden, timers do not pause, and the per-panel settings are the strategy's defaults. All WallView panel devices (manufacturer "WallView") are left out of generated pages regardless. After "Take control" the stored page order is the same for every panel that shows that dashboard.
-- **Dashboard URL option:** the integration's new options flow (one per panel entry) finds the panel's Dashboard URL text entity through the ESPHome device's registry entries, keeps the origin of its current value (the kiosk's sign-in is bound to that origin), replaces only path and query, refuses when the entity is empty or unavailable, and stores the previous value so turning the option off restores it. It is never turned on by an update.
-- **Pager:** one horizontal scroll container, `scroll-snap-type: x mandatory`, `scroll-snap-stop: always` on each page, `overscroll-behavior: contain`, `overflow-anchor: none`, `scrollbar-width: none`, `will-change: transform` (so Chromium composites the scroller although page zoom leaves LCD text on; the Chromium thread is asked for `--enable-prefer-compositing-to-lcd-text` once the prototype confirms it). Pages are `flex: 0 0 100%; contain: strict`. JavaScript does no work during a swipe: an `IntersectionObserver` only records the page index; dots, `hass` hand-out and timers run on `scrollend` (or `scrollsnapchange`), with a 120 ms debounce where the engine has neither. The dots are a visual layer outside the pager with `pointer-events: none`; the 32 dp tap zone for the room index is a transparent element inside each page, so a swipe starting there still pages. The same holds for the connecting strip.
-- **Rendering:** all pages stay rendered (about 700 elements for 12 pages); the current and adjacent pages render first, the rest in idle callbacks (`requestIdleCallback` where available, otherwise `setTimeout`; one page per callback, never while a pointer is down). No `content-visibility`, which would repaint a whole page at the moment it slides in.
-- **Updates:** the panel keeps an index from entity id to the cards of the current and adjacent pages, the rest page and the open overlay. On each new `hass` it compares `hass.states[id]` and `hass.entities[id]` by identity for the directly shown ids, plus `connected`, `localize`, `locale`, `config.unit_system` and the formatter functions once, and hands `hass` only to the cards that changed (a plain field and an explicit `requestUpdate()`). Aggregates over many entities (the status slot's lights and open things, the room index's counts) are computed at once when they are shown and then on a 2 Hz timer; a change the panel made itself (Turn off, Undo, a group toggle) updates them at once from the optimistic state. The page under an opaque overlay gets nothing. On a page change the new neighbours get the current `hass` once; for a jump (room index, return to Home) the target and its neighbours get `hass` first and the scroll happens in the next frame. After a reconnect every state object is new, so every active card renders once.
-- **Overlays** (room index, group list, details) are created in idle time after the first frame and kept with `display: none` while closed, so the first open costs no element creation and a closed overlay holds no layer; the intercom overlay is created on its first event. They are siblings of the pager, opaque, and open with an `opacity` or `transform` transition on their own layer only.
-- **Configuration changes:** `lovelace_updated` for the shown dashboard reloads the configuration; a change in the identity of `hass.areas`, `hass.devices` or `hass.entities` (which Home Assistant refetches itself after registry events) regenerates a strategy dashboard, debounced 2 s. The strategy run and the comparison run in an idle callback with no pointer down; the DOM is rebuilt only if the generated configuration differs (string comparison), only at rest ([load](#load-reload-and-reconnect)), and through the initial render path (current and adjacent pages first, the rest one per idle callback), so no task exceeds 50 ms; afterwards the current page is restored by area, not by index.
-- **Language and formats:** strings in English, Czech and French in the bundle, chosen from `hass.locale.language`, plurals through `Intl.PluralRules`. Entity states and attributes are formatted with Home Assistant's own `hass.formatEntityState`, `formatEntityStateToParts` and `formatEntityAttributeValue` (all number formats and display precision), cached in a `WeakMap` keyed by state object that is cleared whenever those functions change identity (Home Assistant rebuilds them when the language, locale, configuration or registries change); dates and the clock with cached `Intl.DateTimeFormat` instances and `hass.locale.time_format`. The clock, date and time conditions on the kiosk panel use Home Assistant's time zone (`hass.config.time_zone`), whatever the user's "local" setting, because the WebKit kiosk gets no `TZ`, its ICU would not accept the POSIX string the agent stores, and it falls back to the image's `/etc/localtime` (Europe/Prague). Values that Home Assistant formats itself, such as timestamp sensors, still follow the user's setting.
-- **Names:** `hass.formatEntityName(stateObj, {type: "entity"})` (the user-set name, else the original name without the device prefix, else the device name), then the area's name is stripped from its start when something remains, so "Bathroom LED strip" shows as "LED strip" in Bathroom.
-
-### Theme
-
-- The cards and the panel carry the WallView tokens as CSS custom properties in static `:host` rules; nothing is written per update.
-- Home Assistant's more-info dialog, toasts and the connection-lost toast live outside the panel and take their theme from the document. The kiosk user is dedicated to panels, so the panel fires `settheme {theme: "default", dark: true}` once when the kiosk user's stored selection differs (it is per-user data on the server, so it applies to every panel of that user and to nothing else). They then use Home Assistant's default dark theme even when the server's default theme is a custom light one.
-- The panel never writes theme variables to `document.documentElement` (Home Assistant's `_applyTheme` overwrites them).
-- An integration cannot add a Home Assistant theme without `configuration.yaml`; a WallView theme file for people who want the look in the rest of Home Assistant is documented as an option.
-
-### Cards
-
-Lit elements, one bundle; every `customElements.define` and every push to `window.customCards` and `window.customStrategies` is guarded, so a second evaluation of the bundle (for example a user adding it as a dashboard resource too) does nothing. Each card:
-- implements `setConfig`, `getCardSize`, `getGridOptions`, `getStubConfig` and a visual editor through `getConfigForm` (Home Assistant's form schema, no own editor code);
-- renders only from its own entities, the locale and the connection state;
-- never animates while idle (no spinners; the clock text changes once a minute at the minute boundary, on the current page and the rest page);
-- has no composited layers inside a tile (no `will-change`, no `transform` or `opacity` animation inside the rounded clip), except the hold bar while a hold is in progress;
-- uses no Home Assistant internal element except `ha-icon` for user-set icons, and in the editor the view's `hui-card-options` (below).
-
-| Card | Purpose |
-|---|---|
-| `wallview-tile` | any entity; picks the tile kind from the domain, device class and features |
-| `wallview-group` | a group of entities of one domain (other lights, blinds) with the count on and a list |
-| `wallview-home` | clock, date, weather, value chips, status slot, scenes |
-| `wallview-dimmer`, `wallview-cover`, `wallview-climate`, `wallview-media`, `wallview-lock` | the detail screens, also usable as full-page cards in other dashboards (without the back arrow); in a WallView page they are shown as a tile that opens the screen |
-| `wallview-intercom` | camera picture, talk, listen, unlock (phase 5 adds two-way audio) |
-
-View type `custom:wallview-view`: a page of up to four (or six) cards in the grid of the mockups. It implements Home Assistant's view contract (`setConfig`, then `hass`, `narrow`, `lovelace`, `index`, `path`, `cards`, `badges`, `isStrategy`). In edit mode, and only then, it wraps each card in Home Assistant's `hui-card-options` and fires `ll-create-card` for "Add card", as Home Assistant's masonry view does; that is the one internal dependency, checked by a rendering test in the test VM for each Home Assistant release. Home Assistant's view editor lists only built-in view types, so a WallView view comes from the strategy and "Take control", or from YAML.
+The integration registers a custom panel at `/wallview` to use the full kiosk screen without the Lovelace toolbar. It reads a named dashboard with `lovelace/config` and creates WallView elements directly. Ordinary Lovelace remains available for editing. The integration requests Home Assistant's default dark theme when the panel opens with a different theme selection. Use a dedicated kiosk account because theme preferences can affect other sessions for the same user.
 
 ### Strategy
 
-`custom:wallview` (element `ll-strategy-dashboard-wallview`, static `generate(config, hass)`, listed in the "New dashboard" dialog through `window.customStrategies`). A pure function from its configuration (including `panel`) and Home Assistant's registries (`hass.areas`, `hass.devices`, `hass.entities`, `hass.states`) to a dashboard configuration, so it runs the same in the panel and in the editor and is unit-tested with a table of homes. It does not depend on time.
+The [strategy](../frontend/src/strategy.ts) generates Home and room views. The [kiosk](../frontend/src/panel.ts) adds the illustrated directories, shortcut handling, area checks and intercom at runtime. Home Assistant's **Take control** saves editable views and removes strategy generation. Those views no longer follow registry changes automatically. **A standalone or taken-over Home card lacks the kiosk's generated directory scope.** Its light action can include visible lights from other areas or lights without an area. Keep the strategy for the scoped experience.
 
-- **Pages:** Home, then the panel's own area (with `panel`), then the other areas in Home Assistant's area order; areas with nothing to show are skipped. Options: `panel`, `hidden_areas`, `area_order`, `tiles_per_page` (4 or 6), `home` (weather, value chips, scenes, mode entity), `rest_page`, `return_home_after`, `allow_locks`, `allow_more_info`, `hold_scenes`.
-- **Tall displays:** on a display taller than 5:7 (the NSPanel Pro 120 in portrait) the panel uses the full height: room pages default to six tiles in two columns of full-size tiles (not the compact six-tile rows of the square panel; `tiles_per_page` still decides when set), tile names take up to two lines, and the home card is centred vertically with a larger clock. The square 86 layout is unchanged. Chosen by `(max-aspect-ratio: 5/7)` in CSS and `matchMedia` in the strategy, not by board.
-- **Which entities:** in the area directly or through their device; not hidden, not disabled, no entity category (no config or diagnostic entities), not a WallView panel device.
-- **Order and kinds:** lights, blinds (covers), climate, media players, fans, switches, valves, vacuums, then scenes and scripts assigned to the area; locks only with `allow_locks`; things that would need Home Assistant's more-info only with `allow_more_info`; temperature and humidity sensors go to the page's bar, other sensors only if chosen.
-- **Fitting four tiles:** up to four things get a tile each. With more, the room's main light keeps its own tile (the first light in order that is not an LED strip by name or icon) and the other lights merge into an "Other lights" group tile, then blinds into a group the same way. If it still does not fit, the room continues on a second page; its dots show it, the title stays the room's name.
-- **Taking over:** Home Assistant's "Take control" turns the generated configuration into an editable one; after that the strategy no longer changes it.
+- The strategy skips areas with no eligible tiles. Room entities need a registry entry and state. Hidden entities, configuration and diagnostic categories and devices made by WallView are omitted.
+- Room order by domain is lights, covers, climate, media players, fans, switches, valves, vacuums, locks, scenes and scripts. Valves and vacuums require `allow_more_info: true`. Locks require `allow_locks: true`, which also affects the [intercom](intercom.md#unlocking).
+- Square panels default to four tiles per page. Tall displays matching `(max-aspect-ratio: 5/7)` default to six. Set `tiles_per_page` to 4 or 6 to override this. When a room overflows, the first non-strip light keeps its tile, falling back to the first light. Additional lights are grouped if there are at least two. Blinds are grouped next if needed. Remaining tiles continue on later pages.
+
+### Cards
+
+Use the `custom:` prefix in Lovelace YAML. The [entry module](../frontend/src/index.ts) registers these cards, the `custom:wallview-view` view and the `custom:wallview` dashboard strategy.
+
+| Card | Purpose |
+|---|---|
+| `wallview-home` | Clock, house, values, activities, status, scenes or mode |
+| `wallview-tile` | One entity, with actions selected from its domain and features |
+| `wallview-group` | A list of lights or blinds presented as a tile |
+| `wallview-dimmer`, `wallview-cover`, `wallview-climate`, `wallview-media`, `wallview-lock` | Individual detail cards in Lovelace, represented as tiles that open details in the kiosk |
+
+The kiosk skips subviews and views with their own strategy. Unsupported card types get a placeholder. Home Assistant's more-info dialog handles some entities without a WallView editor. The intercom uses Home Assistant's camera stream component and has no standalone WallView card.
 
 ### Load, reload and reconnect
 
-- **Ready signal:** after its first frame with the font loaded (the font wait is bounded to 3 s), the panel calls `history.replaceState(history.state, "", pathname + search + "#wallview-ready")`, passing Home Assistant's history state through (it keeps `dialog` and `opensDialog` there) and firing no `location-changed`. The kiosk supervisor sees that as `Page.navigatedWithinDocument` in the CDP domains it uses (`Page` and browser-level `Target`; never `Runtime` or `DOM`) and accepts only a URL ending in that hash, because Home Assistant makes its own same-document navigations. A title change is not usable: Home Assistant rewrites `document.title` whenever translations load. The supervisor keeps the native screen up after any main-frame navigation until the signal comes, so Home Assistant's launch screen with its logo is never seen, and reloads a page that never sends it; that also covers Home Assistant's blocking `alert()` when a custom panel module fails to load. The hash is removed before any reload and from return URLs. To be agreed with the Chromium thread and verified in the test VM.
-- **Stale bundle:** custom elements cannot be redefined and Home Assistant reloads the page only when its own version changes, so after an integration update the kiosk would keep running the old bundle. The panel's configuration carries the integration version; the panel remembers the value it saw at page load and reloads when it changes later. In addition, when the bundle's built-in version differs from the configuration's at load (Home Assistant's service worker can serve an old index and bundle when Home Assistant answers slowly after a restart), it reloads once, guarded by a `sessionStorage` key for that pair of versions, so the window between a HACS download and the Home Assistant restart cannot make it loop. Before reloading it closes an open more-info dialog (Home Assistant restores it from the URL otherwise). Bundle and font URLs contain the version and a hash of the bundle (chunks are content-hashed too), because Home Assistant serves static files with a one-month cache and its service worker serves them stale-while-revalidate; the hash also covers an install without a version change.
-- **At rest only:** a reload or a rebuild after a configuration change waits until no touch for 30 s, no overlay or intercom open and no command pending, or the display is off. After 30 min it is forced, but still never while a pointer is down or the intercom is open: then at the next touch-up or when the intercom closes.
-- **Font:** registered at document level with `document.fonts.add(new FontFace("WallView Inter", …))` without loading it, so other Home Assistant pages download it only when a WallView card shows text. The subset keeps the `kern` and `tnum` features and pins the `opsz` axis. The family list names `Inter` next, which the kiosk image is asked to install as a system font (#60), so the 3 s fallback has the same metrics and no label fits differently. If the bundled font arrives after the fallback (rare: it comes from Home Assistant on the LAN), the browser swaps it at once; with Inter as the fallback the swap changes nothing visible.
+The panel tracks the current page, neighbours, rest page and active overlays. It prepares other pages during idle time and refreshes aggregate counts separately from individual entity updates. It watches dashboard and registry changes and can regenerate the pages. A rebuild attempts to restore the current area.
 
-## Prototype first
-
-Before the cards are written, a static prototype (five snap pages and one overlay using the mockups' CSS, no Home Assistant, served over HTTP from the Mac) is measured on the panel in Chromium and WebKit, under the panel lock. It answers:
-- whether the pager scrolls without raster on every frame: the pager has its own scrolling-contents layer in the layer tree, and the `RasterTask` count per swipe stays near zero in a trace, against `?nowillchange`, with and without `--enable-prefer-compositing-to-lcd-text` (a scroller that is not composited re-rasters without a repaint, so the repaint list alone cannot show it);
-- swipe frames against the budget below, idle and with `?busy=40,150` (a 40 ms main-thread task every 150 ms, as Home Assistant's message handling loads it), and whether one fling stops at the next page;
-- the pressed-look delay against a swipe that starts on a tile;
-- the dimmer drag: the dial with `contain: strict`, halo and track static, the value arc with the gradient stroke as a fixed path with `stroke-dashoffset`, the knob moved with `transform` on its own layer, the value in a fixed-width box with `contain: layout paint`; with `?diallayer` the changing parts (arc and value) get their own layer, measured against the default;
-- the blinds window drag (slats moved by `transform` inside the rounded window against a plain repaint with `?repaint`) and the volume drag (fill by `scaleX`, knob by `transform`);
-- the overlay open with and without a 150 ms transition (`?transition`), from the `wallview-tap` and `wallview-open` marks to the next frame;
-- whether, with `contextmenu` prevented, Chromium's own long-press gesture cancels the pointer before the 600 ms long press;
-- whether the static gradients band (the reason for a dithered picture);
-- in WebKit, whether scroll snapping runs on its scrolling thread. If it does not, WebKit pages by a `transform` on the page strip driven by pointer events, with its own lower budget; Chromium keeps native scrolling.
-
-The prototype is [`design/ha-dashboard/prototype.html`](design/ha-dashboard/prototype.html), served with the repository root over HTTP so it finds the bundled Inter (it shows a red line if the font does not load). Switches: `?nowillchange`, `?diallayer`, `?repaint` (window), `?transition`, `?busy=<ms>,<period>`, `?bg=picture` (a dithered picture rendered once into a canvas instead of CSS gradients), `?pressdelay=`, `?open=<overlay>`; counters in `window.proto`, marks `wallview-tap` and `wallview-open`. Tools it needs, in their own PRs: `touchplay` with tap coordinates and hold times and horizontal, vertical and arc swipes on a fixed schedule, and `touchtest.py` counting until the last flip after release and flagging late flips (PR #72); a Chromium trace tool (`cdptrace.mjs`) and a layer tree tool (`cdplayers.mjs`, including which layers repainted during a gesture), used with a development start of the kiosk that has `--remote-debugging-port`.
-
-## Performance budget
-
-The kiosk shows this page for hours on a Cortex-A35 with Home Assistant's websocket delivering about 6.7 state messages per second ([performance.md](performance.md)). Targets are for Chromium; WebKit gets its own after the prototype.
-
-| Measure | Budget | How |
-|---|---|---|
-| Frames at rest | no new frame without a visible change (the clock minute; 1 s media progress and camera snapshot only on their overlays) | `flipmon`, with quiet entities |
-| Swipe between pages | at most 1 missed vblank per swipe, worst gap ≤ 34 ms, no late flips, over 40 swipes (p95 reported); first frame ≤ 50 ms after touch-down; misses while the finger is down and in the snap tail reported apart, the tail checked once against a trace | `touchtest.py … hswipe 20` |
-| Dimmer, window and volume drags | at most 1 missed vblank per 250 ms gesture, main-thread frame ≤ 6 ms | `touchtest.py … arc 20 240 240 138` (the dial's centre line), `scroll` at the window's x, `hswipe` at the volume's y; trace |
-| Pressed look | trigger (the 60 ms timer or touch-up) to flip ≤ 50 ms p95, so touch-down to flip ≤ 115 ms; in page, handler to next paint ≤ 1 frame on the touch-up path | `touchtest.py … tap` with 30 and 150 ms holds; Event Timing API |
-| Tap to details overlay | touch-up to the presented frame that contains the overlay ≤ 100 ms, first and later opens, and to the colour choice and back (`flipmon` cannot tell it from the pressed-look frame) | a User Timing mark at touch-up in debug builds and the frame presentation in `cdptrace.mjs`; `touchtest.py … tap` for the last flip |
-| WallView code per `hass` update | ≤ 0.3 ms p95 when nothing shown changed; ≤ 4 ms main thread including style, layout, paint and commit when one tile changes; one frame ≤ 50 ms after a reconnect | trace; in-page counters in debug builds read with `cdpeval.mjs` |
-| Aggregates (status slot, room index) | ≤ 1 ms per 2 Hz recomputation with 1900 entities | trace with a recorded registry |
-| Home Assistant's own work per message | recorded (outside WallView's control, sets the tap latency tail) | trace |
-| Long tasks | no animation frame over 50 ms at rest over 10 min, including configuration rebuilds | `long-animation-frame` observer |
-| Memory | JS heap, DOM nodes, renderer and GPU memory flat over 24 h with configuration reloads, overlay opens, and leaving and returning to the panel page; compared with Home Assistant's default dashboard | `cdpeval.mjs`, `/proc` |
-| Layers | background, pager, dots, list scrollers of open overlays, one per open overlay, the dimmer knob and dial (dimmer view only; the colour choice adds no layer), a hold bar while held | layer tree tool |
-| Bundle | what every page loads (`wallview.js` and the chunks it imports statically) ≤ 80 KiB minified; with the panel and detail chunks the kiosk page loads, ≤ 164 KiB (provisional until parse and compile are measured on the panel); font ≤ 120 KB | CI checks sizes (`frontend/size.mjs`); trace |
-| Page load to first WallView frame | recorded, after Home Assistant's own start | trace |
-
-Colour choice: it is rendered only while it shows, so the hidden grid costs nothing on `hass` updates; the dimmer stays in the DOM, hidden, the bar and background stay, the switch is not animated, and the view returns to the dimmer when the overlay closes or opens for another entity. The fields are static: each carries its hue and lightness as literal custom properties in the template (`--h`, `--l`), written once, and two rules colour them for Vivid and for Pastel (a class on the grid, switched only when the user chooses); no transition, no `will-change`, no `overflow: hidden`. Marking toggles one class: the ring is an `outline` and the check sits in every field, shown by that class. The Colour button, halo and bulb show the colour of the marked field, pastel or vivid by the reported saturation (split at 65 %), and the Pastel and Vivid dots the marked field's hue, each in its own tone, so there are twenty-four possible values and a report writes nothing unless the marked field or the saturation class changes; while no field is marked or an effect runs they are static. The halo changes only with the marked field, never during a drag, and is not transitioned. The colour choice adds no colour library (CSS `hsl()` only); it may add up to 9 KiB to the details chunk (measured 8.4 KiB with the dimmer's colour logic; the details chunk loads in idle time). It left about 5 KiB of the kiosk total, then 160 KiB, so parse and compile are measured on the panel before phase 5 adds the intercom; hue names live in the details chunk, not in the strings every page loads.
-
-Other rules: no `backdrop-filter`, no `filter: blur`, no `mask-image` on scrollers, no box-shadow animation, no infinite CSS animation, no fades over lists (a cut-off last row shows that a list scrolls). Album art is displayed at its shown size (Home Assistant's media proxy has no size parameter; Chromium decodes it off the main thread). Camera snapshots ask the camera proxy for `width` and `height` (it scales only with both, by eighths, never below the request, so the picture can be larger than asked), are fetched with `cache: "no-store"`, never while the previous fetch is pending, and are decoded before the swap. Timers and 1 s refreshes stop while the display is off (known with `?panel`).
+After a bounded wait of up to three seconds for the font and two animation frames, the panel adds `#wallview-ready` through `history.replaceState`. Version and build checks guard against stale modules. The normal rest condition for a pending reload or rebuild is 30 seconds without touch, no overlay and no pending command. A tracked display turning off or a 30-minute wait can bypass those conditions. An active pointer or open intercom still blocks the change.
 
 ## Distribution
 
-- Source in `frontend/` (TypeScript, Lit, esbuild; dependencies pinned in `package-lock.json`). The built files in `custom_components/wallview/frontend/` are committed, because HACS installs the integration directory from the repository; CI rebuilds them and fails if anything differs. `wallview.js` (with a shared chunk) is what every Home Assistant page loads: cards, view, strategy and a thin `wallview-panel` that loads the panel's implementation as a separate chunk only when the kiosk page opens. The build collapses the whitespace of `css` and `html` templates. The detail screens (dimmer, blinds, climate, media), the room index, the group list and the intercom are defined on every page as thin elements whose rendering code is a further chunk, loaded with the panel or on first use in a dashboard, so the part every page loads stays under its budget.
-- The font subset is generated by a script in `tools/` from the bundled `InterVariable.woff2` (OFL, licence file included), committed next to the bundle and checked by CI the same way; a background picture from `tokens.json` would follow the same way if the prototype shows banding.
-- `manifest.json` gains the dependencies `frontend` and `panel_custom`; the static path, the extra module and the panel are registered once in `async_setup`. `hacs.json`'s minimum Home Assistant version becomes the oldest version tested. `quality_scale.yaml` changes for the new options flow.
-- No separate HACS repository and no `configuration.yaml` change: installing or updating the WallView integration brings the dashboard.
+The [integration](../custom_components/wallview/frontend.py) serves the committed frontend directory under `/wallview_static/<version>-<digest>/`. The digest is the first eight hexadecimal characters of the SHA-256 of `wallview.js`. Home Assistant registers that same module globally and as the panel entry point. No additional dashboard resource or separate HACS install is needed.
 
-## Testing
+- The entry module and its static imports register cards, the view, strategy, panel shell and lazy detail elements. Opening the kiosk loads the panel implementation. Details load on demand or during idle preparation. The entry module registers the local Inter font without forcing an immediate download.
+- The build resolves the [design tokens](design/tokens.json) and Lit CSS templates into a content-hashed local CSS file. Registering elements alone does not fetch it. The first card, view or detail waits for a shared fetch before its initial update. The lazy panel module waits before defining the implementation. Lit applies the individual sheets inside shadow roots. Never load the combined file as a document stylesheet.
+- Dusk artwork ships alongside the bundle under `dusk/`. The intercom's camera picture comes from Home Assistant. See [Dashboard build](dashboard-build.md) for asset generation, cache invalidation, loader checks and size accounting.
 
-- **Unit tests** (Vitest): strategy (homes with many lights, no areas, hidden and diagnostic entities, Czech names, area prefixes, a WallView device in an area, with and without `panel`), tile kind and tile rule selection, group toggle targets, the update index and formatter cache, visibility conditions, formatting and plurals, optimistic state and timeouts, the undo snapshot (colour mode, light groups), the rest conditions for reloads.
-- **Rendering tests:** Playwright with Chromium at 480×480 and device scale 1.5 against a fake `hass` built from a recorded registry; screenshots of every screen and state, compared by eye with the mockups and kept as CI artifacts.
-- **Integration tests** (pytest, existing suite at 100 % coverage): static path, extra module URL, panel registration, version in the panel configuration, the options flow (origin kept, refusal, restore).
-- **Test Home Assistant 2026.11.3** in the build VM: install, a non-admin local user like the kiosk's, the panel, the editor (custom view in edit mode with `hui-card-options`, the "Not shown on the panel" mark), "Take control", `settheme`, closing more-info through history, more-info links that leave the panel, the ready signal against Home Assistant's router.
-- **On the panel**, under the panel lock with `Start` and `Done` in #7: the prototype first, later the real panel page; Dashboard URL switched and set back afterwards; the budget table; screenshots through DevTools.
+## Prototype first
 
-## Rollout on Jakub's Home Assistant
+The [static prototype](design/ha-dashboard/prototype.html) and [mockups](design/ha-dashboard/mockups.html) document earlier design experiments. The generated dashboard and its local artwork are the production implementation.
 
-Only after clean reviews and tests in the VM. New things only: the integration update (the panel and the bundle come with it), optionally a new dashboard "WallView". No existing dashboard, automation, integration or `configuration.yaml` changes; the "Show the WallView dashboard" option is never turned on by an update. The kiosk's Dashboard URL is switched only for announced tests and set back afterwards; switching for good is Jakub's call. Way back: Dashboard URL to the previous value (the option restores it), the previous integration version.
+## Performance budget
 
-## Open questions
+The table below records engineering targets for the original square-panel design. These are not measurements of the current Dusk dashboard. The JavaScript size check counts static imports and all emitted JavaScript separately. Account for the stylesheet, font and illustrations separately when evaluating first use.
 
-- Intercom: which ring event and camera; until phase 5 only a snapshot picture.
-- A cleaning mode (touch lock for 30 s): in `wallview-touch` for every screen; proposed to #63.
-- Panel info from the dashboard: the native (i) screen of #63 could be opened from the room index once the agent offers a way.
+| Measure | Budget | How |
+|---|---|---|
+| Frames at rest | no new frame without a visible change (apart from clock updates, active media and live camera playback) | `flipmon`, with quiet entities |
+| Swipe between pages | at most 1 missed vblank per swipe, worst gap ≤ 34 ms, no late flips, over 40 swipes (p95 reported). First frame ≤ 50 ms after touch-down. Misses while the finger is down and in the snap tail reported apart, the tail checked once against a trace | `touchtest.py … hswipe 20` |
+| Dimmer, window and volume drags | at most 1 missed vblank per 250 ms gesture, main-thread frame ≤ 6 ms | `touchtest.py … arc 20 240 240 138` (the dial's centre line), `scroll` at the window's x, `hswipe` at the volume's y and trace |
+| Pressed look | trigger (the 60 ms timer or touch-up) to flip ≤ 50 ms p95, so touch-down to flip ≤ 115 ms; in page, handler to next paint ≤ 1 frame on the touch-up path | `touchtest.py … tap` with 30 and 150 ms holds and Event Timing API |
+| Tap to details overlay | touch-up to the presented frame that contains the overlay ≤ 100 ms, first and later opens, and to the colour choice and back (`flipmon` cannot tell it from the pressed-look frame) | a User Timing mark at touch-up in debug builds and the frame presentation in `cdptrace.mjs`; `touchtest.py … tap` for the last flip |
+| WallView code per `hass` update | ≤ 0.3 ms p95 when nothing shown changed, ≤ 4 ms main thread including style, layout, paint and commit when one tile changes, one frame ≤ 50 ms after a reconnect | trace and in-page counters in debug builds read with `cdpeval.mjs` |
+| Aggregates (status slot, room index) | ≤ 1 ms per 2 Hz recomputation with 1900 entities | trace with a recorded registry |
+| Home Assistant's own work per message | recorded (outside WallView's control, sets the tap latency tail) | trace |
+| Long tasks | no animation frame over 50 ms at rest over 10 min, including configuration rebuilds | `long-animation-frame` observer |
+| Memory | JS heap, DOM nodes, renderer and GPU memory flat over 24 h with configuration reloads, overlay opens, and leaving and returning to the panel page, compared with Home Assistant's default dashboard | `cdpeval.mjs`, `/proc` |
+| Layers | background, pager, dots, list scrollers of open overlays, one per open overlay, the dimmer knob and dial (dimmer view only; the colour choice adds no layer), a hold bar while held | layer tree tool |
+| Bundle | what every page loads (`wallview.js` and the chunks it imports statically) ≤ 80 KiB minified, all emitted JavaScript ≤ 164 KiB | JavaScript size check (`frontend/size.mjs`) and trace |
+| Page load to first WallView frame | recorded, after Home Assistant's own start | trace |

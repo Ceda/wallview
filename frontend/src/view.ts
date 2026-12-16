@@ -42,64 +42,64 @@ export class WallViewView extends LitElement {
   sections: HTMLElement[] = [];
   isStrategy = false;
   narrow = false;
-  private _hass?: HomeAssistant;
-  private config?: ViewConfig;
-  private wrappers = new WeakMap<CardElement, OptionsElement>();
-  private marks = new WeakMap<CardElement, HTMLElement>();
-  private items: HTMLElement[] = [];
+  #_hass?: HomeAssistant;
+  #config?: ViewConfig;
+  #wrappers = new WeakMap<CardElement, OptionsElement>();
+  #marks = new WeakMap<CardElement, HTMLElement>();
+  #items: HTMLElement[] = [];
 
   get hass(): HomeAssistant | undefined {
-    return this._hass;
+    return this.#_hass;
   }
 
   set hass(hass: HomeAssistant | undefined) {
-    const first = !this._hass;
-    this._hass = hass;
-    for (const item of this.items) if (item.localName === "hui-card-options") (item as OptionsElement).hass = hass;
+    const first = !this.#_hass;
+    this.#_hass = hass;
+    for (const item of this.#items) if (item.localName === "hui-card-options") (item as OptionsElement).hass = hass;
     if (first) this.requestUpdate();
   }
 
   setConfig(config: ViewConfig): void {
-    this.config = config;
+    this.#config = config;
     this.requestUpdate();
   }
 
-  private get editing(): boolean {
+  get #editing(): boolean {
     return !!this.lovelace?.editMode && !this.isStrategy;
   }
 
-  private basePath(): (string | number)[] {
+  #basePath(): (string | number)[] {
     return this.path ?? [this.index ?? 0];
   }
 
   willUpdate(changed: PropertyValues): void {
-    if (!changed.has("cards") && !changed.has("lovelace") && !changed.has("isStrategy") && this.items.length === this.cards.length) return;
-    const editing = this.editing;
-    const unsupported = t(this._hass?.locale?.language, "not_on_panel");
-    this.items = this.cards.map((card, i) => {
+    if (!changed.has("cards") && !changed.has("lovelace") && !changed.has("isStrategy") && this.#items.length === this.cards.length) return;
+    const editing = this.#editing;
+    const unsupported = t(this.#_hass?.locale?.language, "not_on_panel");
+    this.#items = this.cards.map((card, i) => {
       const type = String(card.config?.type ?? "");
       let item: HTMLElement = card;
       if (!editing) card.preview = false;
       else {
-        let options = this.wrappers.get(card);
+        let options = this.#wrappers.get(card);
         if (!options) {
           options = document.createElement("hui-card-options") as OptionsElement;
-          this.wrappers.set(card, options);
+          this.#wrappers.set(card, options);
         }
-        options.hass = this._hass;
+        options.hass = this.#_hass;
         options.lovelace = this.lovelace;
-        options.path = [...this.basePath(), "cards", i];
+        options.path = [...this.#basePath(), "cards", i];
         card.preview = true;
         if (card.parentElement !== options) options.appendChild(card);
         item = options;
       }
       if (!type || type.startsWith("custom:wallview-")) return item;
-      let mark = this.marks.get(card);
+      let mark = this.#marks.get(card);
       if (!mark) {
         mark = document.createElement("div");
         mark.className = "mark";
         mark.append(document.createElement("span"));
-        this.marks.set(card, mark);
+        this.#marks.set(card, mark);
       }
       mark.lastElementChild!.textContent = unsupported;
       if (item.parentElement !== mark) mark.insertBefore(item, mark.lastElementChild);
@@ -107,16 +107,16 @@ export class WallViewView extends LitElement {
     });
   }
 
-  private addCard(): void {
-    this.dispatchEvent(new CustomEvent("ll-create-card", { detail: { path: [...this.basePath(), "cards"] }, bubbles: true, composed: true }));
+  #addCard(): void {
+    this.dispatchEvent(new CustomEvent("ll-create-card", { detail: { path: [...this.#basePath(), "cards"] }, bubbles: true, composed: true }));
   }
 
   render() {
-    if (!this.config) return nothing;
-    const home = this.config.cards?.length === 1 && this.config.cards[0].type === "custom:wallview-home";
+    if (!this.#config) return nothing;
+    const home = this.#config.cards?.length === 1 && this.#config.cards[0].type === "custom:wallview-home";
     return html`<div class="screen wv-bg">
-        ${home ? html`<div class="home">${this.items}</div>` : html`<div class="bar">${this.config.title}</div><div class="grid">${this.items}</div>`}
+        ${home ? html`<div class="home">${this.#items}</div>` : html`<div class="bar">${this.#config.title}</div><div class="grid">${this.#items}</div>`}
       </div>
-      ${this.editing ? html`<div class="add"><button @click=${this.addCard}>${icon("plus", 18)}${this._hass?.localize("ui.panel.lovelace.editor.edit_card.add") || "Add card"}</button></div>` : nothing}`;
+      ${this.#editing ? html`<div class="add"><button @click=${this.#addCard}>${icon("plus", 18)}${this.#_hass?.localize("ui.panel.lovelace.editor.edit_card.add") || "Add card"}</button></div>` : nothing}`;
   }
 }
