@@ -110,6 +110,8 @@ pub struct Run {
     marks: [Option<Duration>; STAGES.len()],
     error: Option<String>,
     reply_requested: bool,
+    expression: Option<&'static str>,
+    awaiting_tts: bool,
     first_audio: Option<Arc<OnceLock<Instant>>>,
     prelude: Option<Arc<Mutex<Report>>>,
     record: Option<Record>,
@@ -164,6 +166,8 @@ impl Run {
             marks: [None; STAGES.len()],
             error: None,
             reply_requested: false,
+            expression: None,
+            awaiting_tts: false,
             first_audio: None,
             prelude: None,
             record: directory.map(|directory| Record { directory, stt_text: None, response_text: None, levels: None, injected: None }),
@@ -196,8 +200,27 @@ impl Run {
     }
 
     pub fn intent_end(&mut self, now: Instant, reply_requested: bool) {
+        self.awaiting_tts = false;
+        if self.marks[index(Stage::IntentEnd)].is_some() || self.marks[index(Stage::TtsStart)].is_some() {
+            self.reply_requested = false;
+            self.expression = None;
+            return;
+        }
         self.mark(Stage::IntentEnd, now);
-        self.reply_requested = reply_requested && self.first_audio.as_ref().is_none_or(|written| written.get().is_none());
+        self.awaiting_tts = self.first_audio.as_ref().is_none_or(|written| written.get().is_none());
+        self.reply_requested = reply_requested && self.awaiting_tts;
+    }
+
+    pub fn tts_start(&mut self, now: Instant, tag: Option<&'static str>) {
+        let timely = std::mem::take(&mut self.awaiting_tts)
+            && self.first_audio.as_ref().is_none_or(|written| written.get().is_none());
+        self.mark(Stage::TtsStart, now);
+        self.reply_requested &= timely;
+        self.expression = tag.filter(|_| timely && !self.reply_requested);
+    }
+
+    pub fn expression(&self) -> Option<&'static str> {
+        self.expression.filter(|_| !self.failed())
     }
 
     pub fn reply_requested(&self) -> bool {
@@ -525,6 +548,48 @@ mod tests {
         next.watch_first_audio(Arc::new(OnceLock::from(now)));
         next.intent_end(now, true);
         assert!(!next.reply_requested());
+    }
+
+    #[test]
+    fn answer_directions_are_single_use_and_cannot_authorize_follow_up() {
+        let now = Instant::now();
+        for tag in ["excited", "whispers", "laughs", "sighs", "curious"] {
+            let mut run = Run::start(Trigger::Button, now, None);
+            run.intent_end(now, false);
+            run.tts_start(now, Some(tag));
+            assert_eq!(run.expression(), Some(tag));
+            assert!(!run.reply_requested());
+            run.tts_start(now, Some(tag));
+            assert_eq!(run.expression(), None);
+            let mut question = Run::start(Trigger::Button, now, None);
+            question.intent_end(now, true);
+            question.tts_start(now, Some(tag));
+            assert!(question.reply_requested());
+            assert_eq!(question.expression(), None);
+            question.fail("interrupted");
+            assert!(!question.reply_requested());
+        }
+        let mut run = Run::start(Trigger::Button, now, None);
+        run.intent_end(now, false);
+        run.tts_start(now, Some("laughs"));
+        run.fail("interrupted");
+        assert_eq!(run.expression(), None);
+    }
+
+    #[test]
+    fn early_audio_missing_or_repeated_intent_disallow_acting() {
+        let now = Instant::now();
+        for intents in 0..=2 {
+            let mut run = Run::start(Trigger::Button, now, None);
+            for _ in 0..intents {
+                run.intent_end(now, false);
+            }
+            if intents == 1 {
+                run.watch_first_audio(Arc::new(OnceLock::from(now)));
+            }
+            run.tts_start(now, Some("excited"));
+            assert_eq!(run.expression(), None);
+        }
     }
 
     #[test]

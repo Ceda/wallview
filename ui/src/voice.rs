@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::motion::expression::Emotion;
+
 const THINKING_CHIP_AFTER: u64 = 4_000;
 const THINKING_LONG_AFTER: u64 = 15_000;
 const WORDS_FOR: u64 = 3_000;
@@ -135,6 +137,7 @@ pub struct Line {
     pub run: u64,
     pub follow_up: bool,
     pub reply_requested: bool,
+    pub expression: Option<Emotion>,
     pub phase: Phase,
     pub outcome: Option<Outcome>,
     pub badge: Option<u64>,
@@ -142,13 +145,20 @@ pub struct Line {
 
 impl Line {
     fn from_value(value: &Value) -> Line {
+        let enabled = value.get("muted").and_then(Value::as_bool) != Some(true) && value.get("mode").and_then(Value::as_str) != Some("off");
         Line {
+            expression: match value.get("expression").and_then(Value::as_str).filter(|_| enabled) {
+                Some("excited") => Some(Emotion::Excited),
+                Some("laughs") => Some(Emotion::Laughing),
+                Some("sighs") => Some(Emotion::Sighing),
+                Some("curious") => Some(Emotion::Curious),
+                Some("whispers") => Some(Emotion::Hushed),
+                _ => None,
+            },
             microphone: value.get("microphone").and_then(Value::as_str).and_then(Microphone::from_key),
             run: value.get("run").and_then(Value::as_u64).unwrap_or(0),
             follow_up: value.get("follow_up").and_then(Value::as_bool).unwrap_or(false),
-            reply_requested: value.get("reply_requested").and_then(Value::as_bool).unwrap_or(false)
-                && value.get("muted").and_then(Value::as_bool) != Some(true)
-                && value.get("mode").and_then(Value::as_str) != Some("off"),
+            reply_requested: value.get("reply_requested").and_then(Value::as_bool).unwrap_or(false) && enabled,
             phase: value.get("phase").and_then(Value::as_str).map_or(Phase::Idle, Phase::from_key),
             outcome: value.get("outcome").and_then(Outcome::from_value),
             badge: value.get("badge").and_then(Value::as_u64),
@@ -315,6 +325,7 @@ pub struct Playback {
     pub run: u64,
     pub held: bool,
     pub reply_requested: bool,
+    pub expression: Option<Emotion>,
 }
 
 #[derive(Default, Debug)]
@@ -567,16 +578,17 @@ impl Voice {
 
     pub fn playback(&self, now: u64) -> Playback {
         let Some(line) = self.line else { return Playback::default() };
+        let answering = line.run != 0
+            && self.resolved_run != Some(line.run)
+            && line.phase == Phase::Speaking
+            && line.microphone != Some(Microphone::Speech)
+            && !self.dismissed
+            && !self.cover.is_some_and(|cover| cover.until > now);
         Playback {
             run: line.run,
             held: pose_of(&line).is_none() && self.held(now).is_some(),
-            reply_requested: line.reply_requested
-                && line.run != 0
-                && self.resolved_run != Some(line.run)
-                && line.phase == Phase::Speaking
-                && line.microphone != Some(Microphone::Speech)
-                && !self.dismissed
-                && !self.cover.is_some_and(|cover| cover.until > now),
+            reply_requested: answering && line.reply_requested,
+            expression: line.expression.filter(|_| answering),
         }
     }
 
@@ -673,6 +685,38 @@ mod tests {
 
     fn words(voice: &Voice, now: u64) -> Option<Arc<str>> {
         voice.look(now).and_then(|look| look.words)
+    }
+
+    #[test]
+    fn expression_is_scoped_to_the_current_audible_answer() {
+        for (key, emotion) in [
+            ("excited", Some(Emotion::Excited)),
+            ("laughs", Some(Emotion::Laughing)),
+            ("sighs", Some(Emotion::Sighing)),
+            ("curious", Some(Emotion::Curious)),
+            ("whispers", Some(Emotion::Hushed)),
+            ("unknown", None),
+        ] {
+            let mut v = Voice::default();
+            let line = serde_json::json!({"type":"voice","run":4,"phase":"speaking","expression":key});
+            v.apply(Message::parse(&line.to_string()).unwrap(), NOW, true);
+            assert_eq!(v.playback(NOW).expression, emotion);
+            assert_eq!(v.overlay(NOW).listening_run, None);
+            v.apply(Message::Outcome(outcome(4, Finish::Failed, NOW)), NOW, true);
+            assert_eq!(v.playback(NOW).expression, None);
+            for (field, value) in [
+                ("muted", serde_json::json!(true)),
+                ("mode", serde_json::json!("off")),
+                ("phase", serde_json::json!("thinking")),
+                ("run", serde_json::json!(0)),
+            ] {
+                let mut other = Voice::default();
+                let mut event = line.clone();
+                event[field] = value;
+                other.apply(Message::parse(&event.to_string()).unwrap(), NOW, true);
+                assert_eq!(other.playback(NOW).expression, None);
+            }
+        }
     }
 
     #[test]

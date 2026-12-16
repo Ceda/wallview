@@ -598,6 +598,73 @@ mod tests {
     }
 
     #[test]
+    fn moving_holds_survive_dim_light_and_six_bit_channels_without_a_halo() {
+        let mut last = vec![0; BUFFER_BYTES];
+        let mut next = vec![0; BUFFER_BYTES];
+        for pose in [Pose::Speaking, Pose::Error, Pose::Busy, Pose::Unreachable, Pose::MicrophoneOff, Pose::Timer] {
+            let mut motion = Motion::new(pose, 97, 0);
+            for t in (0..4000).step_by(100) {
+                if t == 1800 {
+                    motion.hold(true, t);
+                }
+                let mut f = motion.figure(t);
+                f.opacity *= 0.4;
+                next.fill(0);
+                for eye in &f.eyes {
+                    paint_eye(&f, eye, Area::WHOLE, &mut next);
+                }
+                if t >= 500 {
+                    let changed = f.eyes.iter().any(|eye| {
+                        let area = eye_area(eye);
+                        (area.top..area.bottom).any(|y| {
+                            (area.left..area.right).any(|x| {
+                                let green = (SIDE * y + x) * 4 + 1;
+                                next[green] >> 2 != last[green] >> 2
+                            })
+                        })
+                    });
+                    assert!(changed, "{pose:?} at {t}");
+                }
+                std::mem::swap(&mut last, &mut next);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_bent_and_tilted_eyes_fit_the_scratch_rows_and_partial_damage() {
+        use crate::motion::expression::{Cue, Direction, Emotion, Evidence, Strength};
+        use crate::motion::Source;
+        let mut motion = Motion::new(Pose::Speaking, 4, 0);
+        motion.for_run(9);
+        let mut f = motion.figure(500);
+        let mut buffer = painted(&f, None);
+        for (i, emotion) in
+            [Emotion::Amazed, Emotion::Pleased, Emotion::Hushed, Emotion::Sorry, Emotion::Excited, Emotion::Laughing, Emotion::Sighing]
+                .into_iter()
+                .enumerate()
+        {
+            let at = 600 + i as u64 * 700;
+            motion.direct(
+                9,
+                at,
+                Direction { evidence: Evidence::CertifiedCelebration, author: Some(Cue { emotion, strength: Strength::Strong }) },
+            );
+            motion.level(Source::Speech, 192, at);
+            for offset in [0, 140, 260, 410, 580] {
+                let before = content(&f, None);
+                f = motion.figure(at + offset);
+                for eye in &f.eyes {
+                    let area = eye_area(eye);
+                    assert!(area.width() < SPAN && area.height() <= ROWS);
+                }
+                let damage = before.union(content(&f, None));
+                paint(&f, None, None, damage, &mut buffer);
+                assert!(buffer == painted(&f, None), "{emotion:?} {offset}");
+            }
+        }
+    }
+
+    #[test]
     fn the_damage_stays_small_once_the_screen_is_up() {
         for pose in [Pose::Listening, Pose::Speaking, Pose::Error] {
             let mut motion = Motion::new(pose, 1, 1_000);

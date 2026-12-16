@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::motion::{Motion, Source};
+use crate::motion::{expression::Direction, Motion, Source};
 use crate::voice::{Badge, Chip, Look, Overlay, Playback};
 use crate::voice_render::{self, Area, Label};
 
@@ -189,6 +189,10 @@ impl Stage {
 
     pub fn playback(&mut self, state: Playback, now: u64) {
         self.motion.playback(state, now);
+    }
+
+    pub fn direct(&mut self, run: u64, at: u64, direction: Direction<'_>) {
+        self.motion.direct(run, at, direction);
     }
 
     pub fn level(&mut self, run: u64, source: Source, level: u8, at: u64) {
