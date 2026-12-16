@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::motion::{Motion, Source};
-use crate::voice::{Badge, Chip, Look, Overlay};
+use crate::voice::{Badge, Chip, Look, Overlay, Playback};
 use crate::voice_render::{self, Area, Label};
 
 pub const BUFFERS: usize = 2;
@@ -187,11 +187,12 @@ impl Stage {
         self.solid || self.motion.covers(now)
     }
 
-    pub fn playback(&mut self, held: bool, now: u64) {
-        self.motion.hold(held, now);
+    pub fn playback(&mut self, state: Playback, now: u64) {
+        self.motion.playback(state, now);
     }
 
-    pub fn level(&mut self, source: Source, level: u8, at: u64) {
+    pub fn level(&mut self, run: u64, source: Source, level: u8, at: u64) {
+        self.motion.for_run(run);
         self.motion.level(source, level, at);
     }
 

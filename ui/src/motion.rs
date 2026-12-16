@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::voice::Pose;
+use crate::voice::{Playback, Pose};
 
 pub const CENTRE: (f32, f32) = (240.0, 210.0);
 pub const EYE_WIDTH: f32 = 60.0;
@@ -140,6 +140,9 @@ pub struct Motion {
     microphone: VecDeque<(u64, u8)>,
     speech: VecDeque<(u64, u8)>,
     envelope: Envelope,
+    run: u64,
+    answered: bool,
+    reply_requested: bool,
     filler: Option<Filler>,
 }
 
@@ -158,6 +161,9 @@ impl Motion {
             microphone: VecDeque::with_capacity(MAX_LEVELS),
             speech: VecDeque::with_capacity(MAX_LEVELS),
             envelope: Envelope::default(),
+            run: 0,
+            answered: false,
+            reply_requested: false,
             filler: None,
         };
         m.open(now, true);
@@ -228,6 +234,27 @@ impl Motion {
         self.actor.describe(chip);
     }
 
+    pub fn for_run(&mut self, run: u64) {
+        if self.run != run {
+            self.microphone.clear();
+            self.speech.clear();
+            self.envelope = Envelope::default();
+            self.actor.new_run();
+            self.run = run;
+            self.answered = false;
+            self.reply_requested = false;
+        }
+    }
+
+    pub fn playback(&mut self, state: Playback, now: u64) {
+        self.for_run(state.run);
+        self.hold(state.held, now);
+        self.reply_requested = state.reply_requested && !state.held && !self.leaving();
+        if !self.reply_requested {
+            self.actor.cancel_question();
+        }
+    }
+
     pub fn hold(&mut self, held: bool, now: u64) {
         if self.leaving() || !matches!(self.pose, Pose::Timer | Pose::Speaking | Pose::Announcement) || self.actor.holding() == held {
             return;
@@ -246,6 +273,7 @@ impl Motion {
         }
         self.advance(now);
         self.actor.leave(now);
+        self.reply_requested = false;
         self.leaving = Some(now);
         self.filler = None;
         self.light.change(None, now);
@@ -339,6 +367,12 @@ impl Motion {
             let mic =
                 if self.pose == Pose::Listening { heard_at(&self.microphone, t).map_or(0.0, |x| wire_to_level(x, LEVEL_IN)) } else { 0.0 };
             let present = if output { heard_at(&self.speech, t).map_or(0.0, |x| wire_to_level(x, LEVEL_OUT)) } else { 0.0 };
+            if self.pose == Pose::Speaking && !self.answered && !self.leaving() && !self.actor.holding() && present > 0.01 {
+                self.answered = true;
+                if self.reply_requested {
+                    self.actor.question(t);
+                }
+            }
             let value = match self.pose {
                 Pose::Speaking | Pose::Announcement => self.envelope.sample(block_at(&self.speech, ahead)),
                 Pose::Timer => heard_at(&self.speech, ahead).map_or(0.0, |x| wire_to_level(x, LEVEL_OUT)),
@@ -401,6 +435,44 @@ mod tests {
             .zip(&b.eyes)
             .map(|(a, b)| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.width - b.width).abs()).max((a.height - b.height).abs()))
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_question_starts_once_on_the_presented_voice_and_cancels_without_a_jump() {
+        let mut m = Motion::new(Pose::Speaking, 19, START);
+        let question = Playback { run: 4, reply_requested: true, held: false };
+        m.playback(question, START);
+        m.level(Source::Speech, 0, START + 128);
+        m.level(Source::Speech, 191, START + 180);
+        m.figure(START + 179);
+        assert!(!m.answered);
+        m.figure(START + 180);
+        assert!(m.answered);
+        let pair = m.figure(START + 720).eyes;
+        assert!((pair[0].height - pair[1].height).abs() > 38.0);
+        let cancel = Playback { reply_requested: false, ..question };
+        m.playback(cancel, START + 720);
+        assert_eq!(pair, m.figure(START + 720).eyes);
+        m.playback(question, START + 721);
+        m.level(Source::Speech, 191, START + 800);
+        let rest = m.figure(START + 1360).eyes;
+        assert!((rest[0].height - rest[1].height).abs() < 25.0);
+    }
+
+    #[test]
+    fn a_late_request_or_future_audio_from_another_run_cannot_trigger_a_question() {
+        let mut m = Motion::new(Pose::Speaking, 19, START);
+        m.for_run(4);
+        m.level(Source::Speech, 164, START + 600);
+        m.for_run(5);
+        m.figure(START + 611);
+        assert!(!m.answered);
+        m.level(Source::Speech, 180, START + 640);
+        m.figure(START + 660);
+        assert!(m.answered);
+        m.playback(Playback { run: 5, held: false, reply_requested: true }, START + 700);
+        let pair = m.figure(START + 1240).eyes;
+        assert!((pair[0].height - pair[1].height).abs() < 25.0);
     }
 
     fn stillest(frames: &[Figure]) -> f32 {

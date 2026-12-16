@@ -134,6 +134,7 @@ pub struct Line {
     pub microphone: Option<Microphone>,
     pub run: u64,
     pub follow_up: bool,
+    pub reply_requested: bool,
     pub phase: Phase,
     pub outcome: Option<Outcome>,
     pub badge: Option<u64>,
@@ -145,6 +146,9 @@ impl Line {
             microphone: value.get("microphone").and_then(Value::as_str).and_then(Microphone::from_key),
             run: value.get("run").and_then(Value::as_u64).unwrap_or(0),
             follow_up: value.get("follow_up").and_then(Value::as_bool).unwrap_or(false),
+            reply_requested: value.get("reply_requested").and_then(Value::as_bool).unwrap_or(false)
+                && value.get("muted").and_then(Value::as_bool) != Some(true)
+                && value.get("mode").and_then(Value::as_str) != Some("off"),
             phase: value.get("phase").and_then(Value::as_str).map_or(Phase::Idle, Phase::from_key),
             outcome: value.get("outcome").and_then(Outcome::from_value),
             badge: value.get("badge").and_then(Value::as_u64),
@@ -304,6 +308,13 @@ struct Cover {
 struct Words {
     text: Arc<str>,
     until: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Playback {
+    pub run: u64,
+    pub held: bool,
+    pub reply_requested: bool,
 }
 
 #[derive(Default, Debug)]
@@ -554,8 +565,19 @@ impl Voice {
         self.line.map(|line| line.run)
     }
 
-    pub fn holding_playback(&self, now: u64) -> bool {
-        self.line.is_some_and(|line| pose_of(&line).is_none()) && self.held(now).is_some()
+    pub fn playback(&self, now: u64) -> Playback {
+        let Some(line) = self.line else { return Playback::default() };
+        Playback {
+            run: line.run,
+            held: pose_of(&line).is_none() && self.held(now).is_some(),
+            reply_requested: line.reply_requested
+                && line.run != 0
+                && self.resolved_run != Some(line.run)
+                && line.phase == Phase::Speaking
+                && line.microphone != Some(Microphone::Speech)
+                && !self.dismissed
+                && !self.cover.is_some_and(|cover| cover.until > now),
+        }
     }
 
     pub fn shows(&self, now: u64) -> bool {
@@ -651,6 +673,41 @@ mod tests {
 
     fn words(voice: &Voice, now: u64) -> Option<Arc<str>> {
         voice.look(now).and_then(|look| look.words)
+    }
+
+    #[test]
+    fn expecting_a_reply_does_not_grant_microphone_permission_or_survive_an_error() {
+        let message = Message::parse(r#"{"type":"voice","run":3,"reply_requested":true,"phase":"speaking","follow_up":false}"#).unwrap();
+        let mut v = Voice::default();
+        v.apply(message, NOW, true);
+        assert!(v.playback(NOW).reply_requested);
+        assert_eq!(v.overlay(NOW).listening_run, None);
+        assert_eq!(chip(&v, NOW), None);
+        v.apply(Message::Outcome(outcome(3, Finish::Failed, NOW)), NOW, true);
+        assert!(!v.playback(NOW).reply_requested);
+        let mut next = Line { reply_requested: true, ..line(Phase::Speaking, None, 4) };
+        v.apply(Message::Line(next), NOW, true);
+        assert!(v.playback(NOW).reply_requested);
+        next.outcome = Some(outcome(4, Finish::NotUnderstood, NOW));
+        v.apply(Message::Line(next), NOW, true);
+        assert!(!v.playback(NOW).reply_requested);
+        let listening = voice(&[Line { reply_requested: true, ..line(Phase::Listening, SPEECH, 5) }]);
+        assert!(!listening.playback(NOW).reply_requested);
+        assert_eq!(chip(&listening, NOW), Some(Chip::Listening));
+        assert_eq!(listening.overlay(NOW).listening_run, Some(5));
+    }
+
+    #[test]
+    fn older_agents_and_muted_or_off_runs_never_request_a_question_pose() {
+        for text in [
+            r#"{"type":"voice","run":3,"phase":"speaking","follow_up":true}"#,
+            r#"{"type":"voice","run":3,"phase":"speaking","reply_requested":true,"muted":true}"#,
+            r#"{"type":"voice","run":3,"phase":"speaking","reply_requested":true,"mode":"off"}"#,
+        ] {
+            let mut v = Voice::default();
+            v.apply(Message::parse(text).unwrap(), NOW, true);
+            assert!(!v.playback(NOW).reply_requested);
+        }
     }
 
     #[test]

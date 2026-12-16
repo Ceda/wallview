@@ -109,6 +109,7 @@ pub struct Run {
     origin: Instant,
     marks: [Option<Duration>; STAGES.len()],
     error: Option<String>,
+    reply_requested: bool,
     first_audio: Option<Arc<OnceLock<Instant>>>,
     prelude: Option<Arc<Mutex<Report>>>,
     record: Option<Record>,
@@ -162,6 +163,7 @@ impl Run {
             origin,
             marks: [None; STAGES.len()],
             error: None,
+            reply_requested: false,
             first_audio: None,
             prelude: None,
             record: directory.map(|directory| Record { directory, stt_text: None, response_text: None, levels: None, injected: None }),
@@ -191,6 +193,15 @@ impl Run {
         if self.error.is_none() {
             self.error = Some(clean_code(code));
         }
+    }
+
+    pub fn intent_end(&mut self, now: Instant, reply_requested: bool) {
+        self.mark(Stage::IntentEnd, now);
+        self.reply_requested = reply_requested && self.first_audio.as_ref().is_none_or(|written| written.get().is_none());
+    }
+
+    pub fn reply_requested(&self) -> bool {
+        self.reply_requested && !self.failed()
     }
 
     pub fn set_stt_text(&mut self, text: String) {
@@ -498,6 +509,22 @@ mod tests {
         let mut run = Run::start(Trigger::Button, origin, None);
         run.mark(Stage::RunStart, Instant::now());
         assert!(run.timing_line().contains(" run_start=0 "));
+    }
+
+    #[test]
+    fn only_a_timely_request_on_an_unfailed_run_can_shape_the_answer() {
+        let now = Instant::now();
+        let mut run = Run::start(Trigger::Button, now, None);
+        assert!(!run.reply_requested());
+        run.intent_end(now, true);
+        assert!(run.reply_requested());
+        run.fail("failed");
+        assert!(!run.reply_requested());
+        let mut next = Run::start(Trigger::Button, now, None);
+        assert!(!next.reply_requested());
+        next.watch_first_audio(Arc::new(OnceLock::from(now)));
+        next.intent_end(now, true);
+        assert!(!next.reply_requested());
     }
 
     #[test]

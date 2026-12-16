@@ -152,6 +152,23 @@ impl Pair {
         }
     }
 
+    fn curious(&mut self, t: f32, sign: f32, beat: f32) {
+        let pre = hit(t, 0.0, 94.0, 94.0, 283.0);
+        let mut b = hit(t, 95.0, 398.0, 937.0, 1550.0);
+        let tip = hit(t, 326.0, 518.0, 518.0, 888.0);
+        b += 0.41 * (1.0 - b) * hit(t, 590.0, 935.0, 2580.0, 3860.0);
+        self.x += sign * (4.83 * b + 1.6 * tip - 3.0 * pre);
+        self.y += 3.0 * pre - b * (4.14 + 1.4 * beat) - 2.0 * tip;
+        self.height = mix(self.height, 95.0, b);
+        self.gap -= 3.0 * b;
+        self.difference = mix(self.difference, sign * (23.0 + 3.0 * tip + 1.5 * beat), b);
+        self.roll = mix(self.roll, -sign * (11.0 + 1.7 * tip), b);
+        self.lean = sign * 6.0 * b;
+        self.cap = 0.08 * b;
+        self.stretch *= 1.0 - 0.74 * b;
+        self.gaze *= 1.0 - 0.87 * b;
+    }
+
     fn eye(self, side: f32, thinking: bool) -> Eye {
         let h = (self.height + side * self.difference).clamp(LINE_HEIGHT, 137.0);
         let width = self.width + side * self.turn;
@@ -216,6 +233,7 @@ pub(super) struct Actor {
     aloud: Option<(u64, u64)>,
     facing: f32,
     follow_up: bool,
+    question: Option<u64>,
     error: Option<Chip>,
     nod: bool,
     pub blink_at: u64,
@@ -254,6 +272,7 @@ impl Actor {
             aloud: None,
             facing: 1.0,
             follow_up: false,
+            question: None,
             error: None,
             nod: false,
             blink_at,
@@ -295,6 +314,7 @@ impl Actor {
         self.hold = None;
         self.error = None;
         self.follow_up = false;
+        self.question = None;
         self.sound = Rhythm::default();
         self.glance_since = None;
         self.glance_at = now + 820 + u64::from(self.choices.next(740));
@@ -313,6 +333,20 @@ impl Actor {
                 self.close(now, 0);
             }
         }
+    }
+
+    pub fn new_run(&mut self) {
+        self.sound = Rhythm::default();
+        self.question = None;
+    }
+
+    pub fn question(&mut self, now: u64) {
+        self.question = Some(now);
+        self.blink_at = self.blink_at.max(now + 1280);
+    }
+
+    pub fn cancel_question(&mut self) {
+        self.question = None;
     }
 
     pub fn describe(&mut self, chip: Option<Chip>) {
@@ -530,6 +564,8 @@ impl Actor {
                         p.y -= 7.0 + 6.0 * hit(a, 130.0, 300.0, 300.0, 677.0);
                         p.gaze = 0.3;
                         p.cap = 0.13;
+                    } else if let Some(at) = self.question {
+                        p.curious((now - at) as f32, dir, beat);
                     }
                 }
                 Pose::Timer => {

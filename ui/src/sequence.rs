@@ -10,7 +10,7 @@ use crate::screens::{Kind, LocalTime, View};
 use crate::stage::{Stage, BUFFERS};
 use crate::strings::Language;
 use crate::text::Fonts;
-use crate::voice::{Chip, Look, Overlay, Pose};
+use crate::voice::{Chip, Look, Overlay, Playback, Pose};
 use crate::voice_render::{self, BUFFER_BYTES};
 use crate::voice_screen;
 
@@ -31,6 +31,7 @@ const WORDS: &str = "Turn on the living room light";
 enum Event {
     Show(Pose, Option<Chip>, Option<&'static str>),
     Filler,
+    Question,
     Hold,
     Leave,
 }
@@ -81,6 +82,7 @@ fn scenarios() -> Vec<Scenario> {
             over_clock: false,
             events: vec![
                 (0, Show(Pose::Speaking, None, None)),
+                (0, Event::Question),
                 (2_000, Show(Pose::Wake, Some(Chip::ListeningAgain), None)),
                 (2_500, Show(Pose::Listening, Some(Chip::ListeningAgain), None)),
                 (5_200, Leave),
@@ -184,7 +186,7 @@ impl<'a> Player<'a> {
             while *next <= elapsed + lead {
                 if self.scenario.sound.iter().any(|&(source, from, to)| source == kind && (from..to).contains(next)) {
                     if let Some(stage) = &mut self.stage {
-                        stage.level(kind, syllable(*next), START + *next);
+                        stage.level(1, kind, syllable(*next), START + *next);
                     }
                 }
                 *next += BLOCK;
@@ -205,9 +207,12 @@ impl<'a> Player<'a> {
                         None => self.stage = Stage::enter(overlay, label, self.under.clone(), SEED, now),
                     }
                 }
-                Event::Hold => {
+                Event::Question | Event::Hold => {
                     if let Some(stage) = &mut self.stage {
-                        stage.playback(true, now);
+                        stage.playback(
+                            Playback { run: 1, held: matches!(event, Event::Hold), reply_requested: matches!(event, Event::Question) },
+                            now,
+                        );
                     }
                 }
                 Event::Filler => {

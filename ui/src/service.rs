@@ -641,7 +641,7 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         if let Some(active) = stage.as_mut() {
             active.set_badge(overlay.badge.and(badge.as_ref()));
-            active.playback(voice.holding_playback(clock_ms), clock_ms);
+            active.playback(voice.playback(clock_ms), clock_ms);
         }
         if stage.as_ref().is_some_and(|active| active.gone(clock_ms)) {
             if let Some(done) = stage.take() {
@@ -1044,7 +1044,7 @@ pub fn run(options: Options) -> Result<(), String> {
                             if let Some(active) = stage.as_mut().filter(|_| voice.run() == Some(run)) {
                                 for (source, level) in [(Source::Microphone, microphone), (Source::Speech, speech)] {
                                     if let Some(level) = level {
-                                        active.level(source, level, at);
+                                        active.level(run, source, level, at);
                                     }
                                 }
                             }
