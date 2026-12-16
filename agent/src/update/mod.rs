@@ -885,7 +885,12 @@ impl Update {
             (status, stored)
         };
         let reported = self.reported_switch(status.as_ref(), pending.is_some());
-        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported, os_release::version_or_unknown(), writing);
+        let install_state = match (writing, boot) {
+            (true, _) => outcome::InstallState::Writing,
+            (false, Some(InstallBoot::Current)) => outcome::InstallState::IdleOnInstallBoot,
+            _ => outcome::InstallState::Idle,
+        };
+        let resolution = outcome::resolve(status.as_ref(), pending.as_ref(), reported, os_release::version_or_unknown(), install_state);
         let (live, interval) = match resolution {
             Resolution::Nothing => {
                 if let Some(outcome) = stored.filter(|_| status.as_ref().is_some_and(|state| state.valid && state.booted.is_some() && state.switched_by_golden.is_some())) {
