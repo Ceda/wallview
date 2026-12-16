@@ -29,6 +29,7 @@
 
 #define RECORD_SIZE 512
 #define RECORD_COPIES 2
+#define RECORD_READ_ATTEMPTS 3
 #define RECORD_COPY_DISTANCE 4096
 #define RECORD_MAGIC "WVAB"
 #define RECORD_FORMAT 1
@@ -234,7 +235,7 @@ __attribute__((noreturn)) static void usage(void)
 	      "admin commands, with --admin:\n"
 	      "  init | expect --admin <A|B> <version> <image length> <image sha256> | tries <n>\n"
 	      "  slot-set <A|B> [status=<status>] [reason=<reason>] [version=<version>] [primary]\n"
-	      "  slot-adopt <A|B> | golden-adopt | clear\n",
+	      "  slot-adopt <A|B> | golden-adopt | clear | repair-copy <0|1>\n",
 	      stderr);
 	exit(EXIT_USAGE);
 }
@@ -1091,13 +1092,16 @@ static int read_state(int fd, struct state *state)
 
 	state->winner = -1;
 	for (int copy = 0; copy < RECORD_COPIES; copy++) {
-		state->read_errors[copy] = 0;
-		if (read_at(fd, METADATA, (uint64_t)copy * RECORD_COPY_DISTANCE, buffer, RECORD_SIZE)) {
+		for (int attempt = 0; attempt < RECORD_READ_ATTEMPTS; attempt++) {
+			if (!read_at(fd, METADATA, (uint64_t)copy * RECORD_COPY_DISTANCE, buffer, RECORD_SIZE)) {
+				state->read_errors[copy] = 0;
+				readable++;
+				break;
+			}
 			state->read_errors[copy] = errno;
-			memset(buffer, 0, RECORD_SIZE);
-		} else {
-			readable++;
 		}
+		if (state->read_errors[copy])
+			memset(buffer, 0, RECORD_SIZE);
 		memcpy(state->copies[copy], buffer, RECORD_SIZE);
 		state->valid[copy] = record_valid(state->copies[copy]) && get_u16(state->copies[copy] + REC_FORMAT) == RECORD_FORMAT;
 		state->unknown_format[copy] = record_valid(state->copies[copy]) && !state->valid[copy];
@@ -1120,15 +1124,20 @@ static void load_state(struct state *state)
 			fprintf(stderr, "wallview-state: record copy %d cannot be read: %s\n", copy, strerror(state->read_errors[copy]));
 }
 
-static void load_writable_state(struct state *state)
+static void load_known_state(struct state *state)
 {
 	load_state(state);
-	for (int copy = 0; copy < RECORD_COPIES; copy++) {
-		if (state->read_errors[copy])
-			fail("refusing to write without reading both record copies");
+	for (int copy = 0; copy < RECORD_COPIES; copy++)
 		if (state->unknown_format[copy])
 			fail("record copy %d has an unknown format, refusing to write", copy);
-	}
+}
+
+static void load_writable_state(struct state *state)
+{
+	load_known_state(state);
+	for (int copy = 0; copy < RECORD_COPIES; copy++)
+		if (state->read_errors[copy])
+			fail("refusing to write without reading both record copies");
 }
 
 static void require_valid(const struct state *state)
@@ -1949,15 +1958,42 @@ static int command_userspace_up(void)
 	prepare(1, TARGET_BIT(METADATA) | TARGET_BIT(MISC));
 	require_uptime("userspace-up");
 	require_booted("userspace-up");
-	load_writable_state(&state);
+	load_known_state(&state);
 	require_valid(&state);
 	if (slot_field(&state, booted_slot)[SLOT_STATUS] != STATUS_GOOD)
 		fail("the booted slot %c is not good", slot_letters[booted_slot]);
+	if (state.read_errors[1 - state.winner]) {
+		if (record_primary(&state) != booted_slot || (state.record[REC_FLAGS] & FLAG_COPY_PENDING))
+			fail("cannot confirm the booted primary with an unreadable record copy");
+		write_tries(0);
+		return 0;
+	}
 	apply_reconcile(&state);
 	state.record[REC_FLAGS] &= (uint8_t)~FLAG_RETRY;
 	state.record[REC_REPAIR] = 0;
 	store_record_if_changed(&state);
 	write_tries(0);
+	return 0;
+}
+
+static int command_repair_copy(struct options *options)
+{
+	struct state state;
+	uint64_t offset;
+	int copy;
+
+	if (!options->admin || options->count != 2 ||
+	    (strcmp(options->arguments[1], "0") && strcmp(options->arguments[1], "1")))
+		usage();
+	copy = options->arguments[1][0] - '0';
+	prepare(1, TARGET_BIT(METADATA));
+	load_known_state(&state);
+	require_valid(&state);
+	if (!state.read_errors[copy])
+		fail("record copy %d is readable, refusing to replace it", copy);
+	offset = (uint64_t)copy * RECORD_COPY_DISTANCE;
+	write_partition(METADATA, offset, state.record, RECORD_SIZE);
+	verify_partition(METADATA, offset, state.record, RECORD_SIZE);
 	return 0;
 }
 
@@ -2030,7 +2066,7 @@ static int command_tries(struct options *options)
 	    (options->arguments[1][0] == '0' && options->arguments[1][1]))
 		usage();
 	prepare(1, TARGET_BIT(MISC));
-	load_writable_state(&state);
+	load_known_state(&state);
 	write_tries((int)value);
 	return 0;
 }
@@ -3152,6 +3188,8 @@ int main(int argc, char **argv)
 		return finish(command_mark_good(&options), 0);
 	if (!strcmp(command, "userspace-up") && options.count == 1)
 		return finish(command_userspace_up(), 0);
+	if (!strcmp(command, "repair-copy"))
+		return finish(command_repair_copy(&options), 0);
 	if (!strcmp(command, "repair-record"))
 		return finish(command_repair_record(&options), 0);
 	if (!strcmp(command, "tries"))

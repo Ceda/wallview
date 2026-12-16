@@ -104,7 +104,7 @@ ssize_t __real_pread(int fd, void *buffer, size_t count, off_t offset);
 
 ssize_t __wrap_pread(int fd, void *buffer, size_t count, off_t offset)
 {
-	static unsigned int failed;
+	static int attempts[RECORD_COPIES];
 	unsigned int bit = offset == 0 ? 1 : 2;
 
 	if (fd == partitions[METADATA].read_fd && getenv("SHORT_RECORD_READ")) {
@@ -114,8 +114,8 @@ ssize_t __wrap_pread(int fd, void *buffer, size_t count, off_t offset)
 		return -1;
 	}
 	if (fd == partitions[METADATA].read_fd && count == RECORD_SIZE &&
-	    (environment_number("FAIL_RECORD_READ") & bit) && !(failed & bit)) {
-		failed |= bit;
+	    (((environment_number("FAIL_RECORD_READ") & bit) && (!write_count || !getenv("HEAL_ON_WRITE"))) ||
+	     ((environment_number("RETRY_RECORD_READ") & bit) && ++attempts[bit - 1] < RECORD_READ_ATTEMPTS))) {
 		errno = EIO;
 		return -1;
 	}
@@ -1040,6 +1040,10 @@ sudo dd if="$work/copies.format2" of="$P_METADATA" bs=4096 skip="$win" seek="$wi
 expect_values "newer format in the winning copy: report the older record" record=valid record_sequence="$older" record_copy_"$win"=unknown-format
 before=$(fingerprint)
 compare_readers "one copy with a future format"
+fault_env=(FAIL_RECORD_READ=$((1 << (1 - win))))
+state_tool=io-fault run_says 1 "unknown survivor blocks admin repair" "unknown format" --admin repair-copy "$((1 - win))"
+state_tool=io-fault run_says 1 "unknown survivor blocks counter reset" "unknown format" --admin tries 0
+fault_env=()
 run_says 1 "a newer format blocks a counter change" "unknown format" --admin tries 5
 run_says 1 "expect preserves a newer format" "unknown format" expect B 2026.12.3 "$(length_of b.slot)" "$(sha_of b.slot)"
 run_says 1 "admin slot-set preserves a newer format" "unknown format" --admin slot-set B version=keep
@@ -1048,6 +1052,32 @@ run_says 1 "clear preserves a newer format" "unknown format" --admin clear
 check "newer format: both records, counter and images unchanged" [ "$(fingerprint)" = "$before" ]
 restore copies
 state_tool=io-fault
+fault_env=(RETRY_RECORD_READ=3)
+expect_values "both copies recover on the final read" record_copy_0=valid record_copy_1=valid
+run 1 "readable copies cannot be replaced" --admin repair-copy "$win"
+run 2 "repair needs admin" repair-copy "$win"
+run 2 "repair needs an exact copy index" --admin repair-copy 2
+old=$((1 - win))
+fault_env=(FAIL_RECORD_READ=$((1 << old)))
+before=$(fingerprint)
+for start in 1 2 3 4; do
+	run 0 "start $start: simulate loader increment" --admin tries 1
+	run 0 "start $start: good survivor clears only tries" userspace-up
+	check "start $start: original records, images and zero tries" [ "$(fingerprint)" = "$before" ]
+done
+fault_env=(FAIL_RECORD_READ=$((1 << win)))
+expect_values "only the pre-confirmation trial survives" slot_a_status=trial
+run 0 "simulate loader during trial" --admin tries 2
+before=$(fingerprint)
+run 1 "a trial survivor cannot reset tries" userspace-up
+run 1 "a trial survivor cannot be confirmed" mark-good
+run 1 "repair refuses the surviving copy" --admin repair-copy "$old"
+run 0 "preview repair" --dry-run --admin repair-copy "$win"
+check "trial and preview leave media untouched" [ "$(fingerprint)" = "$before" ]
+fault_env+=(HEAL_ON_WRITE=1 DROP_RECORD_WRITE=1)
+run 3 "repair detects dropped write" --admin repair-copy "$win"
+check "dropped repair preserves media" [ "$(fingerprint)" = "$before" ]
+restore copies
 for copy in 0 1; do
 	fault_env=(FAIL_RECORD_READ=$((1 << copy)))
 	before=$(fingerprint)
@@ -1055,10 +1085,28 @@ for copy in 0 1; do
 	run_says 1 "copy $copy unreadable: refuse a state change" "cannot be read" --admin slot-set B version=keep
 	run_says 1 "copy $copy unreadable: refuse a boot copy change" "cannot be read" --admin set-primary B
 	check "copy $copy unreadable: both records, counter and images unchanged" [ "$(fingerprint)" = "$before" ]
+	run 3 "copy $copy: persistent error fails repair readback" --admin repair-copy "$copy"
+	restore copies
+	fault_env+=(HEAL_ON_WRITE=1)
+	run 0 "copy $copy: remapped sector verifies" --admin repair-copy "$copy"
+	record_copies copies.repaired
+	cp "$work/copies.before" "$work/copies.expected"
+	dd if="$work/copies.before" of="$work/copies.expected" bs=512 skip=$(((1 - copy) * 8)) seek=$((copy * 8)) count=1 conv=notrunc status=none
+	check "copy $copy: only failed sector replaced from survivor" cmp "$work/copies.expected" "$work/copies.repaired"
+	fault_env=()
+	expect_values "copy $copy: both readable after repair" record_copy_0=valid record_copy_1=valid tries=0
+	if [ "$copy" = "$win" ]; then
+		expect_values "repair preserves trial" slot_a_status=trial
+		run 0 "normal confirmation works after recovery" mark-good
+	fi
 	restore copies
 done
 fault_env=(FAIL_RECORD_READ=3)
 before=$(fingerprint)
+run 1 "no survivor for admin repair" --admin repair-copy 0
+run 0 "admin rescue hold without a readable copy" --admin tries 99
+output_is "rescue hold readback" 99 tries
+run 0 "admin counter reset without a readable copy" --admin tries 0
 run_says 1 "two read errors never authorise repair" "cannot be read" repair-record
 check "read errors during repair leave both records, counter and images unchanged" [ "$(fingerprint)" = "$before" ]
 restore copies
