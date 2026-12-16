@@ -3,6 +3,10 @@ const LANGUAGES = { en: 0, cs: 1, fr: 2 } as const;
 export type Language = keyof typeof LANGUAGES;
 
 const STRINGS = {
+  light: ["Lights", "Světla", "Éclairage"],
+  cover: ["Blinds", "Žaluzie", "Stores"],
+  climate: ["Climate", "Klima", "Climat"],
+  house: ["Whole house", "Celý dům", "Toute la maison"],
   home: ["Home", "Domů", "Maison"],
   rooms: ["Rooms", "Místnosti", "Pièces"],
   other_lights: ["Other lights", "Další světla", "Autres lumières"],

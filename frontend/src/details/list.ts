@@ -17,9 +17,9 @@ export class WallViewListDetail extends WallViewDetail<ListConfig> {
   static styles = [
     ...WallViewDetail.styles,
     css`
-      .list{position:absolute;left:0;right:0;top:56px;bottom:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;touch-action:pan-y;will-change:transform}
+      .list{position:absolute;left:0;right:0;top:56px;bottom:12px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;touch-action:pan-y;will-change:transform}
       .list::-webkit-scrollbar{display:none}
-      .r{position:relative;height:60px;display:flex;align-items:center;gap:12px;padding:0 0 0 14px;border-top:1px solid rgba(var(--wv-border-rgb),.6)}
+      .r{position:relative;border-radius:16px;margin:0 12px 8px;background:var(--wv-elevated);height:60px;display:flex;align-items:center;gap:12px;padding:0 0 0 14px;border-top:1px solid rgba(var(--wv-border-rgb),.6)}
       .r.unavailable{opacity:${disabledOpacity};pointer-events:none}
       .r.unavailable .pending{opacity:1}
       .r:first-child{border-top:none}
@@ -37,9 +37,9 @@ export class WallViewListDetail extends WallViewDetail<ListConfig> {
     `,
   ];
 
-  private pending = new Map<string, { state: string; timer: number }>();
-  private failed = new Map<string, number>();
-  private format = new FormatCache();
+  #pending = new Map<string, { state: string; timer: number }>();
+  #failed = new Map<string, number>();
+  #format = new FormatCache();
 
   entities(): readonly string[] {
     return this.config.entities ?? [];
@@ -47,61 +47,65 @@ export class WallViewListDetail extends WallViewDetail<ListConfig> {
 
   protected resetState(): void {
     super.resetState();
-    for (const p of this.pending.values()) window.clearTimeout(p.timer);
-    for (const timer of this.failed.values()) window.clearTimeout(timer);
-    this.pending.clear();
-    this.failed.clear();
+    for (const p of this.#pending.values()) window.clearTimeout(p.timer);
+    for (const timer of this.#failed.values()) window.clearTimeout(timer);
+    this.#pending.clear();
+    this.#failed.clear();
   }
 
-  private expectRow(id: string, state: string): void {
-    window.clearTimeout(this.pending.get(id)?.timer);
-    window.clearTimeout(this.failed.get(id));
-    this.failed.delete(id);
-    const timer = window.setTimeout(() => this.failRow(id), CONFIRM_MS);
-    this.pending.set(id, { state, timer });
+  #expectRow(id: string, state: string): void {
+    window.clearTimeout(this.#pending.get(id)?.timer);
+    window.clearTimeout(this.#failed.get(id));
+    this.#failed.delete(id);
+    const timer = window.setTimeout(() => this.#failRow(id), CONFIRM_MS);
+    this.#pending.set(id, { state, timer });
   }
 
-  private failRow(id: string): void {
-    const p = this.pending.get(id);
+  #failRow(id: string): void {
+    const p = this.#pending.get(id);
     if (!p) return;
     window.clearTimeout(p.timer);
-    this.pending.delete(id);
-    this.failed.set(
+    this.#pending.delete(id);
+    this.#failed.set(
       id,
       window.setTimeout(() => {
-        this.failed.delete(id);
+        this.#failed.delete(id);
         this.requestUpdate();
       }, FAILED_SHOWN_MS),
     );
     this.requestUpdate();
   }
 
-  private get blinds(): boolean {
+  get #climate(): boolean {
+    return domainOf(this.config.entities?.[0] ?? "") === "climate";
+  }
+
+  get #blinds(): boolean {
     return domainOf((this.config.entities ?? [])[0] ?? "") === "cover";
   }
 
   protected onPress(action: string): void {
     const hass = this.hass;
     if (!hass || this.disconnected) return;
-    if (action === "all-off") {
-      const ids = (this.config.entities ?? []).filter((id) => (this.pending.get(id)?.state ?? hass.states[id]?.state) === "on");
+    if (action === "all-off" && !this.#climate && !this.#blinds) {
+      const ids = (this.config.entities ?? []).filter((id) => (this.#pending.get(id)?.state ?? hass.states[id]?.state) === "on");
       if (!ids.length) return;
-      for (const id of ids) this.expectRow(id, "off");
-      hass.callService("light", "turn_off", {}, { entity_id: ids }).catch(() => ids.forEach((id) => this.failRow(id)));
+      for (const id of ids) this.#expectRow(id, "off");
+      hass.callService("light", "turn_off", {}, { entity_id: ids }).catch(() => ids.forEach((id) => this.#failRow(id)));
       this.requestUpdate();
       return;
     }
-    if (action.startsWith("more:") || (this.blinds && action.startsWith("row:"))) {
-      this.dispatchEvent(new CustomEvent("wallview-details", { bubbles: true, composed: true, cancelable: true, detail: { config: { type: "custom:wallview-tile", entity: action.slice(5) }, areaName: this.config.area } }));
+    if (action.startsWith("more:") || ((this.#blinds || this.#climate) && action.startsWith("row:"))) {
+      this.dispatchEvent(new CustomEvent("wallview-details", { bubbles: true, composed: true, cancelable: true, detail: { config: { type: "custom:wallview-tile", entity: action.slice(action.indexOf(":") + 1) }, areaName: this.config.area } }));
       return;
     }
     if (action.startsWith("row:")) {
       const id = action.slice(4);
       const s = hass.states[id];
       if (!s || s.state === "unavailable") return;
-      const next = (this.pending.get(id)?.state ?? s.state) === "on" ? "off" : "on";
-      this.expectRow(id, next);
-      hass.callService(domainOf(id), next === "on" ? "turn_on" : "turn_off", {}, { entity_id: id }).catch(() => this.failRow(id));
+      const next = (this.#pending.get(id)?.state ?? s.state) === "on" ? "off" : "on";
+      this.#expectRow(id, next);
+      hass.callService(domainOf(id), next === "on" ? "turn_on" : "turn_off", {}, { entity_id: id }).catch(() => this.#failRow(id));
       this.requestUpdate();
     }
   }
@@ -110,22 +114,22 @@ export class WallViewListDetail extends WallViewDetail<ListConfig> {
     super.willUpdate(changed);
     const hass = this.hass;
     if (!hass) return;
-    for (const [id, p] of this.pending) {
+    for (const [id, p] of this.#pending) {
       if (hass.states[id]?.state === p.state) {
         window.clearTimeout(p.timer);
-        this.pending.delete(id);
+        this.#pending.delete(id);
       }
     }
   }
 
-  private line(hass: HomeAssistant, id: string, state: string): string {
+  #line(hass: HomeAssistant, id: string, state: string): string {
     const lang = hass.locale?.language;
-    if (this.failed.has(id)) return t(lang, "not_responding");
+    if (this.#failed.has(id)) return t(lang, "not_responding");
     const s = hass.states[id];
     if (state === "on" && typeof s.attributes.brightness === "number") return percent(hass, (s.attributes.brightness / 255) * 100);
-    if (domainOf(id) === "cover" && typeof s.attributes.current_position === "number") return `${this.format.state(hass, id)} · ${percent(hass, s.attributes.current_position)}`;
+    if (domainOf(id) === "cover" && typeof s.attributes.current_position === "number") return `${this.#format.state(hass, id)} · ${percent(hass, s.attributes.current_position)}`;
     if (state !== s.state) return t(lang, state === "on" ? "on" : "off");
-    return this.format.state(hass, id);
+    return this.#format.state(hass, id);
   }
 
   protected get unavailable(): boolean {
@@ -137,21 +141,21 @@ export class WallViewListDetail extends WallViewDetail<ListConfig> {
     if (!hass || !this.config) return nothing;
     const lang = hass.locale?.language;
     const ids = (this.config.entities ?? []).filter((id) => hass.states[id]);
-    const on = ids.filter((id) => (this.pending.get(id)?.state ?? hass.states[id].state) === "on").length;
-    const name = this.config.name ?? t(lang, (this.config.kind ?? (this.blinds ? "blinds" : "other_lights")) as StringKey);
-    const subtitle = this.blinds ? (this.config.area ?? "") : [`${on} / ${ids.length} ${t(lang, "lights_on_short")}`, this.config.area].filter(Boolean).join(" · ");
+    const on = ids.filter((id) => (this.#pending.get(id)?.state ?? hass.states[id].state) === "on").length;
+    const name = this.config.name ?? t(lang, (this.config.kind ?? (this.#blinds ? "blinds" : "other_lights")) as StringKey);
+    const subtitle = this.#blinds || this.#climate ? (this.config.area ?? "") : [`${on} / ${ids.length} ${t(lang, "lights_on_short")}`, this.config.area].filter(Boolean).join(" · ");
     return html`<div class="wv-bg" style="position:absolute;inset:0"></div>
-      ${this.bar(name, subtitle, !this.blinds && on ? html`<button class="pill" data-press="all-off">${t(lang, "turn_off")}</button>` : nothing)}
+      ${this.bar(name, subtitle, !this.#blinds && !this.#climate && on ? html`<button class="pill" data-press="all-off">${t(lang, "turn_off")}</button>` : nothing)}
       <div class="list">
         ${ids.map((id) => {
           const s = hass.states[id];
-          const state = this.pending.get(id)?.state ?? s.state;
+          const state = this.#pending.get(id)?.state ?? s.state;
           const lit = state === "on";
-          const details = !this.blinds && hasDetails(s);
-          const glyph = this.blinds ? "blinds" : isStrip(hass, id) ? "strip" : "bulb";
-          return html`<div class="r${lit ? " on" : ""}${this.blinds && state !== "closed" ? " blue" : ""}${s.state === "unavailable" ? " unavailable" : ""}" data-press=${`row:${id}`}>
+          const details = !this.#blinds && !this.#climate && hasDetails(s);
+          const glyph = this.#climate ? "thermo" : this.#blinds ? "blinds" : isStrip(hass, id) ? "strip" : "bulb";
+          return html`<div class="r${lit ? " on" : ""}${this.#blinds && state !== "closed" ? " blue" : ""}${s.state === "unavailable" ? " unavailable" : ""}" data-press=${`row:${id}`}>
             <div class="ico">${icon(state === "unavailable" ? "offc" : glyph, 18)}</div>
-            <div class="g"><div class="n">${entityName(hass, s, this.config.area)}</div><div class="s${this.pending.has(id) ? " pending" : ""}${this.failed.has(id) ? " warn" : ""}">${this.line(hass, id, state)}</div></div>
+            <div class="g"><div class="n">${entityName(hass, s, this.config.area)}</div><div class="s${this.#pending.has(id) ? " pending" : ""}${this.#failed.has(id) ? " warn" : ""}">${this.#line(hass, id, state)}</div></div>
             ${details ? html`<div class="mz" data-press=${`more:${id}`}>${icon("more", 18)}</div>` : html`<div class="mz none"></div>`}
           </div>`;
         })}
