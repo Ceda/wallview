@@ -5,6 +5,9 @@ pub enum Emotion {
     Amazed,
     Sorry,
     Hushed,
+    Excited,
+    Laughing,
+    Sighing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +34,9 @@ impl Cue {
             Emotion::Amazed => 1000,
             Emotion::Sorry => 1410,
             Emotion::Hushed => 1650,
+            Emotion::Excited => 860,
+            Emotion::Laughing => 1080,
+            Emotion::Sighing => 1270,
         }
     }
 }
@@ -108,6 +114,7 @@ pub(super) struct Delivery {
     pub started: bool,
     pub failed: bool,
     pub requested: bool,
+    pub answer: Option<Emotion>,
 }
 
 impl Delivery {
@@ -140,7 +147,10 @@ impl Delivery {
             return self.pending.take()?.cue.filter(|cue| cue.emotion != Emotion::Curious || self.requested);
         }
         if first && !self.failed && self.previous.is_none() {
-            return Direction::default().resolve(self.requested);
+            if self.requested {
+                return Some(Cue::light(Emotion::Curious));
+            }
+            return self.answer.map(Cue::light);
         }
         None
     }
@@ -148,6 +158,7 @@ impl Delivery {
     pub fn stop(&mut self) {
         self.pending = None;
         self.requested = false;
+        self.answer = None;
     }
 }
 
@@ -160,6 +171,20 @@ mod tests {
 
     fn strong(emotion: Emotion) -> Cue {
         Cue { emotion, strength: Strong }
+    }
+
+    #[test]
+    fn the_live_direction_waits_for_sound_and_never_replays() {
+        for emotion in [Excited, Hushed, Laughing, Sighing, Curious] {
+            let mut delivery = Delivery { answer: Some(emotion), ..Delivery::default() };
+            assert_eq!(delivery.present(300, false), None);
+            assert_eq!(delivery.present(1000, true), Some(Cue::light(emotion)));
+            assert_eq!(delivery.present(1100, true), None);
+            delivery.stop();
+            assert_eq!(delivery.answer, None);
+            delivery.answer = Some(emotion);
+            assert_eq!(delivery.present(1300, true), None);
+        }
     }
 
     #[test]

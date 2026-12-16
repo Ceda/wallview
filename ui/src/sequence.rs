@@ -243,7 +243,12 @@ impl<'a> Player<'a> {
                 Event::Question | Event::Hold => {
                     if let Some(stage) = &mut self.stage {
                         stage.playback(
-                            Playback { run: 1, held: matches!(event, Event::Hold), reply_requested: matches!(event, Event::Question) },
+                            Playback {
+                                run: 1,
+                                held: matches!(event, Event::Hold),
+                                reply_requested: matches!(event, Event::Question),
+                                expression: None,
+                            },
                             now,
                         );
                     }

@@ -638,7 +638,11 @@ mod tests {
         motion.for_run(9);
         let mut f = motion.figure(500);
         let mut buffer = painted(&f, None);
-        for (i, emotion) in [Emotion::Amazed, Emotion::Pleased, Emotion::Hushed, Emotion::Sorry].into_iter().enumerate() {
+        for (i, emotion) in
+            [Emotion::Amazed, Emotion::Pleased, Emotion::Hushed, Emotion::Sorry, Emotion::Excited, Emotion::Laughing, Emotion::Sighing]
+                .into_iter()
+                .enumerate()
+        {
             let at = 600 + i as u64 * 700;
             motion.direct(
                 9,

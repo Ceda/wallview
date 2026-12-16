@@ -22,6 +22,32 @@ impl Performance {
         let strong = self.cue.strength == Strength::Strong;
         match self.cue.emotion {
             Emotion::Pleased => pair.pleased(t, strong),
+            Emotion::Excited => {
+                let dip = hit(t, 0.0, 85.0, 85.0, 210.0);
+                let lift = hit(t, 85.0, 247.0, 421.0, 860.0);
+                pair.y += 6.0 * dip - (13.0 + 2.0 * beat) * lift;
+                pair.height += 12.0 * lift - 16.0 * dip;
+                pair.width += 6.0 * lift;
+                pair.bow += 4.0 * lift;
+                pair.gap += 5.0 * lift;
+            }
+            Emotion::Laughing => {
+                let grin = hit(t, 0.0, 206.0, 630.0, 1030.0);
+                let bounce = hit(t, 56.0, 196.0, 196.0, 376.0) + 0.75 * hit(t, 380.0, 520.0, 520.0, 733.0);
+                pair.height = mix(pair.height, 40.0 - 9.0 * bounce, grin);
+                pair.y -= 5.0 * grin + 8.0 * bounce;
+                pair.bow += 14.0 * grin;
+                pair.width += 6.0 * grin;
+                pair.difference *= 1.0 - 0.85 * grin;
+            }
+            Emotion::Sighing => {
+                let breath = hit(t, 0.0, 165.0, 165.0, 390.0);
+                let settle = hit(t, 170.0, 565.0, 685.0, 1340.0);
+                pair.y += 11.0 * settle - 4.0 * breath;
+                pair.height = mix(pair.height, 54.0, settle);
+                pair.slope += 6.0 * settle;
+                pair.cap += 0.18 * settle;
+            }
             Emotion::Curious => pair.curious(t, pair.lead, beat),
             Emotion::Amazed => pair.amazed(t, strong, beat),
             Emotion::Sorry => pair.sorry(t, strong, beat, tail, level),
@@ -154,7 +180,7 @@ mod tests {
 
     #[test]
     fn expressions_never_reset_velocity_or_freeze_the_face() {
-        for emotion in [Pleased, Curious, Amazed, Sorry, Hushed] {
+        for emotion in [Pleased, Curious, Amazed, Sorry, Hushed, Excited, Laughing, Sighing] {
             let mut actor = Actor::new(Pose::Speaking, 19, 0);
             actor.perform(0, Cue::light(emotion));
             let mut first = actor.eyes(0);

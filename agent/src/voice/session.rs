@@ -272,6 +272,26 @@ fn requests_reply(response: &VoiceAssistantEventResponse) -> bool {
     response.data.iter().find(|data| data.name == "continue_conversation").is_some_and(|data| data.value == "1")
 }
 
+fn answer_tag(response: &VoiceAssistantEventResponse) -> Option<&'static str> {
+    let mut fields = response.data.iter().filter(|field| field.name == "text");
+    let text = fields.next()?.value.trim_start();
+    if fields.next().is_some() {
+        return None;
+    }
+    let (tag, rest) = text.strip_prefix('[')?.split_once(']')?;
+    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() || rest.contains(['[', ']']) {
+        return None;
+    }
+    match tag {
+        "excited" => Some("excited"),
+        "whispers" => Some("whispers"),
+        "laughs" => Some("laughs"),
+        "sighs" => Some("sighs"),
+        "curious" => Some("curious"),
+        _ => None,
+    }
+}
+
 pub fn event_from(response: &VoiceAssistantEventResponse) -> Event {
     let value = |name: &str| event_value(response, name);
     match response.event_type {
@@ -648,7 +668,9 @@ impl Worker {
         let run = self.run.as_ref().map(Run::id);
         let follow_up = run.is_some() && pipeline.follow_up_run();
         let reply_requested = self.run.as_ref().is_some_and(Run::reply_requested);
+        let expression = self.run.as_ref().and_then(Run::expression);
         self.device.voice.update_facts(|facts| {
+            facts.expression = expression;
             facts.microphone = microphone;
             facts.badge = period.filter(|_| microphone == Some(Microphone::Wake));
             facts.phase = activity.phase();
@@ -826,7 +848,7 @@ impl Worker {
             }
             EVENT_INTENT_END => run.intent_end(now, requests_reply(response)),
             EVENT_TTS_START => {
-                run.mark(Stage::TtsStart, now);
+                run.tts_start(now, answer_tag(response));
                 run.set_response_text(event_value(response, "text"));
             }
             EVENT_TTS_STREAM_START => run.mark(Stage::TtsStream, now),
@@ -2291,6 +2313,27 @@ mod tests {
             event_type,
             data: data.iter().map(|(name, value)| VoiceAssistantEventData { name: (*name).into(), value: (*value).into() }).collect(),
         }
+    }
+
+    #[test]
+    fn only_a_single_leading_delivery_tag_on_a_real_answer_is_accepted() {
+        for (text, tag) in [
+            ("[excited] Gratulace!", "excited"),
+            (" [whispers] Měsíc se usmívá.", "whispers"),
+            ("[laughs] 哈哈", "laughs"),
+            ("[sighs] Oh.", "sighs"),
+            ("[curious] Aha.", "curious"),
+        ] {
+            let event = response(EVENT_TTS_START, &[("text", text)]);
+            assert_eq!(answer_tag(&event), Some(tag));
+            assert_eq!(event_value(&event, "text"), text);
+        }
+        for text in ["91", "Řekni [whispers] ahoj", "[laughs]", "[laughs]  ", "[laughs]word", "[excited] [sighs] A", "[sighs] A [laughs]", "[failed] A", "[whispers", "[excited](url)", "[EXCITED] A"] {
+            assert_eq!(answer_tag(&response(EVENT_TTS_START, &[("text", text)])), None);
+        }
+        let field = ("text", "[whispers] Hello");
+        assert_eq!(answer_tag(&response(EVENT_TTS_START, &[field, field])), None);
+        assert_eq!(answer_tag(&response(EVENT_TTS_START, &[("speech", field.1)])), None);
     }
 
     #[test]

@@ -42,7 +42,7 @@ mod light;
 mod rhythm;
 
 use acting::Actor;
-use expression::{Delivery, Direction};
+use expression::{Delivery, Direction, Emotion};
 use light::{Fade, Light};
 use rhythm::Envelope;
 
@@ -251,7 +251,12 @@ impl Motion {
         self.for_run(state.run);
         self.hold(state.held, now);
         self.delivery.requested = state.reply_requested && !state.held && !self.leaving();
-        if !self.delivery.requested {
+        let answer = state.expression.filter(|_| !state.held && !self.leaving() && self.pose == Pose::Speaking);
+        if self.delivery.started && self.delivery.answer != answer && self.delivery.answer.is_some() {
+            self.actor.cancel_performance();
+        }
+        self.delivery.answer = answer;
+        if !self.delivery.requested && answer != Some(Emotion::Curious) {
             self.actor.cancel_question();
         }
     }
@@ -449,9 +454,33 @@ mod tests {
     }
 
     #[test]
+    fn each_live_answer_shapes_the_eyes_only_after_the_first_audible_frame() {
+        use crate::voice::{Message, Voice};
+        for name in ["excited", "whispers", "laughs", "sighs", "curious"] {
+            let line = serde_json::json!({"type":"voice","run":4,"phase":"speaking","expression":name});
+            let mut voice = Voice::default();
+            voice.apply(Message::parse(&line.to_string()).unwrap(), START, true);
+            let mut actor = Motion::new(Pose::Speaking, 19, START);
+            let mut neutral = Motion::new(Pose::Speaking, 19, START);
+            actor.playback(voice.playback(START), START);
+            neutral.playback(Playback { run: 4, ..Playback::default() }, START);
+            for motion in [&mut actor, &mut neutral] {
+                motion.level(Source::Speech, 0, START + 128);
+                motion.level(Source::Speech, 191, START + 180);
+            }
+            assert_eq!(moved(&actor.figure(START + 179), &neutral.figure(START + 179)), 0.0);
+            let change = (180..700).step_by(16).map(|t| moved(&actor.figure(START + t), &neutral.figure(START + t))).fold(0.0, f32::max);
+            assert!(change > 1.0, "{name} produced no visible change");
+            let previous = actor.figure(START + 700).eyes;
+            actor.playback(Playback { run: 4, ..Playback::default() }, START + 700);
+            assert_eq!(previous, actor.figure(START + 700).eyes);
+        }
+    }
+
+    #[test]
     fn a_question_starts_once_on_the_presented_voice_and_cancels_without_a_jump() {
         let mut m = Motion::new(Pose::Speaking, 19, START);
-        let question = Playback { run: 4, reply_requested: true, held: false };
+        let question = Playback { run: 4, reply_requested: true, ..Playback::default() };
         m.playback(question, START);
         m.level(Source::Speech, 0, START + 128);
         m.level(Source::Speech, 191, START + 180);
@@ -481,7 +510,7 @@ mod tests {
         m.level(Source::Speech, 180, START + 640);
         m.figure(START + 660);
         assert!(m.delivery.started);
-        m.playback(Playback { run: 5, held: false, reply_requested: true }, START + 700);
+        m.playback(Playback { run: 5, reply_requested: true, ..Playback::default() }, START + 700);
         let pair = m.figure(START + 1240).eyes;
         assert!((pair[0].height - pair[1].height).abs() < 25.0);
     }
