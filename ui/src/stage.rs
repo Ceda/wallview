@@ -59,6 +59,7 @@ impl Stage {
     pub fn enter(overlay: Overlay, label: Option<Label>, under: Option<Vec<u8>>, seed: u64, now: u64) -> Option<Stage> {
         let look = overlay.look.clone()?;
         let mut motion = Motion::new(look.pose, seed, now);
+        motion.describe(look.chip);
         if !look.chip.is_some_and(Chip::listens) {
             motion.label_appear(now);
         }
@@ -99,6 +100,7 @@ impl Stage {
         let resumed = self.motion.leaving();
         let same = self.overlay.look.as_ref().is_some_and(|old| old.chip == look.chip && old.words == look.words);
         self.motion.show(look.pose, now);
+        self.motion.describe(look.chip);
         if overlay.listening_run.is_none() {
             self.motion.microphone_closed(now);
         }
@@ -183,6 +185,10 @@ impl Stage {
 
     pub fn opaque(&self, now: u64) -> bool {
         self.solid || self.motion.covers(now)
+    }
+
+    pub fn playback(&mut self, held: bool, now: u64) {
+        self.motion.hold(held, now);
     }
 
     pub fn level(&mut self, source: Source, level: u8, at: u64) {
@@ -316,7 +322,7 @@ mod tests {
 
     fn showing(chip: Option<Chip>, words: Option<&str>) -> Overlay {
         let pose = if chip.is_some_and(Chip::listens) { Pose::Listening } else { Pose::Thinking };
-        let look = Look { pose, chip, words: words.map(str::to_string) };
+        let look = Look { pose, chip, words: words.map(Into::into) };
         Overlay { look: Some(look), badge: None, listening_run: chip.is_some_and(Chip::listens).then_some(1) }
     }
 

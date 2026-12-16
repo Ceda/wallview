@@ -31,6 +31,7 @@ const WORDS: &str = "Turn on the living room light";
 enum Event {
     Show(Pose, Option<Chip>, Option<&'static str>),
     Filler,
+    Hold,
     Leave,
 }
 
@@ -101,6 +102,7 @@ fn scenarios() -> Vec<Scenario> {
         },
         Scenario { sound: vec![(Source::Speech, 600, 4_000)], ..held("announcement", Pose::Announcement, Some(Chip::Announcement), 5_000) },
         Scenario {
+            events: vec![(0, Show(Pose::Timer, Some(Chip::Timer), None)), (3400, Event::Hold), (5400, Leave)],
             sound: vec![(Source::Speech, 600, 1_200), (Source::Speech, 1_700, 2_300), (Source::Speech, 2_800, 3_400)],
             ..held("timer", Pose::Timer, Some(Chip::Timer), 5_400)
         },
@@ -144,7 +146,7 @@ fn scenarios() -> Vec<Scenario> {
 }
 
 fn overlay(pose: Pose, chip: Option<Chip>, words: Option<&str>) -> Overlay {
-    let look = Look { pose, chip, words: words.map(str::to_string) };
+    let look = Look { pose, chip, words: words.map(Into::into) };
     Overlay { look: Some(look), badge: None, listening_run: chip.filter(|chip| chip.listens()).map(|_| 1) }
 }
 
@@ -201,6 +203,11 @@ impl<'a> Player<'a> {
                     match &mut self.stage {
                         Some(stage) => stage.show(overlay, label, now),
                         None => self.stage = Stage::enter(overlay, label, self.under.clone(), SEED, now),
+                    }
+                }
+                Event::Hold => {
+                    if let Some(stage) = &mut self.stage {
+                        stage.playback(true, now);
                     }
                 }
                 Event::Filler => {

@@ -1,5 +1,6 @@
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -267,7 +268,7 @@ pub struct Badge {
 pub struct Look {
     pub pose: Pose,
     pub chip: Option<Chip>,
-    pub words: Option<String>,
+    pub words: Option<Arc<str>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -301,7 +302,7 @@ struct Cover {
 
 #[derive(Clone, Debug)]
 struct Words {
-    text: String,
+    text: Arc<str>,
     until: u64,
 }
 
@@ -522,7 +523,7 @@ impl Voice {
         if line.run != run || line.microphone == Some(Microphone::Speech) || text.is_empty() {
             return;
         }
-        self.words = Some(Words { text, until: now + WORDS_FOR });
+        self.words = Some(Words { text: text.into(), until: now + WORDS_FOR });
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -553,12 +554,16 @@ impl Voice {
         self.line.map(|line| line.run)
     }
 
+    pub fn holding_playback(&self, now: u64) -> bool {
+        self.line.is_some_and(|line| pose_of(&line).is_none()) && self.held(now).is_some()
+    }
+
     pub fn shows(&self, now: u64) -> bool {
         self.showing(now)
     }
 
-    fn visible_words(&self, pose: Pose, now: u64) -> Option<&str> {
-        self.words.as_ref().filter(|words| now < words.until && pose.has_words()).map(|words| words.text.as_str())
+    fn visible_words(&self, pose: Pose, now: u64) -> Option<Arc<str>> {
+        self.words.as_ref().filter(|words| now < words.until && pose.has_words()).map(|words| words.text.clone())
     }
 
     fn thinking_chip(&self, now: u64) -> Option<Chip> {
@@ -578,7 +583,7 @@ impl Voice {
                 (hold.pose, hold.chip)
             }
         };
-        let words = self.visible_words(pose, now).map(str::to_string);
+        let words = self.visible_words(pose, now);
         let chip = if line.microphone == Some(Microphone::Speech) {
             Some(if line.follow_up { Chip::ListeningAgain } else { Chip::Listening })
         } else if let Some(cover) = self.cover.filter(|cover| now < cover.until) {
@@ -644,7 +649,7 @@ mod tests {
         voice.look(now).and_then(|look| look.chip)
     }
 
-    fn words(voice: &Voice, now: u64) -> Option<String> {
+    fn words(voice: &Voice, now: u64) -> Option<Arc<str>> {
         voice.look(now).and_then(|look| look.words)
     }
 

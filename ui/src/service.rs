@@ -641,6 +641,7 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         if let Some(active) = stage.as_mut() {
             active.set_badge(overlay.badge.and(badge.as_ref()));
+            active.playback(voice.holding_playback(clock_ms), clock_ms);
         }
         if stage.as_ref().is_some_and(|active| active.gone(clock_ms)) {
             if let Some(done) = stage.take() {
