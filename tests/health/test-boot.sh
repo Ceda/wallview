@@ -331,6 +331,18 @@ armed_line=$(grep -n 'wallview-watchdog: ' "$ROOT/dev/kmsg" | cut -d: -f1)
 	fail "the watchdog was armed before the counter write"
 teardown
 
+setup "a busy metadata lock skips only the supervisor counter reset"
+set_sector 2046 "WALLVIEW-TRIES=2"
+exec 8< dev/mmcblk0p12
+flock -xn 8 || fail "could not hold the state lock"
+boot reboot --health 1 --reset-tries "display stuck"
+exec 8<&-
+expect_status 0
+expect_call "reboot "
+[ "$(sector 2046)" = "WALLVIEW-TRIES=2" ] || fail "counter changed"
+[ "$(sector 2045)" = "WALLVIEW-HEALTH=1" ] || fail "health counter missing"
+teardown
+
 setup "a reboot kills both feeders, not zombies or other processes"
 feeder watchdog
 watchdog=$FEEDER
@@ -440,7 +452,8 @@ cp bin/wallview-boot repo/initramfs/
 printf 'ANDROID!test image' > image
 checksum=$(sha256sum image | cut -d' ' -f1)
 set_sector 2046 'WALLVIEW-TRIES=2'
-echo 'boot-recovery' | dd of=dev/mmcblk0p3 conv=notrunc 2>/dev/null
+set_sector 0 'boot-recovery'
+set_sector 32 'second-copy'
 echo 'rootfs / rootfs rw 0 0' > proc/mounts
 stub ssh <<'EOF'
 #!/bin/sh
@@ -470,9 +483,16 @@ refuse_boot() {
 		fail "$layout: $* did not refuse the layout ($(head -c 100 out))"
 	fi
 }
-for layout in slot golden test no-role second-record slot-a slot-b patched unknown short duplicate geometry decoder locked; do
+for layout in cache-header cache-root split-disk slot golden test no-role second-record slot-a slot-b patched unknown short duplicate geometry decoder locked; do
 	echo 'rdinit=/init wallview.slot=golden' > proc/cmdline
 	case $layout in
+	cache-header) put_bytes 10 0 'X' ;;
+	cache-root) put_bytes 10 67109888 'X' ;;
+	split-disk)
+		truncate -s 67110400 dev/mmcblk1p19
+		mv sys/class/block/mmcblk0p19 sys/class/block/mmcblk1p19
+		printf 'PARTNAME=stback\nDEVNAME=mmcblk1p19\n' > sys/class/block/mmcblk1p19/uevent
+		;;
 	slot) echo 'rauc.slot=A wallview.slot=primary' > proc/cmdline ;;
 	no-role) echo 'rdinit=/init' > proc/cmdline ;;
 	locked) exec 8< dev/mmcblk0p12; flock -xn 8 || fail "could not hold the state lock" ;;
@@ -496,17 +516,28 @@ for layout in slot golden test no-role second-record slot-a slot-b patched unkno
 			fail "$layout: host $target did not stop at the read-only probe ($(cat ssh.calls))"
 		fi
 	done
-	for command in promote android linux rescue reset confirm; do refuse_boot "$command"; done
+	for command in promote android linux rescue reset confirm; do
+		refuse_boot "$command"
+		case "$command" in
+		linux) grep -q 'leave the BCB unchanged' out || fail "missing BCB warning" ;;
+		rescue | reset) grep -q 'wallview-state --admin tries 99.*wallview-state --admin tries 0' out || fail "missing A/B alternatives" ;;
+		esac
+	done
 	refuse_boot reboot --force --reset-tries legacy
 	sha256sum -c --status before || fail "$layout: disk changed"
 	[ "$(sector 2046)" = 'WALLVIEW-TRIES=2' ] || fail "$layout: counter changed"
 	if [ -e run/wallview/no-reboot ] || [ -s calls ] || [ -s proc/sysrq-trigger ]; then fail "$layout: reboot or hold attempted"; fi
 	if [ "$layout" = locked ]; then exec 8<&-; fi
 	rm -f bin/hexdump
-	rm -rf sys/class/block/mmcblk1p3
+	rm -rf sys/class/block/mmcblk1p3 sys/class/block/mmcblk1p19 dev/mmcblk1p19
 	rm -f dev/mmcblk0p10 dev/mmcblk0p11 dev/mmcblk0p12 dev/mmcblk0p19
 	legacy_fixture
 done
+layout=standalone-erofs
+put_bytes 11 1080 '\000\000'
+put_bytes 11 1024 '\342\341\365\340'
+refuse_boot android
+[ "$(sector 0)" = boot-recovery ] || fail "BCB cleared without ext4"
 : > ssh.calls
 IMAGE=$ROOT/image bash repo/tools/install-panel.sh example 'primary extra' > out 2>&1 && fail "an invalid target was accepted"
 [ ! -s ssh.calls ] || fail "an invalid target reached SSH"

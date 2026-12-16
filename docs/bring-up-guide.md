@@ -205,13 +205,17 @@ Commands on the panel (`wallview-boot`):
 | `wallview-boot health <n>` / `proven <identity>` | health supervisor reboot counter / proven-slot marker |
 | `wallview-boot reboot [--force] [--reset-tries] [--health <n>] <reason>` | reboot with the hardware watchdog armed, see [Unattended recovery](wallview-os.md#wallview-boot-reboot) |
 
+### What changes on the panel
+
+A full development image can [format Android data](wallview-os.md#browser-file-system-userdata). Stop on stock or unknown layouts.
+
 ### Legacy layout check
 
 The host runs the read-only layout check over SSH before uploading the tool or image and repeats it after a rescue reboot. The writer takes the metadata lock and checks again before `install`, `promote`, `linux`, `android`, `rescue`, `reset`, `confirm` or `reboot --reset-tries`. Ordinary reboots and the RAUC hold and release commands remain available on A/B.
 
 A supported legacy panel boots as primary or golden without a RAUC slot or test argument. The seven relevant partitions must have unique names and the expected positions and sizes on one eMMC. Both record sectors must be zero. The primary in `cache` must have an Android boot header without a RAUC slot and an EROFS at 64 MiB. Neither `stback` nor `system` may have a slot boot image or slot EROFS. The old `system` must show ext4 or a standalone EROFS. Only ext4 passes the additional Android check. A filesystem signature cannot establish whether Android still boots.
 
-An unknown layout, failed probe or busy lock stops the operation. Do not clear metadata to make the check pass. On A/B use [RAUC](ota.md) for a signed update and the state tool for rescue maintenance. Leave the installed loader alone.
+An unknown layout, failed probe or busy lock stops the legacy operation. A supervisor reboot with `--health` still proceeds without resetting tries, subject to the normal reboot holds. Do not clear metadata to make the check pass. On A/B use [RAUC](ota.md) for a signed update and the state tool for rescue maintenance. Leave the installed loader alone.
 
 For a recognised legacy installation, `tools/install-panel.sh <panel-ip> <loader|primary|golden>` uploads the repository's `wallview-boot` and the selected image. Use `IMAGE=…` to select a [full primary image](wallview-os.md#building-and-installing-a-full-slot) for `primary`. The default `out/recovery-wallview.img` contains only the boot image.
 

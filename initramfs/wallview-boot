@@ -50,7 +50,7 @@ legacy_layout() {
 	legacy_partition system 11 1359872 3145728 || return 1
 	legacy_partition metadata 12 4505600 32768 || return 1
 	legacy_partition stback 19 5883904 2097152 || return 1
-	exec 9< "/dev/${legacy_disk}p12"
+	command exec 9< "/dev/${legacy_disk}p12" || return 1
 	flock -xn 9 || return 1
 	for legacy_offset in 0 4096; do
 		legacy_read 12 "$legacy_offset" 512 || return 1
@@ -74,7 +74,15 @@ legacy_layout() {
 }
 
 require_legacy() {
-	legacy_layout "$1" || { echo "cannot confirm the legacy layout, refusing $1" >&2; exit 1; }
+	legacy_layout "$1" && return 0
+	echo "cannot confirm the legacy layout, refusing $1" >&2
+	case "$1" in
+	linux) echo "leave the BCB unchanged; a one-shot boot does not verify the loader or the slots" >&2 ;;
+	rescue | reset | confirm | --reset-tries)
+		echo "on verified A/B with readable state only: wallview-state --admin tries 99 for rescue or wallview-state --admin tries 0 to release it" >&2
+		;;
+	esac
+	exit 1
 }
 
 find_partition() {
@@ -229,7 +237,14 @@ reboot_panel() {
 	case $health in
 	*[!0-9]*) echo "--health needs a number" >&2; exit 2 ;;
 	esac
-	[ "$reset" = no ] || require_legacy --reset-tries
+	if [ "$reset" = yes ]; then
+		if [ -z "$health" ]; then
+			require_legacy --reset-tries
+		elif ! legacy_layout --reset-tries; then
+			echo "cannot confirm the legacy layout, continuing supervisor reboot without resetting tries" >&2
+			reset=no
+		fi
+	fi
 	by=wallview-boot
 	[ -z "$health" ] || by=wallview-health
 	if [ "$force" = no ]; then
