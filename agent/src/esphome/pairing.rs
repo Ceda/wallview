@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -35,6 +35,7 @@ const RETRY: Duration = Duration::from_secs(5);
 
 enum Startup {
     SetupUntil(Instant, File),
+    Published(Publication),
     WaitingForStorage,
     Ready,
     Locked,
@@ -75,32 +76,46 @@ fn temporary_key(directory: &File) -> io::Result<File> {
     OpenOptions::new().write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-fn enroll(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: impl Fn() -> bool, opened: impl FnOnce()) -> io::Result<()> {
-    let verify = || {
-        let visible = pin_directory(path)?;
-        let expected = directory.metadata()?;
-        let actual = visible.metadata()?;
-        if !ready() || expected.dev() != actual.dev() || expected.ino() != actual.ino() || mount_id(directory)? != mount_id(&visible)? {
-            return Err(io::Error::other("settings volume changed during setup"));
-        }
-        Ok(())
-    };
-    verify()?;
+struct Publication {
+    directory: File,
+    file: File,
+    key: [u8; 32],
+}
+
+fn verify_directory(path: &Path, directory: &File, ready: bool) -> io::Result<()> {
+    let visible = pin_directory(path)?;
+    let expected = directory.metadata()?;
+    let actual = visible.metadata()?;
+    if !ready || expected.dev() != actual.dev() || expected.ino() != actual.ino() || mount_id(directory)? != mount_id(&visible)? {
+        return Err(io::Error::other("settings volume changed during setup"));
+    }
+    Ok(())
+}
+
+fn publish(path: &Path, directory: &File, until: Instant, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<File> {
+    verify_directory(path, directory, ready())?;
     let mut temporary = temporary_key(directory)?;
     writeln!(temporary, "{}", base64::engine::general_purpose::STANDARD.encode(key))?;
     temporary.sync_all()?;
     let source = CString::new(format!("/proc/self/fd/{}", temporary.as_raw_fd()))?;
     let name = CString::new(path.file_name().ok_or_else(|| io::Error::other("missing key name"))?.as_encoded_bytes())?;
-    verify()?;
+    verify_directory(path, directory, ready())?;
     if Instant::now() >= until {
         return Err(io::Error::other("setup expired"));
     }
     if unsafe { libc::linkat(libc::AT_FDCWD, source.as_ptr(), directory.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    directory.sync_all().or_else(|_| directory.sync_all())?;
-    verify()?;
-    verify_enrollment(path, &temporary, key, opened)
+    Ok(temporary)
+}
+
+impl Publication {
+    fn verify(&self, path: &Path, ready: impl Fn() -> bool, sync: impl Fn(&File) -> io::Result<()>, opened: impl FnOnce()) -> io::Result<()> {
+        sync(&self.directory).or_else(|_| sync(&self.directory))?;
+        verify_directory(path, &self.directory, ready())?;
+        verify_enrollment(path, &self.file, self.key, opened)?;
+        verify_directory(path, &self.directory, ready())
+    }
 }
 
 fn verify_enrollment(path: &Path, published: &File, key: [u8; 32], opened: impl FnOnce()) -> io::Result<()> {
@@ -175,7 +190,18 @@ impl KeyStore {
     }
 
     fn read_from_volume(&self) {
+        self.reload_with(storage::ready, File::sync_all);
+    }
+
+    fn reload_with(&self, ready: impl Fn() -> bool, sync: impl Fn(&File) -> io::Result<()>) {
         let mut startup = self.access.startup.lock().unwrap();
+        if let Startup::Published(pending) = &*startup {
+            if pending.verify(Path::new(&self.path), ready, sync, || {}).is_ok() {
+                *self.key.lock().unwrap() = Some(pending.key);
+                *startup = Startup::Ready;
+            }
+            return;
+        }
         if matches!(*startup, Startup::Ready | Startup::SetupUntil(..)) {
             return;
         }
@@ -234,25 +260,31 @@ impl KeyStore {
     }
 
     fn install_when(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool) -> io::Result<()> {
-        self.install_observed(session, key, ready, || {})
+        self.install_observed(session, key, ready, File::sync_all, || {})
     }
 
-    fn install_observed(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool, opened: impl FnOnce()) -> io::Result<()> {
+    fn install_observed(&self, session: KeySession, key: [u8; 32], ready: impl Fn() -> bool, sync: impl Fn(&File) -> io::Result<()>, opened: impl FnOnce()) -> io::Result<()> {
         let mut startup = self.access.startup.lock().unwrap();
         match (&*startup, session.key) {
             (Startup::Ready, Some(_)) => self.store(session, key),
-            (Startup::SetupUntil(until, directory), None) => {
+            (Startup::SetupUntil(..), None) => {
                 let mut current = self.key.lock().unwrap();
                 self.check(session)?;
-                let result = enroll(Path::new(&self.path), directory, *until, key, ready, opened);
-                *startup = if result.is_ok() {
-                    *current = Some(key);
-                    Startup::Ready
-                } else {
-                    Startup::Locked
+                let Startup::SetupUntil(until, directory) = std::mem::replace(&mut *startup, Startup::Locked) else {
+                    unreachable!()
                 };
                 self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                result
+                let path = Path::new(&self.path);
+                let file = publish(path, &directory, until, key, &ready)?;
+                let pending = Publication { directory, file, key };
+                if let Err(error) = pending.verify(path, ready, sync, opened) {
+                    crate::log_warning!("ESPHome pairing locked: cannot confirm published key: {error}");
+                    *startup = Startup::Published(pending);
+                    return Err(error);
+                }
+                *current = Some(key);
+                *startup = Startup::Ready;
+                Ok(())
             }
             _ => Err(io::Error::other("pairing is closed")),
         }
@@ -407,7 +439,7 @@ mod tests {
         let keys = KeyStore::load(path.to_str().unwrap());
         keys.open_setup(true, || Ok(())).unwrap();
         let blocked = || assert_eq!(crate::single_instance::acquire(&lock).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        keys.install_observed(keys.snapshot(), [8; 32], || true, blocked).unwrap();
+        keys.install_observed(keys.snapshot(), [8; 32], || true, File::sync_all, blocked).unwrap();
         assert_eq!(keys.pairing(), Pairing::Paired);
         blocked();
         drop(keys);
@@ -429,7 +461,7 @@ mod tests {
         keys.open_setup(true, || Ok(())).unwrap();
         let session = keys.snapshot();
         let replace = || storage::write_private_durably(&path, base64::engine::general_purpose::STANDARD.encode([7; 32]).as_bytes()).unwrap();
-        assert!(keys.install_observed(session, [8; 32], || true, replace).is_err());
+        assert!(keys.install_observed(session, [8; 32], || true, File::sync_all, replace).is_err());
         assert_eq!(keys.pairing(), Pairing::Locked);
         assert_eq!(keys.current(), None);
         assert_ne!(keys.generation(), session.generation);
@@ -461,6 +493,27 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_publication_requires_sync_and_the_original_file() {
+        let directory = scratch("sync");
+        let path = directory.join("api.key");
+        let keys = KeyStore::load(path.to_str().unwrap());
+        keys.open_setup(true, || Ok(())).unwrap();
+        let fail = |_: &File| Err(io::Error::other("sync failed"));
+        assert!(keys.install_observed(keys.snapshot(), [8; 32], || true, fail, || panic!()).is_err());
+        assert_eq!(read_key(&path).unwrap(), Some([8; 32]));
+        keys.reload_with(|| true, fail);
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert_eq!(keys.current(), None);
+        fs::remove_file(&path).unwrap();
+        assert!(keys.open_setup(true, || panic!()).is_err());
+        storage::write_private_durably(&path, base64::engine::general_purpose::STANDARD.encode([8; 32]).as_bytes()).unwrap();
+        keys.reload_with(|| true, File::sync_all);
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        assert_eq!(keys.current(), None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn lost_readiness_after_publication_locks_until_verified_reload() {
         let directory = scratch("published");
         let path = directory.join("api.key");
@@ -472,7 +525,9 @@ mod tests {
         assert_eq!(keys.current(), None);
         assert_ne!(keys.generation(), stale.generation);
         assert!(keys.open_setup(true, || panic!()).is_err());
-        keys.read_from_volume();
+        keys.reload_with(|| false, File::sync_all);
+        assert_eq!(keys.pairing(), Pairing::Locked);
+        keys.reload_with(|| true, File::sync_all);
         assert_eq!(keys.current(), Some([8; 32]));
         assert_eq!(KeyStore::load(path.to_str().unwrap()).current(), keys.current());
         fs::remove_dir_all(directory).unwrap();
