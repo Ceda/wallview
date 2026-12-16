@@ -101,6 +101,7 @@ pub struct Pipeline {
     announcing: bool,
     wake_allowed: bool,
     accepting_answer: bool,
+    answer_finished: bool,
 }
 
 impl Pipeline {
@@ -125,6 +126,7 @@ impl Pipeline {
             announcing: false,
             wake_allowed: true,
             accepting_answer: false,
+            answer_finished: false,
         }
     }
 
@@ -242,6 +244,7 @@ impl Pipeline {
         if self.answer_expected.is_some_and(|since| now.duration_since(since) >= ANSWER_WAIT) {
             self.discard_question();
             if !self.playing {
+                self.answer_finished = true;
                 return vec![Action::AnswerFinished, Action::ErrorTone];
             }
         }
@@ -525,7 +528,7 @@ impl Pipeline {
                     self.next_start = now + NEXT_RUN;
                 }
                 self.run_failed = false;
-                if !self.answering() {
+                if !self.answering() && !self.answer_finished {
                     actions.push(Action::AnswerFinished);
                 }
                 actions
@@ -544,6 +547,8 @@ impl Pipeline {
             return Vec::new();
         }
         self.playing = false;
+        self.answer_finished = true;
+        self.accepting_answer = false;
         if self.phase == Phase::Idle {
             self.next_start = self.next_start.max(now + NEXT_RUN);
         }
@@ -589,6 +594,7 @@ impl Pipeline {
     fn start(&mut self, now: Instant, stage: Stage) -> Vec<Action> {
         self.phase = Phase::Starting { stage, since: now };
         self.accepting_answer = false;
+        self.answer_finished = false;
         self.guard = None;
         self.run_failed = false;
         self.wake_word_ended = false;
@@ -723,7 +729,7 @@ mod tests {
             } else {
                 assert_eq!(pipeline.event(now, Event::TtsStreamEnd), vec![Action::EndPlayback]);
             }
-            pipeline.event(now, Event::RunEnd);
+            assert!(pipeline.event(now, Event::RunEnd).is_empty(), "{case}");
             match case {
                 "failed open" => {}
                 "failed completion" => assert_eq!(pipeline.answer_failed(now), vec![Action::AnswerFinished]),
@@ -731,6 +737,31 @@ mod tests {
             }
             let expected = if case == "success" { vec![speech_start("question")] } else { Vec::new() };
             assert_eq!(pipeline.tick(now, Mode::Button), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn completion_before_run_end_reports_once_and_only_a_success_can_continue() {
+        let now = Instant::now();
+        for success in [false, true] {
+            let mut pipeline = Pipeline::new(now);
+            pipeline.set_follow_up(now, true);
+            pipeline.listen(now, Mode::Button);
+            started(&mut pipeline, now);
+            pipeline.event(now, Event::SpeechEnd);
+            pipeline.event(now, question_event());
+            pipeline.event(now, Event::TtsStreamStart);
+            pipeline.event(now, Event::TtsStreamEnd);
+            let actions = if success { pipeline.playback_finished(now, true) } else { pipeline.answer_failed(now) };
+            assert_eq!(actions, vec![Action::AnswerFinished]);
+            assert!(pipeline.tick(now, Mode::Button).is_empty());
+            assert!(!pipeline.wants_microphone());
+            assert!(pipeline.event(now, Event::TtsStreamStart).is_empty());
+            assert!(pipeline.event(now, Event::RunEnd).is_empty());
+            let expected = if success { vec![speech_start("question")] } else { Vec::new() };
+            assert_eq!(pipeline.tick(now, Mode::Button), expected);
+            assert_eq!(pipeline.wants_microphone(), success);
+            assert!(pipeline.tick(now, Mode::Button).is_empty());
         }
     }
 
