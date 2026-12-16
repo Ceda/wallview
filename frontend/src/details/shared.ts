@@ -22,45 +22,45 @@ export interface DetailConfig {
 }
 
 export class Throttle {
-  private last = 0;
-  private timer = 0;
-  private next?: () => void;
+  #last = 0;
+  #timer = 0;
+  #next?: () => void;
 
   run(fn: () => void): void {
-    const wait = this.last + SEND_INTERVAL_MS - Date.now();
+    const wait = this.#last + SEND_INTERVAL_MS - Date.now();
     if (wait <= 0) {
-      this.last = Date.now();
+      this.#last = Date.now();
       fn();
       return;
     }
-    this.next = fn;
-    if (!this.timer)
-      this.timer = window.setTimeout(() => {
-        this.timer = 0;
-        this.last = Date.now();
-        this.next?.();
-        this.next = undefined;
+    this.#next = fn;
+    if (!this.#timer)
+      this.#timer = window.setTimeout(() => {
+        this.#timer = 0;
+        this.#last = Date.now();
+        this.#next?.();
+        this.#next = undefined;
       }, wait);
   }
 
   flush(fn: () => void): void {
-    window.clearTimeout(this.timer);
-    this.timer = 0;
-    this.next = undefined;
-    this.last = Date.now();
+    window.clearTimeout(this.#timer);
+    this.#timer = 0;
+    this.#next = undefined;
+    this.#last = Date.now();
     fn();
   }
 
   settle(): void {
-    const next = this.next;
+    const next = this.#next;
     this.cancel();
     next?.();
   }
 
   cancel(): void {
-    window.clearTimeout(this.timer);
-    this.timer = 0;
-    this.next = undefined;
+    window.clearTimeout(this.#timer);
+    this.#timer = 0;
+    this.#next = undefined;
   }
 }
 
@@ -73,16 +73,16 @@ interface Expected {
 
 export class Expect {
   private items = new Map<string, Expected>();
-  private failedUntil = 0;
-  private failedTimer = 0;
-  private failedExpected?: (hass: HomeAssistant) => boolean;
+  #failedUntil = 0;
+  #failedTimer = 0;
+  #failedExpected?: (hass: HomeAssistant) => boolean;
 
   constructor(private readonly update: () => void) {}
 
   set(key: string, expected: (hass: HomeAssistant) => boolean, ms = CONFIRM_MS, unchanged?: () => boolean): void {
     window.clearTimeout(this.items.get(key)?.timer);
-    this.clearFailure();
-    this.items.set(key, { expected, ms, unchanged, timer: window.setTimeout(() => this.expire(key), ms) });
+    this.#clearFailure();
+    this.items.set(key, { expected, ms, unchanged, timer: window.setTimeout(() => this.#expire(key), ms) });
     this.update();
   }
 
@@ -90,10 +90,10 @@ export class Expect {
     const item = this.items.get(key);
     if (!item) return;
     window.clearTimeout(item.timer);
-    item.timer = window.setTimeout(() => this.expire(key), item.ms);
+    item.timer = window.setTimeout(() => this.#expire(key), item.ms);
   }
 
-  private expire(key: string): void {
+  #expire(key: string): void {
     const item = this.items.get(key);
     if (!item?.unchanged?.()) return this.fail(key);
     this.items.delete(key);
@@ -105,10 +105,10 @@ export class Expect {
     if (!item) return;
     window.clearTimeout(item.timer);
     this.items.delete(key);
-    this.failedExpected = item.expected;
-    this.failedUntil = Date.now() + FAILED_SHOWN_MS;
-    window.clearTimeout(this.failedTimer);
-    this.failedTimer = window.setTimeout(() => this.update(), FAILED_SHOWN_MS);
+    this.#failedExpected = item.expected;
+    this.#failedUntil = Date.now() + FAILED_SHOWN_MS;
+    window.clearTimeout(this.#failedTimer);
+    this.#failedTimer = window.setTimeout(() => this.update(), FAILED_SHOWN_MS);
     this.update();
   }
 
@@ -118,7 +118,7 @@ export class Expect {
         window.clearTimeout(item.timer);
         this.items.delete(key);
       }
-    if (this.failedExpected?.(hass)) this.clearFailure();
+    if (this.#failedExpected?.(hass)) this.#clearFailure();
   }
 
   has(key: string): boolean {
@@ -135,25 +135,25 @@ export class Expect {
   }
 
   get failed(): boolean {
-    return Date.now() < this.failedUntil;
+    return Date.now() < this.#failedUntil;
   }
 
   clear(): void {
     for (const item of this.items.values()) window.clearTimeout(item.timer);
     this.items.clear();
-    this.clearFailure();
+    this.#clearFailure();
   }
 
-  private clearFailure(): void {
-    window.clearTimeout(this.failedTimer);
-    this.failedUntil = 0;
-    this.failedExpected = undefined;
+  #clearFailure(): void {
+    window.clearTimeout(this.#failedTimer);
+    this.#failedUntil = 0;
+    this.#failedExpected = undefined;
   }
 }
 
 export class HoldController {
-  private timer = 0;
-  private target?: HTMLElement;
+  #timer = 0;
+  #target?: HTMLElement;
   private x = 0;
   private y = 0;
 
@@ -165,46 +165,46 @@ export class HoldController {
 
   attach(): void {
     this.host.addEventListener("pointerdown", this.down);
-    this.host.addEventListener("pointermove", this.move);
-    this.host.addEventListener("pointerup", this.cancel);
-    this.host.addEventListener("pointercancel", this.cancel);
-    this.host.addEventListener("pointerleave", this.cancel);
+    this.host.addEventListener("pointermove", this.#move);
+    this.host.addEventListener("pointerup", this.#cancel);
+    this.host.addEventListener("pointercancel", this.#cancel);
+    this.host.addEventListener("pointerleave", this.#cancel);
   }
 
   detach(): void {
     this.host.removeEventListener("pointerdown", this.down);
-    this.host.removeEventListener("pointermove", this.move);
-    this.host.removeEventListener("pointerup", this.cancel);
-    this.host.removeEventListener("pointercancel", this.cancel);
-    this.host.removeEventListener("pointerleave", this.cancel);
-    this.cancel();
+    this.host.removeEventListener("pointermove", this.#move);
+    this.host.removeEventListener("pointerup", this.#cancel);
+    this.host.removeEventListener("pointercancel", this.#cancel);
+    this.host.removeEventListener("pointerleave", this.#cancel);
+    this.#cancel();
   }
 
   private down = (event: PointerEvent): void => {
-    if (!event.isPrimary || this.target) return;
+    if (!event.isPrimary || this.#target) return;
     const target = event.composedPath().find((n) => n instanceof HTMLElement && n.dataset.hold) as HTMLElement | undefined;
     if (!target || target.hasAttribute("disabled") || !this.allowed(target)) return;
-    this.target = target;
+    this.#target = target;
     this.x = event.clientX;
     this.y = event.clientY;
     target.toggleAttribute("data-holding", true);
-    this.timer = window.setTimeout(() => {
-      const t = this.target;
-      this.reset();
+    this.#timer = window.setTimeout(() => {
+      const t = this.#target;
+      this.#reset();
       if (t) this.done(t);
     }, Number(target.dataset.hold) || HOLD_MS);
   };
 
-  private move = (event: PointerEvent): void => {
-    if (this.target && Math.hypot(event.clientX - this.x, event.clientY - this.y) > SLOP) this.cancel();
+  #move = (event: PointerEvent): void => {
+    if (this.#target && Math.hypot(event.clientX - this.x, event.clientY - this.y) > SLOP) this.#cancel();
   };
 
-  private cancel = (): void => this.reset();
+  #cancel = (): void => this.#reset();
 
-  private reset(): void {
-    window.clearTimeout(this.timer);
-    this.target?.removeAttribute("data-holding");
-    this.target = undefined;
+  #reset(): void {
+    window.clearTimeout(this.#timer);
+    this.#target?.removeAttribute("data-holding");
+    this.#target = undefined;
   }
 }
 
@@ -256,19 +256,19 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   aggregate = false;
   protected failureInHeader = true;
   protected expect = new Expect(() => this.requestUpdate());
-  private isActive = false;
-  private isOffline = false;
+  #isActive = false;
+  #isOffline = false;
   protected ignoreUntil = 0;
   private press = new PressController(this, {
     tap: (target) => this.tap(target),
-    pressed: (target, on) => target.toggleAttribute("data-pressed", on && this.answers(target)),
+    pressed: (target, on) => target.toggleAttribute("data-pressed", on && this.#answers(target)),
   });
   private hold = new HoldController(
     this,
     (target) => {
       if (!this.inactive) this.onHold(target.dataset.action ?? "", target);
     },
-    (target) => this.answers(target),
+    (target) => this.#answers(target),
   );
 
   connectedCallback(): void {
@@ -285,23 +285,23 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   }
 
   get offline(): boolean {
-    return this.isOffline;
+    return this.#isOffline;
   }
 
   set offline(offline: boolean) {
-    if (offline === this.isOffline) return;
-    this.isOffline = offline;
+    if (offline === this.#isOffline) return;
+    this.#isOffline = offline;
     this.toggleAttribute("offline", offline);
     this.requestUpdate();
   }
 
   protected get active(): boolean {
-    return this.isActive;
+    return this.#isActive;
   }
 
   setActive(active: boolean): void {
-    if (active === this.isActive) return;
-    this.isActive = active;
+    if (active === this.#isActive) return;
+    this.#isActive = active;
     this.activeChanged();
   }
 
@@ -318,11 +318,11 @@ export abstract class WallViewDetail<C extends DetailConfig = DetailConfig> exte
   private tap(target: HTMLElement): void {
     const action = target.dataset.press ?? "";
     if (action === "back") return this.close();
-    if (!this.answers(target)) return;
+    if (!this.#answers(target)) return;
     this.onPress(action, target);
   }
 
-  private answers(target: HTMLElement): boolean {
+  #answers(target: HTMLElement): boolean {
     return !this.inactive || target.hasAttribute("data-nav");
   }
 

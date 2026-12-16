@@ -4,8 +4,9 @@ export const VERSION: string = typeof __WALLVIEW_VERSION__ === "string" ? __WALL
 
 export const reloadOnce = (reason: string): boolean => {
   try {
-    if (sessionStorage.getItem("wallview-shell-reload") === reason) return false;
-    sessionStorage.setItem("wallview-shell-reload", reason);
+    const key = `wallview-shell-reload:${VERSION}:${import.meta.url}`;
+    if (sessionStorage.getItem(key) !== null) return false;
+    sessionStorage.setItem(key, reason);
   } catch {
     return false;
   }
@@ -14,6 +15,6 @@ export const reloadOnce = (reason: string): boolean => {
   return true;
 };
 
-export const loadFailed = (host: HTMLElement, chunk: "chunk" | "details"): void => {
-  if (!reloadOnce(`${chunk}:${VERSION}`)) host.textContent = "WallView could not load. Reload the page.";
+export const loadFailed = (host: HTMLElement | ShadowRoot, chunk: "chunk" | "details" | "styles"): void => {
+  if (chunk === "styles" || !reloadOnce(`${chunk}:${VERSION}`)) host.textContent = "WallView could not load. Reload the page.";
 };

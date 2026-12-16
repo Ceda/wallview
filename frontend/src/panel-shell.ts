@@ -44,6 +44,7 @@ export class WallViewPanelShell extends HTMLElement {
     const moduleUrl = config?._panel_custom?.module_url ? new URL(config._panel_custom.module_url, location.href).href : undefined;
     const stale = (configured && configured !== VERSION) || (moduleUrl && moduleUrl !== import.meta.url);
     if (stale && !implLoaded && reloadOnce(`${import.meta.url}->${moduleUrl ?? configured}`)) return;
+    this.textContent = "Loading WallView…";
     import("./panel")
       .then(() => {
         implLoaded = true;
@@ -51,7 +52,7 @@ export class WallViewPanelShell extends HTMLElement {
         const impl = document.createElement("wallview-panel-impl") as Impl;
         for (const key of ORDER) if (this.#props.has(key)) impl[key] = this.#props.get(key);
         this.#impl = impl;
-        this.append(impl);
+        this.replaceChildren(impl);
       })
       .catch(() => loadFailed(this, "chunk"));
   }

@@ -49,7 +49,7 @@ export class WallViewCoverDetail extends WallViewDetail {
   #held?: string;
   #sawMoving = false;
   #lastPosition?: number;
-  #drag?: { pointer: number; y: number; start: number; moved: boolean; height: number };
+  #drag?: { pointer: number; x: number; y: number; start: number; height: number };
 
   get #isDoor(): boolean {
     return DOOR_CLASSES.has(String(this.stateObj?.attributes.device_class ?? ""));
@@ -119,32 +119,51 @@ export class WallViewCoverDetail extends WallViewDetail {
     return this.#features & (OPEN_TILT | CLOSE_TILT) ? TILT_WINDOW_HEIGHT : WINDOW_HEIGHT;
   }
 
+  get #canDrag(): boolean {
+    return this.isConnected && !this.inactive && !this.showsOffline && !this.#isDoor && !!(this.#features & SET_POSITION);
+  }
+
+  #endDrag(): void {
+    this.ownerDocument.removeEventListener("pointerdown", this.flushPending, true);
+    this.#drag = undefined;
+    this.#preview = undefined;
+  }
+
+  protected flushPending = (): void => {
+    if (!this.#drag) return;
+    this.#endDrag();
+    this.#paint();
+  };
+
   #down = (event: PointerEvent): void => {
-    if (!event.isPrimary || this.inactive || !(this.#features & SET_POSITION)) return;
+    this.flushPending();
+    if (!event.isPrimary || !this.#canDrag) return;
     const element = event.currentTarget as HTMLElement;
     element.setPointerCapture(event.pointerId);
-    this.#drag = { pointer: event.pointerId, y: event.clientY, start: this.#shownPosition(), moved: false, height: element.getBoundingClientRect().height || this.#windowHeight() };
+    this.ownerDocument.addEventListener("pointerdown", this.flushPending, true);
+    this.#drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, start: this.#shownPosition(), height: element.getBoundingClientRect().height || this.#windowHeight() };
   };
 
   #dragMove = (event: PointerEvent): void => {
     const d = this.#drag;
     if (!d || event.pointerId !== d.pointer) return;
-    if (!d.moved && Math.abs(event.clientY - d.y) <= SLOP) return;
-    d.moved = true;
-    this.#preview = Math.max(0, Math.min(100, Math.round(d.start - ((event.clientY - d.y) / d.height) * 100)));
+    if (!this.#canDrag) return this.flushPending();
+    const dy = event.clientY - d.y;
+    if (this.#preview === undefined) {
+      const dx = Math.abs(event.clientX - d.x);
+      if (Math.max(dx, Math.abs(dy)) <= SLOP) return;
+      if (Math.abs(dy) < 1.5 * dx) return this.flushPending();
+    }
+    this.#preview = Math.max(0, Math.min(100, Math.round(d.start - (dy / d.height) * 100)));
     this.#paint();
   };
 
   #up = (event: PointerEvent): void => {
     const d = this.#drag;
     if (!d || event.pointerId !== d.pointer) return;
-    this.#drag = undefined;
     const target = this.#preview;
-    this.#preview = undefined;
-    if (!d.moved || target === undefined || event.type === "pointercancel") {
-      this.#paint();
-      return;
-    }
+    if (event.type !== "pointerup" || target === undefined || !this.#canDrag) return this.flushPending();
+    this.#endDrag();
     const id = this.config.entity;
     this.#target = target;
     this.#sawMoving = false;
@@ -170,6 +189,7 @@ export class WallViewCoverDetail extends WallViewDetail {
 
   protected willUpdate(changed: PropertyValues): void {
     const s = this.stateObj;
+    if (this.#drag && !this.#canDrag) this.flushPending();
     if (s && this.expect.has("position")) {
       if (MOVING.has(s.state)) this.#sawMoving = true;
       const position = this.#position(s);
@@ -233,7 +253,7 @@ export class WallViewCoverDetail extends WallViewDetail {
       ${this.header()}
       ${door
         ? html`<div class="door">${icon("garage", 48)}</div>`
-        : html`<div class="win" style="height:${h}px" @pointerdown=${this.#down} @pointermove=${this.#dragMove} @pointerup=${this.#up} @pointercancel=${this.#up}><div class="slats"></div>${features & SET_POSITION ? html`<div class="grip"></div>` : nothing}</div>`}
+        : html`<div class="win" style="height:${h}px" @pointerdown=${this.#down} @pointermove=${this.#dragMove} @pointerup=${this.#up} @pointercancel=${this.#up} @lostpointercapture=${this.#up}><div class="slats"></div>${features & SET_POSITION ? html`<div class="grip"></div>` : nothing}</div>`}
       ${door
         ? html`<div class="val" style="top:62px"><div class=${word.pending ? "pending" : ""} style="font-size:26px;font-weight:600">${word.text}</div></div>`
         : html`<div class="val"><div class="big"></div><div class="word${word.pending ? " pending" : ""}">${word.text}</div></div>`}
