@@ -507,7 +507,7 @@ impl Pipeline {
             }
             Event::TtsEnd { has_audio } => {
                 if has_audio && !self.playing {
-                    self.answer_expected = Some(now);
+                    self.answer_expected.get_or_insert(now);
                 }
                 Vec::new()
             }
@@ -825,6 +825,39 @@ mod tests {
             let actions = pipeline.tick(now + ANSWER_WAIT, Mode::Button);
             assert!(!actions.contains(&speech_start("question")));
             assert!(pipeline.ready_for_wake_word());
+        }
+    }
+
+    #[test]
+    fn a_duplicate_tts_end_does_not_extend_the_answer_deadline() {
+        let now = Instant::now();
+        let duplicate = now + Duration::from_secs(4);
+        for seconds in [4, 5, 6] {
+            let mut pipeline = Pipeline::new(now);
+            pipeline.set_follow_up(now, true);
+            pipeline.listen(now, Mode::Button);
+            started(&mut pipeline, now);
+            pipeline.event(now, Event::SpeechEnd);
+            pipeline.event(now, question_event());
+            pipeline.event(now, Event::TtsEnd { has_audio: true });
+            pipeline.event(duplicate, Event::TtsEnd { has_audio: true });
+            pipeline.event(duplicate, Event::RunEnd);
+
+            let at = now + Duration::from_secs(seconds);
+            let actions = pipeline.event(at, Event::TtsStreamStart);
+            if actions == [Action::StartPlayback] {
+                assert_eq!(pipeline.event(at, Event::TtsStreamEnd), vec![Action::EndPlayback]);
+                assert_eq!(pipeline.playback_finished(at, true), vec![Action::AnswerFinished]);
+            }
+            let follow_up = pipeline.tick(at, Mode::Button);
+            if seconds == 4 {
+                assert_eq!(actions, vec![Action::StartPlayback]);
+                assert_eq!(follow_up, vec![speech_start("question")]);
+            } else {
+                assert!(follow_up.is_empty(), "{seconds}s: {follow_up:?}");
+                assert_eq!(actions, vec![Action::AnswerFinished, Action::ErrorTone]);
+                assert!(!pipeline.wants_microphone());
+            }
         }
     }
 
