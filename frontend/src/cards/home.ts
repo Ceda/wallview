@@ -271,7 +271,7 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
   #lastStates?: unknown;
   #aggregateTimer = 0;
   #clockTimer = 0;
-  #undo?: { lights: LightSnapshot[]; armedAt: number; expiresAt: number };
+  #undo?: { lights: LightSnapshot[]; armed: boolean; expiresAt: number };
   #undoTimer = 0;
   #feedback = new Map<string, { timer: number; kind: string }>();
   #rendered?: HomeConfig;
@@ -521,14 +521,18 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
       this.#lightsOn = [];
       this.#optimistic = { add: [], remove: new Set(ids) };
       const now = Date.now();
-      this.#undo = { lights: lightList, armedAt: now + UNDO_ARM_MS, expiresAt: now + UNDO_MS };
+      const undo = { lights: lightList, armed: false, expiresAt: now + UNDO_MS };
+      this.#undo = undo;
       window.clearTimeout(this.#undoTimer);
       this.#undoTimer = window.setTimeout(() => this.#endUndo(), UNDO_MS);
-      window.setTimeout(() => this.requestUpdate(), UNDO_ARM_MS);
+      window.setTimeout(() => {
+        undo.armed = true;
+        this.requestUpdate();
+      }, UNDO_ARM_MS);
       this.command((h) => ids.every((id) => h.states[id]?.state !== "on"), () => source.callService("light", "turn_off", {}, { entity_id: ids }));
       return;
     }
-    if (action === "undo" && this.#undo && Date.now() >= this.#undo.armedAt) {
+    if (action === "undo" && this.#undo?.armed) {
       const lightList = this.#undo.lights.filter(({ entity_id: id }) =>
         this.#pressed.includes(id) && source.states[id]?.state === "off" && this.#eligible(source, id));
       const expired = Date.now() >= this.#undo.expiresAt;
@@ -647,7 +651,7 @@ export class WallViewHome extends WallViewCard<HomeConfig> {
     if (this.showsOffline) return html`<div class="badge warn">${icon("unlink")}</div><div class="tx"><div>${t(lang, "connecting_short")}</div><div>${t(lang, "to_home_assistant")}</div></div>`;
     const openNames = this.#open.filter((id) => source.states[id]).map((id) => entityName(source, source.states[id]));
     if (this.#undo) {
-      const armed = Date.now() >= this.#undo.armedAt;
+      const armed = this.#undo.armed;
       const ids = this.#undo.lights.map((l) => l.entity_id).filter(id => this.#eligible(source, id));
       return html`<div class="badge">${icon("check")}</div><div class="tx"><div>${t(lang, "turned_off")}</div><div>${lights(lang, ids.length)} · ${this.#rooms(source, ids)}</div></div>
         <button class="pill" data-press="undo" @pointerdown=${() => this.#capture(ids, "off")} ?disabled=${!armed || !ids.length}>${icon("undo", 18)}${t(lang, "undo")}</button>`;

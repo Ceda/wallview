@@ -230,6 +230,27 @@ it.each(["generated", "saved"])("rechecks the room assignment before restoring %
   ]);
 });
 
+it("arms Undo when its timer fires a millisecond before the wall clock reaches the arming time", async () => {
+  const { home, hass, panel } = await mount();
+  const real = Date.now.bind(Date);
+  let clock: number | undefined;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => clock ?? real());
+  try {
+    clock = real();
+    tap(home!.querySelector("[data-press=off]")!);
+    clock += 599;
+    const states = { ...hass.states };
+    for (const id of on) states[id] = { ...states[id], state: "off" };
+    panel.hass = { ...hass, states };
+    await new Promise(resolve => setTimeout(resolve, 700));
+    clock += 200;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(home!.querySelector<HTMLButtonElement>("[data-press=undo]")?.disabled).toBe(false);
+  } finally {
+    now.mockRestore();
+  }
+});
+
 it("rechecks every displayed light against the latest registry and sends through the current HA instance", async () => {
   const { home, panel, hass, call } = await mount();
   const off = home!.querySelector("[data-press=off]")!;
