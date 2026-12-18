@@ -40,9 +40,17 @@ Format **[S]**: `le32` magic `0x8723ab55`, `le16` total length, then entries of 
 - The baud code `0x04928002` is the same in both; btrtl maps it to 1 500 000, and the panel's 24 MHz UART clock gives an exact divisor of 1 **[S]**.
 - The two UART entries differ only in byte 12: `0x5b` in Realtek's file (bit 2 clear), `0x5f` in the vendor's (bit 2 set). The device tree of the panel has `uart-has-rtscts` on UART1, so the board wires RTS/CTS.
 - `h5_btrtl_setup` takes the host's flow control from that bit (`serdev_device_set_flow_control`), so with Realtek's file the host UART runs without RTS/CTS **[S]**.
-- Evidence **[M]**, 2026-12-15: the DesignWare UART's `MCR` register (`0xFF158010`) reads `0x2B` (AFE on) with the vendor pair, and with Realtek's patch with the vendor config and with Realtek's patch with its own config changed to `0x5f`. It reads `0x0B` with Realtek's config unmodified. This was probed with Realtek's unmodified config but not measured under load.
+- Evidence **[M]**, 2026-12-15: the DesignWare UART's `MCR` register (`0xFF158010`) reads `0x2B` (AFE on) with the vendor pair, and with Realtek's patch with the vendor config and with Realtek's patch with its own config changed to `0x5f`. It reads `0x0B` with Realtek's config unmodified. With Realtek's unmodified config this was a probe only; the paired test of 2026-12-16 below measured it under load.
 - The entry `0x00d9` is new. The kernel skips it; it goes to the chip, and its meaning is not documented. In 8 interleaved pairs, Realtek's patch with the vendor config (no `0x00d9`) and with Realtek's config edited to `0x5f` showed no significant difference **[M]**.
-- **Unknown [G]:** whether Realtek left the bit clear on purpose (a different board, a chip that does not need it) or by mistake. This is the question for Realtek in [upstream.md](upstream.md).
+- **Realtek's answer.** We asked Realtek by email whether the bit is clear on purpose. Realtek answered on 2026-12-17:
+  - Yes, on purpose. H5 already gives reliable transport through acknowledgements and retransmission, and some platforms do not enable RTS/CTS by default, which can stop initialisation.
+  - Realtek verified the RTL8723DS on a Raspberry Pi 5 with flow control both on and off.
+  - Enabling it is fine if RTS/CTS are cross-connected and the host and config settings match.
+- What this means for WallView:
+  - Shipping Realtek's config unmodified and setting the bit in memory only when the device tree has `uart-has-rtscts` meets that condition: host and config match, and the board has RTS/CTS.
+  - Our paired test of 2026-12-16, `0x5b` against `0x5f`, showed no difference in bind failures (1 of 12 binds with `0x5b`, 1 of 11 with `0x5f`), median Wi-Fi throughput during scan + download (29.5 Mbit/s with both) or UART overruns (none) **[M]**. The UART interrupt rate was higher with `0x5f`.
+  - So flow control off would also be acceptable.
+  - Realtek neither asked for nor objected to a btrtl change, so the upstream status of patch `0012` in [upstream.md](upstream.md) stays as it is.
 
 Our change: kernel patch `0012` sets the bit in btrtl's own copy of the config (the last `0x000c` entry, as btrtl's own parser reads it) when the UART node has `uart-has-rtscts`, and logs one line when it does, so the file stays as Realtek published it. It changes nothing when the entry is missing or shorter than 13 bytes. One caveat for a submission: `uart-has-rtscts` says only that the host UART has the lines, so on a board where the chip's RTS is not wired to the host's CTS and the config's bit is clear on purpose, the patch would turn on a flow control that stalls the download. For this board the wiring is known (the vendor config sets the bit). Test status on the panel: not yet tested (PR #417).
 
