@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import "../src/index";
 import "../src/panel";
 import { formatTime } from "../src/fmt";
@@ -44,6 +44,28 @@ describe("wallview panel", () => {
     expect(pages(panel)).toHaveLength(3);
     await new Promise((r) => setTimeout(r, 100));
     expect(location.hash).toBe("#wallview-ready");
+  });
+
+  it("signals ready without animation frames, as under the screensaver's opaque clock", async () => {
+    const frame = window.requestAnimationFrame;
+    window.requestAnimationFrame = () => 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const hass = home();
+      hass.connection.sendMessagePromise = async () => Promise.reject({ code: "config_not_found" });
+      const panel = document.createElement("wallview-panel-impl") as Panel;
+      panel.panel = { component_name: "custom", url_path: "wallview", config: { version: "test", dashboard: "dashboard-covered" } };
+      panel.hass = hass;
+      document.body.append(panel);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(pages(panel)).toHaveLength(3);
+      expect(location.hash).toBe("");
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(location.hash).toBe("#wallview-ready");
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = frame;
+    }
   });
 
   it("shows a message and retries when the dashboard cannot be loaded", async () => {

@@ -25,6 +25,7 @@ const GROUP = "custom:wallview-group";
 const HOME = "custom:wallview-home";
 const FONT = '16px "WallView Inter"';
 const FONT_WAIT_MS = 3000;
+const FRAME_WAIT_MS = 5000;
 const REGENERATE_MS = 2000;
 const RETRY_MS = 5000;
 const RETURN_AFTER_UNMOUNT_MS = 30_000;
@@ -84,6 +85,12 @@ const idle = (callback: () => void): void => {
   if (request) request(callback, { timeout: 2000 });
   else window.setTimeout(callback, 50);
 };
+
+const painted = (): Promise<void> =>
+  new Promise((resolve) => {
+    window.setTimeout(resolve, FRAME_WAIT_MS);
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
 
 const normalizeStrategy = (strategy: Record<string, unknown>): Record<string, unknown> => {
   const keys = Object.keys(strategy);
@@ -1219,15 +1226,11 @@ export class WallViewPanel extends HTMLElement {
     if (this.#ready) return;
     this.#ready = true;
     const font = Promise.race([document.fonts?.load(FONT), new Promise((r) => window.setTimeout(r, FONT_WAIT_MS))]).catch(() => undefined);
-    font.then(() =>
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          if (!this.isConnected) return;
-          const url = withoutReadyHash(location.pathname + location.search + location.hash);
-          history.replaceState(history.state, "", url + READY_HASH);
-        }),
-      ),
-    );
+    font.then(painted).then(() => {
+      if (!this.isConnected) return;
+      const url = withoutReadyHash(location.pathname + location.search + location.hash);
+      history.replaceState(history.state, "", url + READY_HASH);
+    });
   }
 }
 
