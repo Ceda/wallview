@@ -99,21 +99,34 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).expect("a mask file");
-    let mut code = String::from("pub const GLOWS: [(f32, usize, usize, &[u8]); ");
-    let _ = writeln!(code, "{}] = [", HEIGHTS.len());
+    let mask = |name: &str, columns: usize, pixels: &[u8]| {
+        write(name, pixels);
+        let rows = pixels.len() / columns;
+        let mut spans = Vec::with_capacity(rows);
+        let mut bounds = [columns, rows, 0, 0];
+        for (y, row) in pixels.chunks_exact(columns).enumerate() {
+            if let Some(left) = row.iter().position(|v| *v != 0) {
+                let right = row.iter().rposition(|v| *v != 0).unwrap() + 1;
+                spans.push((left as u16, right as u16));
+                bounds = [bounds[0].min(left), bounds[1].min(y), bounds[2].max(right), y + 1];
+            } else {
+                spans.push((0, 0));
+            }
+        }
+        format!(
+            r#"Mask {{ columns: {columns}, pixels: include_bytes!(concat!(env!("OUT_DIR"), "/{name}")), spans: &{spans:?}, bounds: {bounds:?} }}"#
+        )
+    };
+    let mut code = format!("pub const GLOWS: [(f32, Mask); {}] = [", HEIGHTS.len());
     let columns = (EYE_WIDTH + PADDING) as usize;
     for (index, height) in HEIGHTS.into_iter().enumerate() {
         let rows = (height + PADDING).ceil() as usize;
-        let name = format!("glow{index}.a8");
-        write(&name, &glow(columns, rows, height, 0.0));
-        let _ = writeln!(code, "    ({height:?}, {columns}, {rows}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"))),");
+        let data = mask(&format!("glow{index}.a8"), columns, &glow(columns, rows, height, 0.0));
+        let _ = writeln!(code, "({height:?}, {data}),");
     }
     code.push_str("];\n");
-    write("tilted.a8", &glow(TILTED_SIZE, TILTED_SIZE, TILTED_HEIGHT, TILT_DEGREES));
-    let _ = writeln!(
-        code,
-        "pub const TILTED: (usize, usize, &[u8]) = ({TILTED_SIZE}, {TILTED_SIZE}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tilted.a8\")));"
-    );
+    let tilted = mask("tilted.a8", TILTED_SIZE, &glow(TILTED_SIZE, TILTED_SIZE, TILTED_HEIGHT, TILT_DEGREES));
+    let _ = writeln!(code, "pub const TILTED: Mask = {tilted};");
     let core = radial(CORE_RADIUS, |distance| {
         let at = distance / CORE_RADIUS;
         if at < 0.5 {
@@ -122,15 +135,10 @@ fn main() {
             CORE_MIDDLE * (1.0 - at) * 2.0
         }
     });
-    write("core.a8", &core);
     let outer = radial(OUTER_RADIUS, |distance| ((OUTER_RADIUS - distance) / (OUTER_RADIUS - OUTER_START)).min(1.0));
-    write("outer.a8", &outer);
-    for (name, radius, file) in [("CORE", CORE_RADIUS, "core.a8"), ("OUTER", OUTER_RADIUS, "outer.a8")] {
-        let size = (radius * 2.0) as usize;
-        let _ = writeln!(
-            code,
-            "pub const {name}: (usize, usize, &[u8]) = ({size}, {size}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\")));"
-        );
+    for (name, radius, pixels) in [("CORE", CORE_RADIUS, core), ("OUTER", OUTER_RADIUS, outer)] {
+        let data = mask(&format!("{name}.a8"), (radius * 2.0) as usize, &pixels);
+        let _ = writeln!(code, "pub const {name}: Mask = {data};");
     }
     write("masks.rs", code.as_bytes());
 }

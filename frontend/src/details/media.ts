@@ -55,65 +55,65 @@ export class WallViewMediaDetail extends WallViewDetail {
   ];
 
   private volume?: number;
-  private drag?: { pointer: number; x: number; start: number; moved: boolean; width: number };
-  private throttle = new Throttle();
+  #drag?: { pointer: number; x: number; start: number; moved: boolean; width: number };
+  #throttle = new Throttle();
   private ticker = 0;
 
-  private play?: "playing" | "paused";
-  private power?: "on" | "off";
+  #play?: "playing" | "paused";
+  #power?: "on" | "off";
 
   connectedCallback(): void {
     super.connectedCallback();
-    this.syncTicker();
+    this.#syncTicker();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    this.syncTicker();
+    this.#syncTicker();
   }
 
   protected activeChanged(): void {
-    this.syncTicker();
+    this.#syncTicker();
   }
 
-  private syncTicker(): void {
+  #syncTicker(): void {
     const run = this.isConnected && (this.overlay ? this.active : true);
-    if (run && !this.ticker) this.ticker = window.setInterval(() => this.tickProgress(), 1000);
+    if (run && !this.ticker) this.ticker = window.setInterval(() => this.#tickProgress(), 1000);
     if (!run && this.ticker) {
       window.clearInterval(this.ticker);
       this.ticker = 0;
     }
   }
 
-  private tickProgress(): void {
+  #tickProgress(): void {
     const s = this.stateObj;
     if (!s || s.state !== "playing" || document.hidden) return;
-    this.paintProgress();
+    this.#paintProgress();
   }
 
   protected flushPending(): void {
-    this.throttle.settle();
+    this.#throttle.settle();
   }
 
   protected resetState(): void {
     super.resetState();
-    this.throttle.cancel();
+    this.#throttle.cancel();
     this.volume = undefined;
-    this.drag = undefined;
+    this.#drag = undefined;
     this.ignoreUntil = 0;
-    this.play = undefined;
-    this.power = undefined;
+    this.#play = undefined;
+    this.#power = undefined;
   }
 
-  private shownPlaying(state: string): boolean {
-    return this.expect.has("play") ? this.play === "playing" : state === "playing";
+  #shownPlaying(state: string): boolean {
+    return this.expect.has("play") ? this.#play === "playing" : state === "playing";
   }
 
-  private shownOn(state: string): boolean {
-    return this.expect.has("power") ? this.power === "on" : state !== "off";
+  #shownOn(state: string): boolean {
+    return this.expect.has("power") ? this.#power === "on" : state !== "off";
   }
 
-  private features(): number {
+  #features(): number {
     return Number(this.stateObj?.attributes.supported_features ?? 0);
   }
 
@@ -124,59 +124,59 @@ export class WallViewMediaDetail extends WallViewDetail {
     const id = s.entity_id;
     const call = (service: string, key?: string) => hass.callService("media_player", service, {}, { entity_id: id }).catch(() => key && this.expect.fail(key));
     if (action === "play") {
-      const next = this.shownPlaying(s.state) ? "paused" : "playing";
-      const stop = next === "paused" && !(this.features() & PAUSE);
-      this.play = next;
+      const next = this.#shownPlaying(s.state) ? "paused" : "playing";
+      const stop = next === "paused" && !(this.#features() & PAUSE);
+      this.#play = next;
       this.expect.set("play", (h) => (next === "playing" ? h.states[id]?.state === "playing" : h.states[id]?.state !== "playing"));
       call(next === "playing" ? "media_play" : stop ? "media_stop" : "media_pause", "play");
     }
     if (action === "prev") call("media_previous_track");
     if (action === "next") call("media_next_track");
     if (action === "power") {
-      const next = this.shownOn(s.state) ? "off" : "on";
-      this.power = next;
+      const next = this.#shownOn(s.state) ? "off" : "on";
+      this.#power = next;
       this.expect.set("power", (h) => (next === "off" ? h.states[id]?.state === "off" : h.states[id]?.state !== "off"));
       call(next === "on" ? "turn_on" : "turn_off", "power");
     }
   }
 
-  private currentVolume(): number {
+  #currentVolume(): number {
     return Number(this.stateObj?.attributes.volume_level ?? 0);
   }
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
-    if (!this.drag && Date.now() >= this.ignoreUntil) this.volume = undefined;
+    if (!this.#drag && Date.now() >= this.ignoreUntil) this.volume = undefined;
   }
 
-  private down = (event: PointerEvent): void => {
-    if (!event.isPrimary || this.inactive || !(this.features() & VOLUME_SET)) return;
+  #down = (event: PointerEvent): void => {
+    if (!event.isPrimary || this.inactive || !(this.#features() & VOLUME_SET)) return;
     const track = this.renderRoot.querySelector<HTMLElement>(".tr");
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    this.drag = { pointer: event.pointerId, x: event.clientX, start: this.volume ?? this.currentVolume(), moved: false, width: track?.getBoundingClientRect().width || TRACK_DP };
+    this.#drag = { pointer: event.pointerId, x: event.clientX, start: this.volume ?? this.#currentVolume(), moved: false, width: track?.getBoundingClientRect().width || TRACK_DP };
   };
 
-  private move = (event: PointerEvent): void => {
-    const d = this.drag;
+  #move = (event: PointerEvent): void => {
+    const d = this.#drag;
     if (!d || event.pointerId !== d.pointer) return;
     if (!d.moved && Math.abs(event.clientX - d.x) <= SLOP) return;
     d.moved = true;
     this.volume = Math.max(0, Math.min(1, d.start + (event.clientX - d.x) / d.width));
-    this.paintVolume();
-    this.throttle.run(() => this.sendVolume());
+    this.#paintVolume();
+    this.#throttle.run(() => this.sendVolume());
   };
 
   private up = (event: PointerEvent): void => {
-    const d = this.drag;
+    const d = this.#drag;
     if (!d || event.pointerId !== d.pointer) return;
-    this.drag = undefined;
+    this.#drag = undefined;
     if (!d.moved) {
       const track = this.renderRoot.querySelector<HTMLElement>(".tr")?.getBoundingClientRect();
       const touch = track ? (event.clientX - track.left) / track.width : d.start;
       this.volume = Math.max(0, Math.min(1, d.start + (touch > d.start ? VOLUME_STEP : -VOLUME_STEP)));
-      this.paintVolume();
+      this.#paintVolume();
     }
-    this.throttle.flush(() => this.sendVolume());
+    this.#throttle.flush(() => this.sendVolume());
   };
 
   private sendVolume(): void {
@@ -187,8 +187,8 @@ export class WallViewMediaDetail extends WallViewDetail {
     this.hass.callService("media_player", "volume_set", { volume_level: Math.round(this.volume * 100) / 100 }, { entity_id: s.entity_id });
   }
 
-  private paintVolume(): void {
-    const v = this.volume ?? this.currentVolume();
+  #paintVolume(): void {
+    const v = this.volume ?? this.#currentVolume();
     const fill = this.renderRoot.querySelector<HTMLElement>(".tr i");
     const knob = this.renderRoot.querySelector<HTMLElement>(".tr b");
     const n = this.renderRoot.querySelector<HTMLElement>(".vol .n");
@@ -199,7 +199,7 @@ export class WallViewMediaDetail extends WallViewDetail {
     if (n && n.textContent !== text) n.textContent = text;
   }
 
-  private paintProgress(): void {
+  #paintProgress(): void {
     const s = this.stateObj;
     if (!s) return;
     const position = mediaPosition(s.attributes, s.state === "playing");
@@ -214,8 +214,8 @@ export class WallViewMediaDetail extends WallViewDetail {
 
   updated(): void {
     super.updated();
-    this.paintVolume();
-    this.paintProgress();
+    this.#paintVolume();
+    this.#paintProgress();
   }
 
   render() {
@@ -223,12 +223,12 @@ export class WallViewMediaDetail extends WallViewDetail {
     const hass = this.hass;
     if (!s || !hass) return nothing;
     const a = s.attributes;
-    const features = this.features();
+    const features = this.#features();
     const local = a.entity_picture_local;
     const picture = typeof local === "string" && local ? local : typeof a.entity_picture === "string" ? a.entity_picture : undefined;
     const duration = Number(a.media_duration);
-    const playing = this.shownPlaying(s.state);
-    const on = this.shownOn(s.state);
+    const playing = this.#shownPlaying(s.state);
+    const on = this.#shownOn(s.state);
     const source = String(a.app_name ?? a.source ?? "");
     const powerable = features & (TURN_ON | TURN_OFF);
     return html`<div class="wv-bg" style="position:absolute;inset:0"></div>
@@ -242,7 +242,7 @@ export class WallViewMediaDetail extends WallViewDetail {
         <button class="s" data-press="next" ?disabled=${!(features & NEXT)} aria-label="next">${icon("next")}</button>
       </div>
       ${features & VOLUME_SET
-        ? html`<div class="vol" @pointerdown=${this.down} @pointermove=${this.move} @pointerup=${this.up} @pointercancel=${this.up}><div class="back" style="width:44px;height:44px;display:grid;place-items:center">${icon("vol")}</div><div class="tr"><i></i><b></b></div><div class="n"></div></div>`
+        ? html`<div class="vol" @pointerdown=${this.#down} @pointermove=${this.#move} @pointerup=${this.up} @pointercancel=${this.up}><div class="back" style="width:44px;height:44px;display:grid;place-items:center">${icon("vol")}</div><div class="tr"><i></i><b></b></div><div class="n"></div></div>`
         : nothing}`;
   }
 }

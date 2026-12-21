@@ -1,0 +1,71 @@
+<svg id="on" xmlns="http://www.w3.org/2000/svg" class="art" aria-hidden="true" viewBox="0 0 218 150" preserveAspectRatio="xMidYMid slice">
+<style>svg#on:not(:target) {filter:saturate(.6) brightness(.65)} svg#on:not(:target) g[opacity]{opacity:0}</style>
+<defs>
+<linearGradient id="roomScene4sky" x2="0" y2="1">
+<stop stop-color="#385c78"/>
+<stop offset="1" stop-color="#ffad7b" />
+</linearGradient>
+<linearGradient id="roomScene4wall" x2="0" y2="1">
+<stop stop-color="#36526e"/>
+<stop offset="1" stop-color="#192e46"/>
+</linearGradient>
+<linearGradient id="roomScene4shade0" x2="0" y2="1">
+<stop stop-color="#ffc16f" stop-opacity=".78"/>
+<stop offset="1" stop-color="#ffc16f"/>
+</linearGradient>
+<linearGradient id="roomScene4beam0" x2="0" y2="1">
+<stop stop-color="#ffc16f"/>
+<stop offset="1" stop-color="#ffc16f" stop-opacity="0"/>
+</linearGradient>
+<radialGradient id="roomScene40">
+<stop stop-color="#ffc16f"/>
+<stop offset="1" stop-color="#ffc16f" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="roomScene4shade1" x2="0" y2="1">
+<stop stop-color="#fff2dd" stop-opacity=".78"/>
+<stop offset="1" stop-color="#fff2dd"/>
+</linearGradient>
+<linearGradient id="roomScene4beam1" x2="0" y2="1">
+<stop stop-color="#fff2dd"/>
+<stop offset="1" stop-color="#fff2dd" stop-opacity="0"/>
+</linearGradient>
+<radialGradient id="roomScene41">
+<stop stop-color="#fff2dd"/>
+<stop offset="1" stop-color="#fff2dd" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<rect x="0" y="0" width="218" height="150" rx="0" fill="url(#roomScene4wall)"/>
+<rect x="0" y="128" width="218" height="25" rx="0" fill="#16283d"/>
+<rect x="0" y="125" width="218" height="3" rx="0" fill="#746078"/>
+<ellipse cx="111" cy="133" rx="91" ry="6" fill="#17152a66"/>
+<circle cx="54" cy="40" r="18" fill="#efd5ae"/>
+<circle cx="61" cy="33" r="16" fill="#36526e"/>
+<path d="M17 130L77 36l59 94Z" fill="#c6948c"/>
+<path d="M77 36l-21 94h44Z" fill="#946975"/>
+<path d="M78 77l-15 53h29Z" fill="#16283d"/>
+<rect x="142" y="95" width="59" height="35" rx="3" fill="#946975"/>
+<circle cx="115" cy="119" r="15" fill="#96b6ad"/>
+<rect x="169" y="56" width="4" height="36" rx="3" fill="#e7c2a8"/>
+<rect x="156" y="91" width="30" height="4" rx="3" fill="#e7c2a8"/>
+<g opacity="0.2222222222222222">
+<path d="M153 56h36l29 74h-94Z" fill="url(#roomScene4beam1)"/>
+</g>
+<g opacity="0.8">
+<circle cx="171" cy="56" r="82" fill="url(#roomScene41)"/>
+</g>
+<path d="M153 56l8-24h20l8 24Z" fill="url(#roomScene4shade1)"/>
+<rect x="154" y="55" width="34" height="3" rx="3" fill="#fff1d2"/>
+<rect x="115" y="0" width="2" height="41" rx="3" fill="#16283d"/>
+<g opacity="0.2361111111111111">
+<path d="M98 41h36l29 74h-94Z" fill="url(#roomScene4beam0)"/>
+</g>
+<g opacity="0.85">
+<circle cx="116" cy="41" r="82" fill="url(#roomScene40)"/>
+</g>
+<path d="M94 41q22 -45 44 0Z" fill="url(#roomScene4shade0)"/>
+<rect x="96" y="41" width="40" height="4" rx="3" fill="#fff1d2"/>
+<path d="M61 60l17 10 16-10M150 103h42M108 107q15 9 14 22" stroke="#fff1db66" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+<circle cx="171" cy="112" r="3" fill="#e7c2a8"/>
+<circle cx="145" cy="53" r="2" fill="#e7c2a8"/>
+<circle cx="189" cy="25" r="1.5" fill="#e7c2a8"/>
+</svg>

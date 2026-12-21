@@ -1,8 +1,11 @@
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::motion::expression::Emotion;
 
 const THINKING_CHIP_AFTER: u64 = 4_000;
 const THINKING_LONG_AFTER: u64 = 15_000;
@@ -133,6 +136,8 @@ pub struct Line {
     pub microphone: Option<Microphone>,
     pub run: u64,
     pub follow_up: bool,
+    pub reply_requested: bool,
+    pub expression: Option<Emotion>,
     pub phase: Phase,
     pub outcome: Option<Outcome>,
     pub badge: Option<u64>,
@@ -140,10 +145,20 @@ pub struct Line {
 
 impl Line {
     fn from_value(value: &Value) -> Line {
+        let enabled = value.get("muted").and_then(Value::as_bool) != Some(true) && value.get("mode").and_then(Value::as_str) != Some("off");
         Line {
+            expression: match value.get("expression").and_then(Value::as_str).filter(|_| enabled) {
+                Some("excited") => Some(Emotion::Excited),
+                Some("laughs") => Some(Emotion::Laughing),
+                Some("sighs") => Some(Emotion::Sighing),
+                Some("curious") => Some(Emotion::Curious),
+                Some("whispers") => Some(Emotion::Hushed),
+                _ => None,
+            },
             microphone: value.get("microphone").and_then(Value::as_str).and_then(Microphone::from_key),
             run: value.get("run").and_then(Value::as_u64).unwrap_or(0),
             follow_up: value.get("follow_up").and_then(Value::as_bool).unwrap_or(false),
+            reply_requested: value.get("reply_requested").and_then(Value::as_bool).unwrap_or(false) && enabled,
             phase: value.get("phase").and_then(Value::as_str).map_or(Phase::Idle, Phase::from_key),
             outcome: value.get("outcome").and_then(Outcome::from_value),
             badge: value.get("badge").and_then(Value::as_u64),
@@ -267,7 +282,7 @@ pub struct Badge {
 pub struct Look {
     pub pose: Pose,
     pub chip: Option<Chip>,
-    pub words: Option<String>,
+    pub words: Option<Arc<str>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -301,8 +316,16 @@ struct Cover {
 
 #[derive(Clone, Debug)]
 struct Words {
-    text: String,
+    text: Arc<str>,
     until: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Playback {
+    pub run: u64,
+    pub held: bool,
+    pub reply_requested: bool,
+    pub expression: Option<Emotion>,
 }
 
 #[derive(Default, Debug)]
@@ -522,7 +545,7 @@ impl Voice {
         if line.run != run || line.microphone == Some(Microphone::Speech) || text.is_empty() {
             return;
         }
-        self.words = Some(Words { text, until: now + WORDS_FOR });
+        self.words = Some(Words { text: text.into(), until: now + WORDS_FOR });
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -553,12 +576,28 @@ impl Voice {
         self.line.map(|line| line.run)
     }
 
+    pub fn playback(&self, now: u64) -> Playback {
+        let Some(line) = self.line else { return Playback::default() };
+        let answering = line.run != 0
+            && self.resolved_run != Some(line.run)
+            && line.phase == Phase::Speaking
+            && line.microphone != Some(Microphone::Speech)
+            && !self.dismissed
+            && !self.cover.is_some_and(|cover| cover.until > now);
+        Playback {
+            run: line.run,
+            held: pose_of(&line).is_none() && self.held(now).is_some(),
+            reply_requested: answering && line.reply_requested,
+            expression: line.expression.filter(|_| answering),
+        }
+    }
+
     pub fn shows(&self, now: u64) -> bool {
         self.showing(now)
     }
 
-    fn visible_words(&self, pose: Pose, now: u64) -> Option<&str> {
-        self.words.as_ref().filter(|words| now < words.until && pose.has_words()).map(|words| words.text.as_str())
+    fn visible_words(&self, pose: Pose, now: u64) -> Option<Arc<str>> {
+        self.words.as_ref().filter(|words| now < words.until && pose.has_words()).map(|words| words.text.clone())
     }
 
     fn thinking_chip(&self, now: u64) -> Option<Chip> {
@@ -578,7 +617,7 @@ impl Voice {
                 (hold.pose, hold.chip)
             }
         };
-        let words = self.visible_words(pose, now).map(str::to_string);
+        let words = self.visible_words(pose, now);
         let chip = if line.microphone == Some(Microphone::Speech) {
             Some(if line.follow_up { Chip::ListeningAgain } else { Chip::Listening })
         } else if let Some(cover) = self.cover.filter(|cover| now < cover.until) {
@@ -644,8 +683,75 @@ mod tests {
         voice.look(now).and_then(|look| look.chip)
     }
 
-    fn words(voice: &Voice, now: u64) -> Option<String> {
+    fn words(voice: &Voice, now: u64) -> Option<Arc<str>> {
         voice.look(now).and_then(|look| look.words)
+    }
+
+    #[test]
+    fn expression_is_scoped_to_the_current_audible_answer() {
+        for (key, emotion) in [
+            ("excited", Some(Emotion::Excited)),
+            ("laughs", Some(Emotion::Laughing)),
+            ("sighs", Some(Emotion::Sighing)),
+            ("curious", Some(Emotion::Curious)),
+            ("whispers", Some(Emotion::Hushed)),
+            ("unknown", None),
+        ] {
+            let mut v = Voice::default();
+            let line = serde_json::json!({"type":"voice","run":4,"phase":"speaking","expression":key});
+            v.apply(Message::parse(&line.to_string()).unwrap(), NOW, true);
+            assert_eq!(v.playback(NOW).expression, emotion);
+            assert_eq!(v.overlay(NOW).listening_run, None);
+            v.apply(Message::Outcome(outcome(4, Finish::Failed, NOW)), NOW, true);
+            assert_eq!(v.playback(NOW).expression, None);
+            for (field, value) in [
+                ("muted", serde_json::json!(true)),
+                ("mode", serde_json::json!("off")),
+                ("phase", serde_json::json!("thinking")),
+                ("run", serde_json::json!(0)),
+            ] {
+                let mut other = Voice::default();
+                let mut event = line.clone();
+                event[field] = value;
+                other.apply(Message::parse(&event.to_string()).unwrap(), NOW, true);
+                assert_eq!(other.playback(NOW).expression, None);
+            }
+        }
+    }
+
+    #[test]
+    fn expecting_a_reply_does_not_grant_microphone_permission_or_survive_an_error() {
+        let message = Message::parse(r#"{"type":"voice","run":3,"reply_requested":true,"phase":"speaking","follow_up":false}"#).unwrap();
+        let mut v = Voice::default();
+        v.apply(message, NOW, true);
+        assert!(v.playback(NOW).reply_requested);
+        assert_eq!(v.overlay(NOW).listening_run, None);
+        assert_eq!(chip(&v, NOW), None);
+        v.apply(Message::Outcome(outcome(3, Finish::Failed, NOW)), NOW, true);
+        assert!(!v.playback(NOW).reply_requested);
+        let mut next = Line { reply_requested: true, ..line(Phase::Speaking, None, 4) };
+        v.apply(Message::Line(next), NOW, true);
+        assert!(v.playback(NOW).reply_requested);
+        next.outcome = Some(outcome(4, Finish::NotUnderstood, NOW));
+        v.apply(Message::Line(next), NOW, true);
+        assert!(!v.playback(NOW).reply_requested);
+        let listening = voice(&[Line { reply_requested: true, ..line(Phase::Listening, SPEECH, 5) }]);
+        assert!(!listening.playback(NOW).reply_requested);
+        assert_eq!(chip(&listening, NOW), Some(Chip::Listening));
+        assert_eq!(listening.overlay(NOW).listening_run, Some(5));
+    }
+
+    #[test]
+    fn older_agents_and_muted_or_off_runs_never_request_a_question_pose() {
+        for text in [
+            r#"{"type":"voice","run":3,"phase":"speaking","follow_up":true}"#,
+            r#"{"type":"voice","run":3,"phase":"speaking","reply_requested":true,"muted":true}"#,
+            r#"{"type":"voice","run":3,"phase":"speaking","reply_requested":true,"mode":"off"}"#,
+        ] {
+            let mut v = Voice::default();
+            v.apply(Message::parse(text).unwrap(), NOW, true);
+            assert!(!v.playback(NOW).reply_requested);
+        }
     }
 
     #[test]

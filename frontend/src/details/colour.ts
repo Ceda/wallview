@@ -82,7 +82,10 @@ export const hasWhiteMode = (hass: HomeAssistant, s: HassEntity): boolean => {
 
 export const showsWhite = (r: Reading): boolean => r.on && !r.effect && (r.mode === "white" || (r.colourMode && r.saturation <= WHITE_MAX));
 
+export const hueColour = (h: number, l: number, pastel = false): string =>
+  pastel ? `hsl(${h} 70% 80%)` : `hsl(${h} 90% ${l}%)`;
+
 export const fieldColour = (field: number, pastel: boolean): string => {
   const [h, l] = HUES[field];
-  return pastel ? `hsl(${h} 70% 80%)` : `hsl(${h} 90% ${l}%)`;
+  return hueColour(h, l, pastel);
 };

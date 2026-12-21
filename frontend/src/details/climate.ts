@@ -43,13 +43,13 @@ export class WallViewClimateDetail extends WallViewDetail {
   ];
 
   protected failureInHeader = false;
-  private target?: number;
-  private unsent = false;
-  private sendTimer = 0;
-  private pendingMode?: string;
-  private showModes = false;
+  #target?: number;
+  #unsent = false;
+  #sendTimer = 0;
+  #pendingMode?: string;
+  #showModes = false;
 
-  private limits(s: HassEntity): { step: number; min: number; max: number } {
+  #limits(s: HassEntity): { step: number; min: number; max: number } {
     const step = Number(s.attributes.target_temp_step ?? 0) || (this.hass?.config?.unit_system?.temperature === "°F" ? 1 : 0.5);
     return { step, min: Number(s.attributes.min_temp ?? 7), max: Number(s.attributes.max_temp ?? 35) };
   }
@@ -58,73 +58,73 @@ export class WallViewClimateDetail extends WallViewDetail {
     const s = this.stateObj;
     const hass = this.hass;
     if (action === "modes-back") {
-      this.showModes = false;
+      this.#showModes = false;
       this.requestUpdate();
       return;
     }
     if (!s || !hass || this.disconnected) return;
     if (action === "minus" || action === "plus") {
-      const current = this.target ?? Number(s.attributes.temperature);
+      const current = this.#target ?? Number(s.attributes.temperature);
       if (!Number.isFinite(current)) return;
-      const { step, min, max } = this.limits(s);
-      this.target = stepTarget(current, step, action === "plus" ? 1 : -1, min, max);
-      this.unsent = true;
-      window.clearTimeout(this.sendTimer);
-      this.sendTimer = window.setTimeout(() => this.sendTarget(), SEND_AFTER_MS);
+      const { step, min, max } = this.#limits(s);
+      this.#target = stepTarget(current, step, action === "plus" ? 1 : -1, min, max);
+      this.#unsent = true;
+      window.clearTimeout(this.#sendTimer);
+      this.#sendTimer = window.setTimeout(() => this.#sendTarget(), SEND_AFTER_MS);
       this.requestUpdate();
       return;
     }
     if (action === "more") {
-      this.showModes = true;
+      this.#showModes = true;
       this.requestUpdate();
       return;
     }
     if (action.startsWith("mode:")) {
       const mode = action.slice(5);
       const id = s.entity_id;
-      this.pendingMode = mode;
-      this.showModes = false;
+      this.#pendingMode = mode;
+      this.#showModes = false;
       this.expect.set("mode", (h) => h.states[id]?.state === mode);
       hass.callService("climate", "set_hvac_mode", { hvac_mode: mode }, { entity_id: id }).catch(this.expect.catcher("mode"));
     }
   }
 
-  private sendTarget(): void {
-    window.clearTimeout(this.sendTimer);
+  #sendTarget(): void {
+    window.clearTimeout(this.#sendTimer);
     const s = this.stateObj;
-    const target = this.target;
-    this.unsent = false;
+    const target = this.#target;
+    this.#unsent = false;
     if (this.dropIfInactive("target")) {
-      this.target = undefined;
+      this.#target = undefined;
       return;
     }
     if (!s || !this.hass || target === undefined) return;
     const id = s.entity_id;
-    const { step } = this.limits(s);
+    const { step } = this.#limits(s);
     this.expect.set("target", (h) => sameTarget(h.states[id]?.attributes.temperature, target, step));
     this.hass.callService("climate", "set_temperature", { temperature: target }, { entity_id: id }).catch(this.expect.catcher("target"));
   }
 
   protected flushPending(): void {
-    if (this.unsent) this.sendTarget();
+    if (this.#unsent) this.#sendTarget();
   }
 
   protected resetState(): void {
     super.resetState();
-    window.clearTimeout(this.sendTimer);
-    this.target = undefined;
-    this.unsent = false;
-    this.pendingMode = undefined;
-    this.showModes = false;
+    window.clearTimeout(this.#sendTimer);
+    this.#target = undefined;
+    this.#unsent = false;
+    this.#pendingMode = undefined;
+    this.#showModes = false;
   }
 
   protected willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
-    if (!this.unsent && !this.expect.has("target")) this.target = undefined;
-    if (!this.expect.has("mode")) this.pendingMode = undefined;
+    if (!this.#unsent && !this.expect.has("target")) this.#target = undefined;
+    if (!this.expect.has("mode")) this.#pendingMode = undefined;
   }
 
-  private modeLabel(hass: HomeAssistant, s: HassEntity, mode: string, short = false): string {
+  #modeLabel(hass: HomeAssistant, s: HassEntity, mode: string, short = false): string {
     if (short && MODE_ORDER.includes(mode)) return t(hass.locale?.language, `mode_${mode}` as StringKey);
     return hass.formatEntityState ? hass.formatEntityState(s, mode) : mode;
   }
@@ -135,14 +135,14 @@ export class WallViewClimateDetail extends WallViewDetail {
     if (!s || !hass) return nothing;
     const lang = hass.locale?.language;
     const modes = orderedModes((s.attributes.hvac_modes as string[] | undefined) ?? []);
-    const current = this.pendingMode ?? s.state;
-    if (this.showModes) {
+    const current = this.#pendingMode ?? s.state;
+    if (this.#showModes) {
       return html`<div class="wv-bg" style="position:absolute;inset:0"></div>
         <div class="bar"><button class="back" data-press="modes-back" data-nav aria-label="back">${icon("back")}</button><div class="t2"><span class="title">${t(lang, "modes")}</span></div></div>
-        <div class="list">${modes.map((m) => html`<div class="row${m === current ? " on" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 20)}<span>${this.modeLabel(hass, s, m)}</span></div>`)}</div>`;
+        <div class="list">${modes.map((m) => html`<div class="row${m === current ? " on" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 20)}<span>${this.#modeLabel(hass, s, m)}</span></div>`)}</div>`;
     }
     const temp = Number(s.attributes.temperature);
-    const shown = this.target ?? temp;
+    const shown = this.#target ?? temp;
     const hasTarget = Number.isFinite(shown);
     const action = s.attributes.hvac_action;
     const actionText = action !== undefined && hass.formatEntityAttributeValue ? hass.formatEntityAttributeValue(s, "hvac_action") : "";
@@ -154,14 +154,14 @@ export class WallViewClimateDetail extends WallViewDetail {
       ${hasTarget
         ? html`<button class="round minus" data-press="minus" ?disabled=${unavailable} aria-label="−">${icon("minus", 26)}</button>
             <button class="round plus" data-press="plus" ?disabled=${unavailable} aria-label="+">${icon("plus", 26)}</button>
-            <div class="target"><div class="label">${t(lang, "target")}</div><div class="num${this.target !== undefined ? " pending" : ""}">${degrees(hass, shown, 1)}</div><div class="action${this.expect.failed ? " warn" : ""}">${this.expect.failed ? html`${icon("alert", 14)}${t(lang, "not_responding")}` : action === "heating" ? html`${icon("flame", 14)}${actionText}` : html`<span style="color:var(--wv-text-2)">${actionText}</span>`}</div></div>`
+            <div class="target"><div class="label">${t(lang, "target")}</div><div class="num${this.#target !== undefined ? " pending" : ""}">${degrees(hass, shown, 1)}</div><div class="action${this.expect.failed ? " warn" : ""}">${this.expect.failed ? html`${icon("alert", 14)}${t(lang, "not_responding")}` : action === "heating" ? html`${icon("flame", 14)}${actionText}` : html`<span style="color:var(--wv-text-2)">${actionText}</span>`}</div></div>`
         : html`<div class="target"><div class="label">${t(lang, "now")}</div><div class="num">${degrees(hass, Number(s.attributes.current_temperature), 1)}</div></div>`}
       <div class="vals">
         ${typeof s.attributes.current_temperature === "number" && hasTarget ? html`<div class="v">${icon("thermo", 18)}<span>${t(lang, "now")} ${degrees(hass, s.attributes.current_temperature, 1)}</span></div>` : nothing}
         ${typeof s.attributes.current_humidity === "number" ? html`<div class="v">${icon("drop", 18)}<span>${numberFormat(lang, { maximumFractionDigits: 0 }).format(s.attributes.current_humidity)}\u00a0%</span></div>` : nothing}
       </div>
       ${modes.length
-        ? html`<div class="modes">${visible.map((m) => html`<div class="mode${m === current ? " on" : ""}${m === this.pendingMode ? " pending" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 18)}<span>${this.modeLabel(hass, s, m, true)}</span></div>`)}${modes.length > 4 ? html`<div class="mode" data-press="more">${icon("more", 18)}<span>${t(lang, "more")}</span></div>` : nothing}</div>`
+        ? html`<div class="modes">${visible.map((m) => html`<div class="mode${m === current ? " on" : ""}${m === this.#pendingMode ? " pending" : ""}" data-press=${`mode:${m}`}>${icon(MODE_ICONS[m] ?? "auto", 18)}<span>${this.#modeLabel(hass, s, m, true)}</span></div>`)}${modes.length > 4 ? html`<div class="mode" data-press="more">${icon("more", 18)}<span>${t(lang, "more")}</span></div>` : nothing}</div>`
         : nothing}`;
   }
 }
