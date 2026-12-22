@@ -501,9 +501,12 @@ async def lost_reply_trial(panel, check):
               and "wallview-ab" not in read(CALLS))
     check("refused requests leave the pending trial alone", fields(PENDING).get("id") == identifier
           and restarts() == 0 and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
+    before = pending_refusals()
     panel.client.button_command(restart)
     check("the agent that lost the reply accepts the restart that starts the trial", await panel.wait(lambda: restarts() == 1, 4)
-          and ui_state().get("operation_refusal") is None and fields(PENDING).get("id") == identifier)
+          and pending_refusals() == before)
+    check("the accepted restart keeps the pending id", fields(PENDING).get("id") == identifier)
+    check("the accepted restart clears the refusal on the UI socket", await panel.wait(lambda: ui_state().get("operation_refusal") is None, 4))
     await panel.stop()
     set_running("2026.12.1")
     set_status(booted="B", b=("trial", "none", "2026.12.1"))
