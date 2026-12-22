@@ -108,7 +108,7 @@ P
 	stub limactl <<-'X'
 		#!/bin/sh
 		[ ! -e "$P/probe" ] || exec cp "$P/probe" "$8"
-		echo called >> "$T/limactl-called"
+		echo "${10}" >> "$T/limactl-called"
 		exit 1
 	X
 	stub pidof <<-'X'

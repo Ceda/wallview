@@ -5,6 +5,7 @@ REPO=$(cd "$HERE/../.." && pwd)
 DIR=${WALLVIEW_TOUCHFW_DIR:-$REPO/local/touchfw}
 RUNNER=$HERE/cstfw-run.sh
 WRITER=$DIR/cstfw
+CC=${WALLVIEW_TOUCHFW_CC:-build/br/host/bin/aarch64-none-linux-gnu-gcc}
 PIN_FILE=${WALLVIEW_TOUCHFW_PIN:-$HERE/cstfw.sha256}
 VENDOR_SHA=0496946b4abe9cf9ad1760011570614d2612c88614cd72fdc75b92b5ac4cbbf1
 SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
@@ -51,8 +52,8 @@ manifest_path() {
 build() {
 	mkdir -p "$DIR"
 	rm -f "$WRITER.new"
-	limactl shell wallview -- bash -c '~/build/br/host/bin/aarch64-none-linux-gnu-gcc -O2 -Wall -Wextra -Werror -o "$1" "$2"' \
-		_ "$WRITER.new" "$HERE/cstfw.c"
+	limactl shell wallview -- bash -c '"$HOME/$3" -O2 -Wall -Wextra -Werror -o "$1" "$2"' \
+		_ "$WRITER.new" "$HERE/cstfw.c" "$CC"
 	[ -s "$WRITER.new" ] || fail "cstfw was not built" 1
 	mv "$WRITER.new" "$WRITER"
 	echo "built $WRITER"
