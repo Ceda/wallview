@@ -103,8 +103,8 @@ if ! "$SERVICE/build/rauc" --version 2>/dev/null | grep -qx "rauc $RAUC_VERSION"
 fi
 CARGO=${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$CACHE/agent-target}
+"$CARGO" clean -q -p wallview-agent --manifest-path "$WALLVIEW/agent/Cargo.toml"
 "$CARGO" build -q -j "$JOBS" --manifest-path "$WALLVIEW/agent/Cargo.toml"
-AGENT=$CARGO_TARGET_DIR/debug/wallview-agent
 mkdir "$work/bin" "$work/busybox" "$work/slots" "$work/data" "$work/www" "$work/www/channels" "$work/lib-upper" "$work/lib-upper/wallview" "$work/lib-work"
 cc -O2 -s -static -Wall -Wextra -Werror -o "$work/wallview-state" "$WALLVIEW/initramfs/state/wallview-state.c"
 cat > "$work/unreadable-copy.c" <<EOF
@@ -125,7 +125,9 @@ ssize_t __wrap_pread(int fd, void *buffer, size_t count, off_t offset)
 EOF
 cc -O2 -static -Wall -Wextra -Werror -Wl,--wrap=pread -o "$work/wallview-state-unreadable" "$work/unreadable-copy.c"
 ln -s "$SERVICE/build/rauc" "$work/rauc"
-ln -s "$AGENT" "$work/bin/wallview-agent"
+cp "$CARGO_TARGET_DIR/debug/wallview-agent" "$work/bin/wallview-agent"
+agent_source=$(cd "$WALLVIEW/agent" && pwd -P)
+grep -qazxF -- "$agent_source" "$work/bin/wallview-agent" || { echo "the built agent was not compiled from $agent_source" >&2; exit 1; }
 cat > "$work/bin/wallview-state" <<EOF
 #!$BUSYBOX sh
 echo "\$*" >> "$work/calls"
@@ -145,9 +147,10 @@ printf '#!%s sh\necho reboot >> "%s/calls"\n: > "%s/reboot-requested"\n' "$BUSYB
 for handler in wallview-ab rauc-pre-install; do
 	printf '#!%s sh\nexec "%s" sh "%s" "$@"\n' "$BUSYBOX" "$BUSYBOX" "$OVERLAY/usr/lib/wallview/$handler" > "$work/lib-upper/wallview/$handler"
 done
+sed -i '1a sleep 1' "$work/lib-upper/wallview/rauc-pre-install"
 chmod 0755 "$work/bin/wallview-state" "$work/bin/wallview-boot" "$work/bin/wallview-log" "$work/bin/reboot" "$work/lib-upper/wallview/"*
 "$BUSYBOX" --install -s "$work/busybox"
-echo "rauc $("$work/rauc" --version), agent, wallview-state ready"
+echo "rauc $("$work/rauc" --version), agent from $agent_source, wallview-state ready"
 
 echo "== keys, images and bundles"
 mkdir "$work/keys"
