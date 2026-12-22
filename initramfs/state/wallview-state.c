@@ -162,6 +162,7 @@ struct options {
 	int admin;
 	int manual;
 	int manual_good;
+	int unreadable_copy;
 	int count;
 	char **arguments;
 };
@@ -238,7 +239,7 @@ __attribute__((noreturn)) static void usage(void)
 	      "  set-primary <A|B> [--manual-good] [--admin]\n"
 	      "  reconcile | mark-good [--manual] | userspace-up | repair-record [<version>]\n"
 	      "  manual-good on|off\n"
-	      "  golden-decide | golden-repair\n"
+	      "  golden-decide [--unreadable-copy] | golden-repair [--unreadable-copy]\n"
 	      "  write-golden <image file> <image sha256>\n"
 	      "admin commands, with --admin:\n"
 	      "  init | expect --admin <A|B> <version> <image length> <image sha256> | tries <n>\n"
@@ -2025,15 +2026,21 @@ static int command_reconcile(void)
 	return 0;
 }
 
-static int survivor_confirms_booted(struct state *state)
+static int survivor_confirms(struct state *state, int slot)
 {
 	int primary = record_primary(state);
 
-	if (primary == booted_slot)
+	if (primary == slot)
 		return !(state->record[REC_FLAGS] & FLAG_COPY_PENDING);
-	if (primary == NO_SLOT || boot_copy_slot() != booted_slot)
+	if (primary == NO_SLOT)
 		return 0;
 	return slot_field(state, primary)[SLOT_STATUS] != STATUS_GOOD || (state->record[REC_FLAGS] & FLAG_RETRY);
+}
+
+static int survivor_confirms_booted(struct state *state)
+{
+	return survivor_confirms(state, booted_slot) &&
+	       (record_primary(state) == booted_slot || boot_copy_slot() == booted_slot);
 }
 
 static int command_userspace_up(void)
@@ -2433,6 +2440,7 @@ struct golden_plan {
 	int origin;
 	int source;
 	int switched;
+	int keep_record;
 	const char *boot_copy_problem;
 	const char *rejected[SLOTS];
 	char message[512];
@@ -2531,10 +2539,47 @@ static void choose_source(struct state *state, struct golden_plan *plan, const i
 	for (int slot = 0; slot < SLOTS; slot++)
 		describe_slot(state, plan, slot, slots[slot], sizeof(slots[slot]));
 	plan->action = GOLDEN_RESCUE;
-	snprintf(plan->message, sizeof(plan->message), "no slot can be started: %s, %s", slots[SLOT_A], slots[SLOT_B]);
+	snprintf(plan->message, sizeof(plan->message), "%s: %s, %s",
+		 plan->keep_record ? "one record copy cannot be read and no slot is started" : "no slot can be started",
+		 slots[SLOT_A], slots[SLOT_B]);
 }
 
-static void golden_decide(struct state *state, int tries, struct golden_plan *plan)
+static int survivor_choice(struct state *state, int primary, int named)
+{
+	int other = primary == SLOT_A ? SLOT_B : SLOT_A;
+	int primary_good, other_good;
+
+	if (primary == NO_SLOT)
+		return NO_SLOT;
+	primary_good = slot_field(state, primary)[SLOT_STATUS] == STATUS_GOOD;
+	other_good = slot_field(state, other)[SLOT_STATUS] == STATUS_GOOD;
+	if (primary_good && other_good && (state->record[REC_FLAGS] & FLAG_RETRY) && named != primary)
+		return other;
+	if (primary_good)
+		return primary;
+	return other_good ? other : NO_SLOT;
+}
+
+static void decide_by_survivor(struct state *state, struct golden_plan *plan)
+{
+	int choice = survivor_choice(state, record_primary(state), plan->boot_copy);
+	struct boot_image copy;
+
+	plan->origin = record_primary(state);
+	if (choice != NO_SLOT && !survivor_confirms(state, choice)) {
+		plan->rejected[choice] = "a pending copy keeps it from confirming its start";
+		choice = NO_SLOT;
+	}
+	choose_source(state, plan, &choice, choice != NO_SLOT);
+	if (plan->action != GOLDEN_COPY || plan->boot_copy != plan->source)
+		return;
+	plan->boot_copy_problem = load_boot_image(CACHE, &copy);
+	free(copy.data);
+	if (!plan->boot_copy_problem)
+		plan->action = GOLDEN_RETRY;
+}
+
+static void golden_decide(struct state *state, int tries, int unreadable_copy, struct golden_plan *plan)
 {
 	int candidates[SLOTS], count = 0, has_magic, primary, named;
 	uint8_t *flags = &state->record[REC_FLAGS];
@@ -2545,13 +2590,19 @@ static void golden_decide(struct state *state, int tries, struct golden_plan *pl
 		plan->decision = "rescue-hold";
 		return;
 	}
-	if (state->read_errors[0] || state->read_errors[1]) {
-		plan->decision = "read-error";
-		return;
-	}
 	if (state->unknown_format[0] || state->unknown_format[1]) {
 		plan->decision = "unknown-format";
 		return;
+	}
+	if (unreadable_copies(state)) {
+		plan->decision = "read-error";
+		plan->keep_record = 1;
+		if (!unreadable_copy)
+			return;
+		if (state->winner < 0) {
+			snprintf(plan->message, sizeof(plan->message), "no valid state record can be read");
+			return;
+		}
 	}
 	if (state->winner < 0) {
 		plan->decision = "no-record";
@@ -2568,6 +2619,10 @@ static void golden_decide(struct state *state, int tries, struct golden_plan *pl
 		plan->action = GOLDEN_RESCUE;
 		snprintf(plan->message, sizeof(plan->message), "%u repairs of the boot copy did not get a slot started",
 			 state->record[REC_REPAIR]);
+		return;
+	}
+	if (plan->keep_record) {
+		decide_by_survivor(state, plan);
 		return;
 	}
 	primary = record_primary(state);
@@ -2640,10 +2695,31 @@ static void print_plan(const struct golden_plan *plan)
 	fflush(stdout);
 }
 
+static void write_plan_image(struct golden_plan *plan)
+{
+	patch_cmdline(plan->image.data, plan->source, plan->cmdline_length);
+	write_boot_image(CACHE, &plan->image, 0);
+}
+
+static void return_by_survivor(struct golden_plan *plan)
+{
+	if (plan->action != GOLDEN_COPY && plan->action != GOLDEN_RETRY)
+		return;
+	block_signals();
+	if (plan->action == GOLDEN_COPY)
+		write_plan_image(plan);
+	write_tries(0);
+	unblock_signals();
+}
+
 static void golden_execute(struct state *state, struct golden_plan *plan)
 {
 	uint8_t *flags = &state->record[REC_FLAGS];
 
+	if (plan->keep_record) {
+		return_by_survivor(plan);
+		return;
+	}
 	if (plan->action == GOLDEN_RESCUE_ONLY)
 		return;
 	if (plan->action == GOLDEN_RESCUE) {
@@ -2662,8 +2738,7 @@ static void golden_execute(struct state *state, struct golden_plan *plan)
 			*flags |= FLAG_SWITCHED_BY_GOLDEN;
 		set_primary_field(state, plan->source);
 		store_record(state);
-		patch_cmdline(plan->image.data, plan->source, plan->cmdline_length);
-		write_boot_image(CACHE, &plan->image, 0);
+		write_plan_image(plan);
 		write_tries(0);
 	}
 	unblock_signals();
@@ -2680,7 +2755,7 @@ static int command_golden(struct options *options, int repair)
 	if (repair && (!golden_argument || slot_argument))
 		fail("golden-repair runs only in golden: %s and no %s on the kernel command line", GOLDEN_ARGUMENT, SLOT_ARGUMENT);
 	load_state(&state);
-	golden_decide(&state, read_tries(), &plan);
+	golden_decide(&state, read_tries(), options->unreadable_copy, &plan);
 	print_plan(&plan);
 	if (repair)
 		golden_execute(&state, &plan);
@@ -3236,6 +3311,8 @@ int main(int argc, char **argv)
 			options.manual = 1;
 		else if (!strcmp(argv[i], "--manual-good"))
 			options.manual_good = 1;
+		else if (!strcmp(argv[i], "--unreadable-copy"))
+			options.unreadable_copy = 1;
 		else if (!strncmp(argv[i], "--", 2))
 			usage();
 		else
@@ -3247,6 +3324,8 @@ int main(int argc, char **argv)
 	command = positional[0];
 
 	if (options.manual_good && strcmp(command, "set-primary"))
+		usage();
+	if (options.unreadable_copy && strcmp(command, "golden-decide") && strcmp(command, "golden-repair"))
 		usage();
 	if (options.manual && strcmp(command, "mark-good") && strcmp(command, "set-state"))
 		usage();
