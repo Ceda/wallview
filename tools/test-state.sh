@@ -152,7 +152,7 @@ int main(int argc, char **argv)
 	if (argc == 4 && !strcmp(argv[1], "hooks")) {
 		partitions[METADATA].disk_number = makedev((unsigned int)strtoul(argv[2], NULL, 10), (unsigned int)strtoul(argv[3], NULL, 10));
 		load_test_hooks();
-		printf("%ld %ld\n", cut_after_write, corrupt_readback_of_write);
+		printf("%ld %ld %ld\n", cut_after_write, corrupt_readback_of_write, drop_write);
 		return 0;
 	}
 	if (argc == 2 && !strcmp(argv[1], "backup-writable")) {
@@ -507,11 +507,11 @@ check "an output error is not a success (exit $status)" [ "$status" = 1 ]
 
 section "test hooks and opened devices"
 check "test hooks are active on a loop disk (7:0)" \
-	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 "$work/unit" hooks 7 0)" = "3 4" ]
+	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 WALLVIEW_STATE_TEST_DROP_WRITE=5 "$work/unit" hooks 7 0)" = "3 4 5" ]
 check "test hooks are inert on an eMMC disk (179:0)" \
-	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 "$work/unit" hooks 179 0)" = "0 0" ]
+	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 WALLVIEW_STATE_TEST_DROP_WRITE=5 "$work/unit" hooks 179 0)" = "0 0 0" ]
 check "test hooks are inert on a virtio disk (253:0)" \
-	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 "$work/unit" hooks 253 0)" = "0 0" ]
+	[ "$(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=3 WALLVIEW_STATE_TEST_CORRUPT_READBACK=4 WALLVIEW_STATE_TEST_DROP_WRITE=5 "$work/unit" hooks 253 0)" = "0 0 0" ]
 check "backup is writable only inside write-golden, and only 0-64 MiB" [ "$("$work/unit" backup-writable)" = "0 1 0" ]
 check "an opened partition with the right device and size is accepted" [ "$(sudo "$work/unit" open "${disk}p12" "${disk}p12" 2>&1)" = opened ]
 head -c "$MIB" /dev/zero > "$work/small.img"
@@ -1547,6 +1547,13 @@ run 0 "no record: clear" --admin clear
 refuse_golden "no valid record" "no valid state record" "$work/a.img" "$A_SHA"
 restore write-golden-base
 check "backup still holds today's golden" [ "$(golden_outcome) $(golden_references)" = "old old" ]
+
+before=$(fingerprint)
+fault_env=(WALLVIEW_STATE_TEST_DROP_WRITE=1)
+run_says 3 "a silently dropped invalidation stops write-golden" "read back of backup at offset 0 length 512 differs" write-golden "$work/a.img" "$A_SHA"
+fault_env=()
+check "no body or record write follows a lost invalidation" [ "$(fingerprint)" = "$before" ]
+check "the old golden and references still agree" [ "$(golden_outcome) $(golden_references)" = "old old" ]
 
 run_says 0 "write-golden writes A's boot image into backup" "golden written" write-golden "$work/a.img" "$A_SHA"
 expect_values "golden references are A's boot image, the rest unchanged" golden_length="$A_LENGTH" golden_sha256="$A_SHA" \

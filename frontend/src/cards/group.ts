@@ -2,13 +2,17 @@ import { html, nothing } from "lit";
 import { domainOf, type HomeAssistant } from "../hass";
 import { t, type StringKey } from "../i18n";
 import { icon } from "../icons";
+import { inScope } from "../scope";
+import { visible } from "../visibility";
 import { isStrip } from "../names";
 import type { CardConfig } from "../strategy";
 import { tileStyles, tokens } from "../tokens";
 import { WallViewCard } from "./base";
+import { tileKind } from "./tile";
 
 export interface GroupConfig extends CardConfig {
   entities: string[];
+  room?: string;
   kind?: "other_lights" | "blinds";
   name?: string;
 }
@@ -16,10 +20,32 @@ export interface GroupConfig extends CardConfig {
 const LIT = (state: string | undefined): boolean => state === "on";
 const OPEN = (state: string | undefined): boolean => state === "open" || state === "opening" || state === "closing";
 
+const groupDomain = (entities: string[]) => {
+  const domain = domainOf(entities[0] ?? "");
+  return entities.every(id => domainOf(id) === domain) ? domain : undefined;
+};
+
+const coverFeatures = { open: 1, close: 2, stop: 8 };
+
+const blindFeatures = (hass: HomeAssistant, id: string): number => {
+  const s = hass.states[id];
+  const features = s.attributes.supported_features;
+  return tileKind(s) === "blinds" && s.attributes.entity_id == null && hass.entities[id]?.platform !== "group"
+    && (OPEN(s.state) || s.state === "closed") && typeof features === "number" && Number.isInteger(features)
+    && features > 0 ? features : 0;
+};
+
+const coverTargets = (hass: HomeAssistant, ids: string[], action: keyof typeof coverFeatures) =>
+  ids.filter(id => blindFeatures(hass, id) & coverFeatures[action]);
+
 export const groupTargets = (hass: HomeAssistant, entities: string[]): { service: "turn_on" | "turn_off"; targets: string[] } => {
-  const present = entities.filter((id) => hass.states[id] && hass.states[id].state !== "unavailable");
+  const domain = groupDomain(entities);
+  const present = [...new Set(entities)].filter(id => {
+    const s = hass.states[id];
+    return domain && s?.entity_id === id && tileKind(s) === "toggle" && (s.state === "on" || s.state === "off");
+  });
   if (present.some((id) => LIT(hass.states[id].state))) return { service: "turn_off", targets: present.filter((id) => LIT(hass.states[id].state)) };
-  const main = present.filter((id) => !isStrip(hass, id));
+  const main = present.filter((id) => domain !== "light" || !isStrip(hass, id));
   return { service: "turn_on", targets: main.length ? main : present };
 };
 
@@ -57,17 +83,38 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
     if (!Array.isArray(config.entities) || !config.entities.length) throw new Error("entities are required");
   }
 
-  private get blinds(): boolean {
-    return domainOf(this.config.entities[0]) === "cover";
+  get #blinds(): boolean {
+    return groupDomain(this.config.entities) === "cover";
+  }
+
+  #members(hass: HomeAssistant) {
+    const { entities, room } = this.config;
+    return [...new Set(entities)].filter(id => hass.states[id]?.entity_id === id && (room == null || inScope(hass, id, room)));
+  }
+
+  get #source() {
+    const hass = this.latest ?? this.hass;
+    if (!hass?.connected || this.showsOffline || (this.config.visibility && !visible(hass, this.config.visibility))) return;
+    return hass;
+  }
+
+  pressKey() {
+    const hass = this.#source;
+    if (!hass) return false;
+    return JSON.stringify([this.config.entities, this.config.room, this.#members(hass).map(id => {
+      const s = hass.states[id];
+      return [id, s.state, domainOf(id) === "light" ? isStrip(hass, id) : blindFeatures(hass, id)];
+    })]);
   }
 
   protected onTap(target: HTMLElement): void {
-    const hass = this.hass;
-    if (!hass) return;
+    const hass = this.#source;
+    if (!hass || target.hasAttribute("disabled")) return;
     const action = target.dataset.press;
-    const ids = this.config.entities.filter((id) => hass.states[id] && hass.states[id].state !== "unavailable");
-    if (this.blinds) {
+    const members = this.#members(hass);
+    if (this.#blinds) {
       if (action === "open" || action === "close" || action === "stop") {
+        const ids = coverTargets(hass, members, action);
         if (!ids.length) return;
         const service = action === "stop" ? "stop_cover" : `${action}_cover`;
         const shown = action === "stop" ? "idle" : action === "open" ? "opening" : "closing";
@@ -77,22 +124,27 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
       return this.openDetails();
     }
     if (action === "more") return this.openDetails();
-    const { service, targets } = groupTargets(hass, this.config.entities);
-    if (!targets.length) return;
+    if (action !== "body") return;
+    const domain = groupDomain(this.config.entities);
+    if (!domain) return this.openDetails();
+    const { service, targets } = groupTargets(hass, members);
+    if (!targets.length) return this.openDetails();
     const wantOn = service === "turn_on";
-    const shown = ids.filter((id) => LIT(hass.states[id].state)).length + (wantOn ? targets.length : -targets.length);
-    this.command((h) => targets.every((id) => LIT(h.states[id]?.state) === wantOn), () => hass.callService(domainOf(targets[0]), service, {}, { entity_id: targets }), shown);
+    const shown = members.filter((id) => LIT(hass.states[id].state)).length + (wantOn ? targets.length : -targets.length);
+    this.command((h) => targets.every((id) => LIT(h.states[id]?.state) === wantOn), () => hass.callService(domain, service, {}, { entity_id: targets }), shown);
   }
 
-  private blindsTile(hass: HomeAssistant, name: string) {
+  #blindsTile(hass: HomeAssistant, name: string) {
     const lang = hass.locale?.language;
-    const states = this.config.entities.map((id) => hass.states[id]?.state).filter((s): s is string => !!s);
-    const inactive = this.showsOffline || !states.some((s) => s !== "unavailable");
-    const open = states.filter(OPEN).length;
+    const members = this.#members(hass);
+    const moving = (state: string) => members.some(id => hass.states[id].state === state && blindFeatures(hass, id));
+    const disabled = (direction: "open" | "close", moving: boolean) =>
+      this.showsOffline || !this.stopArmed(direction, moving) || !coverTargets(hass, members, moving ? "stop" : direction).length;
+    const open = members.filter(id => OPEN(hass.states[id].state)).length;
     const shown = typeof this.pending?.shown === "string" ? this.pending.shown : undefined;
-    const opening = shown ? shown === "opening" : states.includes("opening");
-    const closing = shown ? shown === "closing" : states.includes("closing");
-    const text = closing ? t(lang, "closing") : opening ? t(lang, "opening") : `${t(lang, open ? "open_count" : "closed_all")}${open ? ` ${open} / ${states.length}` : ""}`;
+    const opening = shown ? shown === "opening" : moving("opening");
+    const closing = shown ? shown === "closing" : moving("closing");
+    const text = closing ? t(lang, "closing") : opening ? t(lang, "opening") : `${t(lang, open ? "open_count" : "closed_all")}${open ? ` ${open} / ${members.length}` : ""}`;
     const line = this.failed
       ? html`<div class="l2 warn">${icon("alert", 16)}${t(lang, "not_responding")}</div>`
       : html`<div class="l2${this.pending ? " pending" : ""}">${text}</div>`;
@@ -100,8 +152,8 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
       <div class="hd">${icon("blinds", 18)}<div class="name">${name}</div></div>
       ${line}
       <div class="btns">
-        <button data-press=${opening ? "stop" : "open"} class=${opening ? "stop" : ""} ?disabled=${inactive || !this.stopArmed("open", opening)} aria-label="open">${icon(opening ? "stopf" : "up", opening ? 18 : 22)}</button>
-        <button data-press=${closing ? "stop" : "close"} class=${closing ? "stop" : ""} ?disabled=${inactive || !this.stopArmed("close", closing)} aria-label="close">${icon(closing ? "stopf" : "down", closing ? 18 : 22)}</button>
+        <button data-press=${opening ? "stop" : "open"} class=${opening ? "stop" : ""} ?disabled=${disabled("open", opening)} aria-label="open">${icon(opening ? "stopf" : "up", opening ? 18 : 22)}</button>
+        <button data-press=${closing ? "stop" : "close"} class=${closing ? "stop" : ""} ?disabled=${disabled("close", closing)} aria-label="close">${icon(closing ? "stopf" : "down", closing ? 18 : 22)}</button>
       </div>
     </div>`;
   }
@@ -114,11 +166,11 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
     const hass = this.hass;
     if (!hass || !this.config) return nothing;
     const lang = hass.locale?.language;
-    const name = this.config.name ?? t(lang, (this.config.kind ?? (this.blinds ? "blinds" : "other_lights")) as StringKey);
-    if (this.blinds && !this.compact) return this.blindsTile(hass, name);
-    const members = this.config.entities.filter((id) => hass.states[id]);
+    const name = this.config.name ?? t(lang, (this.config.kind ?? (this.#blinds ? "blinds" : "other_lights")) as StringKey);
+    if (this.#blinds && !this.compact) return this.#blindsTile(hass, name);
+    const members = this.#members(hass);
     const on = typeof this.pending?.shown === "number" ? this.pending.shown : members.filter((id) => LIT(hass.states[id].state)).length;
-    const tone = on > 0 ? (this.blinds ? "blue" : "warm") : "";
+    const tone = on > 0 ? (this.#blinds ? "blue" : "warm") : "";
     const pending = this.pending ? " pending" : "";
     const value = this.failed
       ? html`<div class="val warn">${icon("alert", 18)}${t(lang, "not_responding")}</div>`
@@ -127,7 +179,7 @@ export class WallViewGroup extends WallViewCard<GroupConfig, number | string> {
         : html`<div class="val txt${pending}">${t(lang, "off")}</div>`;
     if (this.compact) {
       return html`<div class="tile compact ${tone}" data-press=${this.disconnected ? nothing : "body"} data-long>
-        <div class="ico">${icon(this.blinds ? "blinds" : "bulbs", 18)}</div><div class="txt"><div class="name">${name}</div>${value}</div>
+        <div class="ico">${icon(this.#blinds ? "blinds" : "bulbs", 18)}</div><div class="txt"><div class="name">${name}</div>${value}</div>
       </div>`;
     }
     return html`<div class="tile ${tone}" data-press=${this.disconnected ? nothing : "body"} data-long>

@@ -8,6 +8,7 @@ export interface HomeOptions {
   temperature?: string;
   humidity?: string;
   scenes?: string[];
+  activities?: Record<string, unknown>[];
   mode?: string;
 }
 
@@ -89,7 +90,7 @@ const shown = (hass: HomeAssistant, entityId: string): boolean => {
 };
 
 const allowed = (domain: string, config: StrategyConfig): boolean => {
-  if (domain === "lock") return !!config.allow_locks;
+  if (domain === "lock") return config.allow_locks === true;
   if (NEEDS_MORE_INFO.has(domain)) return !!config.allow_more_info;
   return ORDER.includes(domain);
 };
@@ -119,12 +120,15 @@ const bucketize = (hass: HomeAssistant, config: StrategyConfig): Map<string, Are
   return buckets;
 };
 
-const tile = (thing: Thing): CardConfig => ({ type: TILE, entity: thing.entity });
-
 const isDoorCover = (hass: HomeAssistant, thing: Thing): boolean =>
   thing.domain === "cover" && DOOR_COVERS.has(String(hass.states[thing.entity]?.attributes.device_class ?? ""));
 
-const fit = (hass: HomeAssistant, all: Thing[], perPage: number): CardConfig[] => {
+const fit = (hass: HomeAssistant, room: string, all: Thing[], perPage: number, held?: string[]): CardConfig[] => {
+  const tile = ({ entity, domain }: Thing): CardConfig => {
+    const card: CardConfig = { type: TILE, entity };
+    if ((domain === "scene" || domain === "script") && held?.includes(entity)) card.hold = true;
+    return card;
+  };
   if (all.length <= perPage) return all.map(tile);
   const first = all.find((thing) => thing.domain === "light" && !isStrip(hass, thing.entity));
   const things = first ? [first, ...all.filter((thing) => thing !== first)] : all;
@@ -146,11 +150,11 @@ const fit = (hass: HomeAssistant, all: Thing[], perPage: number): CardConfig[] =
   }
   for (const thing of things) {
     if (lightsGrouped && others.includes(thing)) {
-      if (thing === others[0]) cards.push({ type: GROUP, kind: "other_lights", entities: others.map((o) => o.entity) });
+      if (thing === others[0]) cards.push({ type: GROUP, room, kind: "other_lights", entities: others.map((o) => o.entity) });
       continue;
     }
     if (blindsGrouped && blinds.includes(thing)) {
-      if (thing === blinds[0]) cards.push({ type: GROUP, kind: "blinds", entities: blinds.map((b) => b.entity) });
+      if (thing === blinds[0]) cards.push({ type: GROUP, room, kind: "blinds", entities: blinds.map((b) => b.entity) });
       continue;
     }
     cards.push(tile(thing));
@@ -174,10 +178,12 @@ const homeCard = (hass: HomeAssistant, config: StrategyConfig, panelBucket: Area
   const temperature = home.temperature ?? panelBucket?.temperature;
   const humidity = home.humidity ?? panelBucket?.humidity;
   const scenes = home.scenes ?? Object.keys(hass.states).filter((id) => domainOf(id) === "scene" && shown(hass, id) && !entityArea(hass, id)).slice(0, 4);
-  const card: CardConfig = { type: HOME, scenes };
+  const card: CardConfig = { type: HOME, generated: true, scenes };
   if (weather) card.weather = weather;
   if (temperature) card.temperature = temperature;
   if (humidity) card.humidity = humidity;
+  if (home.activities) card.activities = home.activities;
+  if (config.hidden_areas) card.hiddenAreas = config.hidden_areas;
   if (home.mode) card.mode = home.mode;
   if (config.hold_scenes?.length) card.hold_scenes = config.hold_scenes;
   return card;
@@ -191,7 +197,7 @@ export const generateDashboard = (config: StrategyConfig, hass: HomeAssistant): 
   for (const areaId of orderedAreas(hass, config, panelArea)) {
     const bucket = buckets.get(areaId);
     if (!bucket?.things.length) continue;
-    const cards = fit(hass, bucket.things, perPage);
+    const cards = fit(hass, areaId, bucket.things, perPage, config.hold_scenes);
     const { temperature, humidity } = bucket;
     const base = areaId === "home" ? "area-home" : areaId;
     for (let page = 0; page * perPage < cards.length; page++) {
