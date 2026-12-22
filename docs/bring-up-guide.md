@@ -131,11 +131,11 @@ The host key is generated at every boot, hence the options.
 From now on the panel stays on the charger. A new kernel, DTB or initramfs is started without the bootloader and without writing anything:
 
 ```
-limactl shell wallview -- bash ~/WallView/tools/build-recovery.sh
-OUT=~/WallView/out ~/WallView/tools/kexec-panel.sh <panel-ip>
+limactl shell wallview -- bash ~/WallView/tools/build-recovery.sh &&
+	OUT=~/WallView/out ~/WallView/tools/kexec-panel.sh <panel-ip>
 ```
 
-`kexec-panel.sh` uploads `Image`, `initramfs.cpio.gz` and the DTB from the directory `OUT` into the panel's RAM and runs `kexec`. It takes the command line from `recovery-wallview.img` in the same directory. `OUT` has no default: without it the script stops before it contacts the panel, so an old build left in `out/` is never started by mistake. The new kernel is back on Wi-Fi after about 15 seconds. Wait for it by watching `/proc/sys/kernel/random/boot_id` change.
+`kexec-panel.sh` uploads `Image`, `initramfs.cpio.gz` and the DTB from the directory `OUT` into the panel's RAM and runs `kexec`. It takes the command line from `recovery-wallview.img` in the same directory. `OUT` has no default: without it the script stops before it contacts the panel, so it never picks an old build from `out/` on its own. The new kernel is back on Wi-Fi after about 15 seconds. Wait for it by watching `/proc/sys/kernel/random/boot_id` change.
 
 How the DTB is passed:
 
