@@ -30,6 +30,7 @@
 #define RECORD_SIZE 512
 #define RECORD_COPIES 2
 #define RECORD_READ_ATTEMPTS 3
+#define RECORD_RETRY_LIMIT_MS 1000
 #define RECORD_REREADS 4
 #define RECORD_REREAD_PAUSE_MS 500
 #define RECORD_REREAD_LIMIT_MS 2000
@@ -1091,6 +1092,14 @@ static int newer_sequence(uint32_t candidate, uint32_t current)
 	return (int32_t)(candidate - current) > 0;
 }
 
+static int64_t monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 static int read_state(int fd, struct state *state)
 {
 	static uint8_t buffer[RECORD_SIZE] __attribute__((aligned(ALIGNMENT)));
@@ -1098,7 +1107,11 @@ static int read_state(int fd, struct state *state)
 
 	state->winner = -1;
 	for (int copy = 0; copy < RECORD_COPIES; copy++) {
+		int64_t started = monotonic_ms();
+
 		for (int attempt = 0; attempt < RECORD_READ_ATTEMPTS; attempt++) {
+			if (attempt && monotonic_ms() - started >= RECORD_RETRY_LIMIT_MS)
+				break;
 			if (!read_at(fd, METADATA, (uint64_t)copy * RECORD_COPY_DISTANCE, buffer, RECORD_SIZE)) {
 				state->read_errors[copy] = 0;
 				readable++;
@@ -1153,14 +1166,6 @@ static int unreadable_copies(const struct state *state)
 	for (int copy = 0; copy < RECORD_COPIES; copy++)
 		count += state->read_errors[copy] != 0;
 	return count;
-}
-
-static int64_t monotonic_ms(void)
-{
-	struct timespec now;
-
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static void load_state_with_rereads(struct state *state)

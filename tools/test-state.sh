@@ -124,6 +124,13 @@ ssize_t __wrap_pread(int fd, void *buffer, size_t count, off_t offset)
 	    (((environment_number("FAIL_RECORD_READ") & bit) && (!write_count || !getenv("HEAL_ON_WRITE")) &&
 	      (!getenv("FAIL_FIRST_RECORD_READS") || ++failures[bit - 1] <= environment_number("FAIL_FIRST_RECORD_READS"))) ||
 	     ((environment_number("RETRY_RECORD_READ") & bit) && ++attempts[bit - 1] < RECORD_READ_ATTEMPTS))) {
+		if (getenv("SLOW_RECORD_READ_MS")) {
+			long delay = environment_number("SLOW_RECORD_READ_MS");
+			struct timespec pause = { .tv_sec = delay / 1000, .tv_nsec = delay % 1000 * 1000000L };
+
+			nanosleep(&pause, NULL);
+			fprintf(stderr, "slow failed read of copy %u\n", bit - 1);
+		}
 		errno = EIO;
 		return -1;
 	}
@@ -1461,6 +1468,59 @@ for copy in 0 1; do
 		refused_unchanged "userspace-up: the boot copy names the other slot with status $status" "cannot confirm" userspace-up
 	done
 	cmdline="rauc.slot=A $CMD_b wallview.slot=primary"
+done
+
+section "slowly failing record reads"
+slow_read() {
+	local label=$1 expected=$2 delay=$3 reads=$4 limit=$5 status=0 started elapsed_ms count
+	shift 5
+	fault_env+=(SLOW_RECORD_READ_MS="$delay")
+	started=$(date +%s%N)
+	state "$@" > "$work/out" 2> "$work/err" || status=$?
+	elapsed_ms=$((($(date +%s%N) - started) / 1000000))
+	count=$(grep -c '^slow failed read' "$work/err" || true)
+	if [ "$status" = "$expected" ] && [ "$count" = "$reads" ] && [ "$elapsed_ms" -lt "$limit" ]; then
+		ok "$label, $delay ms per failing read: exit $status after $count failing reads (${elapsed_ms} ms)"
+	else
+		not_ok "$label, $delay ms per failing read" "exit $status (want $expected), $count failing reads (want $reads), $elapsed_ms ms (limit $limit): $(head -c 400 "$work/err")"
+	fi
+}
+for copy in 0 1; do
+	survivor=$((1 - copy))
+	for timing in "100 3 1000" "600 2 2000" "1200 1 2000" "3500 1 4500"; do
+		read -r delay reads limit <<< "$timing"
+		restore confirm-trial
+		craft newest=$survivor slot_a=3 slot_b=3 flags=0 primary=1
+		loader 'write_tries 2' > /dev/null 2>&1
+		before=$(records_hash)
+		fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+		slow_read "copy $copy unreadable: userspace-up" 0 "$delay" "$reads" "$limit" userspace-up
+		check "copy $copy unreadable, $delay ms: only the counter is written" [ "$(records_hash) $(loader_tries)" = "$before 0" ]
+	done
+	restore confirm-trial
+	craft newest=$survivor slot_a=2 flags=0 primary=1
+	loader 'write_tries 1' > /dev/null 2>&1
+	snapshot slow-trial
+	kept=$(copy_hash "$survivor")
+	for timing in "1200 2 4500" "2100 1 3500"; do
+		read -r delay reads limit <<< "$timing"
+		restore slow-trial
+		fault_env=(FAIL_RECORD_READ=$((1 << copy)) HEAL_ON_WRITE=1)
+		slow_read "copy $copy unreadable: mark-good rewrites it" 0 "$delay" "$reads" "$limit" mark-good
+		fault_env=()
+		expect_values "copy $copy unreadable, $delay ms: good, tries 0" slot_a_status=good primary=A tries=0
+	done
+	restore slow-trial
+	fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+	slow_read "copy $copy stays unreadable: mark-good fails" 3 1900 3 8000 mark-good
+	check "copy $copy stays unreadable, 1900 ms: survivor and counter unchanged" [ "$(copy_hash "$survivor") $(loader_tries)" = "$kept 1" ]
+done
+for command in userspace-up mark-good; do
+	restore slow-trial
+	before=$(records_hash)
+	fault_env=(FAIL_RECORD_READ=3)
+	slow_read "both copies unreadable: $command" 1 1200 2 3500 "$command"
+	check "both copies unreadable, 1200 ms: $command writes nothing" [ "$(records_hash) $(loader_tries)" = "$before 1" ]
 done
 fault_env=()
 unset state_tool
