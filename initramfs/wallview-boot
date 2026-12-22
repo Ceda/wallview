@@ -15,8 +15,10 @@ ARMED=/run/wallview/watchdog-armed
 REBOOT_FLOOR=900
 HOLD_SECONDS=900
 BOOT_COMMAND_HEX=626f6f742d7265636f76657279
+BOOT_MESSAGE_HEX=$BOOT_COMMAND_HEX$(printf %0102d 0)7265636f766572790a
 VENDOR_MODEL_HEX=526f636b63686970205058333020657662206464723320626f61726400
 legacy_disk=
+ab_check=
 
 legacy_layout() {
 	legacy_partition() {
@@ -94,7 +96,11 @@ command_region() {
 	case $region_hex in
 	*[!0]*)
 		region=command
-		case ${region_hex#"$BOOT_COMMAND_HEX"} in *[!0]*) region=other ;; esac
+		case ${region_hex#"$BOOT_COMMAND_HEX"} in
+		*[!0]*)
+			case ${region_hex#"$BOOT_MESSAGE_HEX"} in *[!0]*) region=other ;; esac
+			;;
+		esac
 		;;
 	*) region=empty ;;
 	esac
@@ -166,6 +172,13 @@ refuse_linux() {
 	exit 1
 }
 
+boot_message() {
+	printf boot-recovery
+	head -c 51 /dev/zero
+	printf 'recovery\n'
+	head -c 1975 /dev/zero
+}
+
 restore_boot_command() {
 	[ $# -eq 1 ] && [ "${#1}" -eq 64 ] || refuse_linux "expected one SHA-256 of 64 characters"
 	case $1 in *[!0-9a-f]*) refuse_linux "the SHA-256 must be lower-case hex" ;; esac
@@ -211,16 +224,19 @@ restore_boot_command() {
 
 	misc=${legacy_disk}p3
 	missing=
+	foreign=
 	for offset in 16384 0; do
 		command_region "$misc" "$offset" || refuse_linux "misc cannot be read at offset $offset"
+		[ -z "$ab_check" ] || echo "misc at offset $offset: $region"
 		case $region in
 		empty) missing="$missing $offset" ;;
 		other)
 			hexdump -C -s "$offset" -n 2048 "/dev/$misc" >&2 || :
-			refuse_linux "misc holds something else than boot-recovery at offset $offset"
+			foreign=$offset
 			;;
 		esac
 	done
+	[ -z "$foreign" ] || refuse_linux "misc holds something else than boot-recovery at offset $foreign"
 
 	android_image 7 131072 && legacy_read 7 12 4 && [ "$legacy_hex" = 00800010 ] ||
 		refuse_linux "recovery has no usable loader image header"
@@ -234,16 +250,21 @@ restore_boot_command() {
 	android_image 6 65536 && resource_tree 6 || refuse_linux "the boot partition has no device tree to compare with"
 	[ "$tree_hex" = "$loader_tree" ] || refuse_linux "the device tree in recovery differs from the one in boot"
 
+	if [ -n "$ab_check" ]; then
+		echo "check passed; nothing written"
+		return 0
+	fi
 	if [ -z "$missing" ]; then
 		echo "boot command: ok, nothing to do"
 		return 0
 	fi
 	for offset in $missing; do
-		printf boot-recovery | dd of="/dev/$misc" bs=2048 seek=$((offset / 2048)) count=1 conv=sync,fsync 2>/dev/null &&
+		boot_message | dd of="/dev/$misc" bs=2048 seek=$((offset / 2048)) count=1 iflag=fullblock conv=fsync 2>/dev/null &&
 			sync &&
 			echo 3 > /proc/sys/vm/drop_caches &&
 			command_region "$misc" "$offset" &&
-			[ "$region" = command ] || {
+			[ "$region" = command ] &&
+			[ "${region_hex#"$BOOT_MESSAGE_HEX"}" != "$region_hex" ] || {
 			echo "writing the boot command at offset $offset failed; do not restart and do not cut power until 'wallview-boot status' says 'boot command: ok'" >&2
 			exit 3
 		}
@@ -488,10 +509,18 @@ arm)
 	arm_at_shutdown
 	;;
 linux | android | reset | confirm | rescue | install | promote)
-	if [ "$1" = linux ] && [ $# -gt 1 ] && ! legacy_layout linux; then
-		shift
-		restore_boot_command "$@"
-		exit 0
+	if [ "$1" = linux ] && [ $# -gt 1 ]; then
+		if [ "$2" = --check ]; then
+			ab_check=yes
+		else
+			case " $*" in *" -"*) refuse_linux "unknown option" ;; esac
+		fi
+		if ! legacy_layout linux || [ -n "$ab_check" ]; then
+			shift
+			[ -z "$ab_check" ] || shift
+			restore_boot_command "$@"
+			exit 0
+		fi
 	fi
 	require_legacy "$1"
 	misc=${legacy_disk}p3
@@ -623,7 +652,7 @@ status)
 	boot_command_state
 	;;
 *)
-	echo "usage: wallview-boot linux [<loader sha256>]|android|reset|confirm|rescue|status|promote|health <count>|proven <identity>|install <loader|primary|golden> <image> <sha256>|hold <seconds>|release|reboot [--force] [--reset-tries] [--health <count>] <reason>" >&2
+	echo "usage: wallview-boot linux [[--check] <loader sha256>]|android|reset|confirm|rescue|status|promote|health <count>|proven <identity>|install <loader|primary|golden> <image> <sha256>|hold <seconds>|release|reboot [--force] [--reset-tries] [--health <count>] <reason>" >&2
 	exit 2
 	;;
 esac

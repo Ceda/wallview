@@ -66,3 +66,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends busybox
           sudo TEST_SHELL="busybox sh" TEST_BUSYBOX=1 sh tests/bluetooth/test-bluetooth-firmware.sh
+      - name: Boot tool with BusyBox ash and applets
+        run: TEST_BUSYBOX=1 sh tests/health/test-boot.sh

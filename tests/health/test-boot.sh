@@ -5,12 +5,25 @@ BOOT_TOOL=$HERE/../../initramfs/wallview-boot
 TEST_SHELL=${TEST_SHELL:-sh}
 REAL_SLEEP=$(command -v sleep)
 ORIGINAL_PATH=$PATH
+TOOL_PATH=$PATH
 FAILED=0
 CURRENT=
 
 if [ "$(id -u)" = 0 ]; then
 	echo "run as an unprivileged user: wallview-boot writes /proc/sysrq-trigger and /dev/watchdog"
 	exit 1
+fi
+
+if [ -n "$TEST_BUSYBOX" ]; then
+	APPLETS=$(mktemp -d)
+	trap 'rm -rf "$APPLETS"' EXIT
+	for applet in ash cat cut dd grep head hexdump mkdir od rm sed sha1sum sha256sum sync tr wc; do
+		busybox --list | grep -qx "$applet" || { echo "busybox has no $applet applet"; exit 1; }
+		ln -s "$(command -v busybox)" "$APPLETS/$applet"
+	done
+	busybox --list | grep -qx flock && ln -s "$(command -v busybox)" "$APPLETS/flock"
+	TEST_SHELL=$APPLETS/ash
+	TOOL_PATH=$APPLETS:$ORIGINAL_PATH
 fi
 
 fail() {
@@ -176,7 +189,7 @@ teardown() {
 }
 
 boot() {
-	"$TEST_SHELL" "$ROOT/bin/wallview-boot" "$@" > "$ROOT/out" 2>&1
+	PATH=$ROOT/bin:$TOOL_PATH "$TEST_SHELL" "$ROOT/bin/wallview-boot" "$@" > "$ROOT/out" 2>&1
 	STATUS=$?
 	"$REAL_SLEEP" 0.3
 }
@@ -479,7 +492,7 @@ stub sleep <<'EOF'
 exit 0
 EOF
 refuse_boot() {
-	if "$TEST_SHELL" "$ROOT/bin/wallview-boot" "$@" > out 2>&1 || ! grep -q 'legacy layout' out; then
+	if PATH=$ROOT/bin:$TOOL_PATH "$TEST_SHELL" "$ROOT/bin/wallview-boot" "$@" > out 2>&1 || ! grep -q 'legacy layout' out; then
 		fail "$layout: $* did not refuse the layout ($(head -c 100 out))"
 	fi
 }
@@ -559,8 +572,9 @@ expect_status 0
 [ "$(head -c 18 dev/mmcblk0p8)" = 'ANDROID!test image' ] || fail "legacy golden write failed"
 teardown
 
-REAL_DD=$(command -v dd)
-REAL_HEXDUMP=$(command -v hexdump)
+REAL_DD=$(PATH=$TOOL_PATH; command -v dd)
+REAL_HEXDUMP=$(PATH=$TOOL_PATH; command -v hexdump)
+REAL_HEAD=$(PATH=$TOOL_PATH; command -v head)
 
 make_image() {
 	python3 -I "$ROOT/mkimage.py" "$HERE/../../tools" "$@" || fail "no test image"
@@ -641,6 +655,8 @@ case \$fault in
 drop) cat > /dev/null; exit 0 ;;
 error) cat > /dev/null; exit 1 ;;
 cut) "$REAL_DD" "\$@"; kill -9 \$PPID; exit 0 ;;
+short) cat > /dev/null; printf boot-recovery | "$REAL_DD" "\$@"; exit 0 ;;
+tail) "$REAL_DD" "\$@"; printf x | "$REAL_DD" of="$ROOT/dev/mmcblk0p3" bs=1 seek=\$((seek * 2048 + 2047)) conv=notrunc; exit 0 ;;
 esac
 exec "$REAL_DD" "\$@"
 EOF
@@ -649,6 +665,13 @@ EOF
 for last do :; done
 if [ -f "$ROOT/stub/bad-read" ] && grep -qx "\$3 \${last##*/}" "$ROOT/stub/bad-read"; then
 	exit 1
+fi
+if [ -f "$ROOT/stub/short-read" ]; then
+	while read -r offset device kind; do
+		[ "\$offset \$device" = "\$3 \${last##*/}" ] || continue
+		[ "\$kind" = nothing ] || "$REAL_HEXDUMP" "\$@" | head -c 1000
+		exit 0
+	done < "$ROOT/stub/short-read"
 fi
 exec "$REAL_HEXDUMP" "\$@"
 EOF
@@ -662,7 +685,7 @@ use_loader() {
 }
 
 ab_media() {
-	rm -rf dev/mmcblk* sys/class/block/mmcblk* drop_caches stub/bad-read stub/dd-fault
+	rm -rf dev/mmcblk* sys/class/block/mmcblk* drop_caches stub/bad-read stub/short-read stub/dd-fault
 	mkdir -p sys/class/block/mmcblk0p3
 	dd if=/dev/zero of=dev/mmcblk0p3 bs=512 count=2048 2>/dev/null
 	legacy_fixture
@@ -701,11 +724,36 @@ expect_writes() {
 	[ "$(tr '\n' ' ' < writes)" = "$1" ] || fail "writes '$(tr '\n' ' ' < writes)', expected '$1'"
 }
 
-with_both_commands() {
+long_command() {
+	printf boot-recovery
+	head -c 51 /dev/zero
+	printf 'recovery\n'
+}
+
+put_short() {
+	misc_put "$1" boot-recovery
+}
+
+put_long() {
+	long_command | dd of=dev/mmcblk0p3 bs=1 seek="$1" conv=notrunc 2>/dev/null
+}
+
+expect_long() {
 	cp dev/mmcblk0p3 misc.expected
-	for seek in 0 16384; do
-		printf boot-recovery | dd of=misc.expected bs=1 seek="$seek" conv=notrunc 2>/dev/null
+	for seek; do
+		long_command | dd of=misc.expected bs=1 seek="$seek" conv=notrunc 2>/dev/null
 	done
+}
+
+checked() {
+	cp dev/mmcblk0p3 misc.before
+	: > writes
+	boot linux --check "$LOADER_SHA"
+	expect_status 0
+	grep -qx 'check passed; nothing written' out || fail "$1: '$(cat out)'"
+	grep -qx "misc at offset 0: $2" out || fail "$1: offset 0 is not reported as $2"
+	grep -qx "misc at offset 16384: $3" out || fail "$1: offset 16384 is not reported as $3"
+	cmp -s misc.before dev/mmcblk0p3 && [ ! -s writes ] || fail "$1: --check wrote misc"
 }
 
 restored() {
@@ -738,23 +786,85 @@ for system in A B golden; do
 	*) echo "rauc.slot=$system rdinit=/init wallview.slot=primary" > proc/cmdline ;;
 	esac
 	misc_surroundings
-	with_both_commands
+	expect_long 0 16384
 	restored "$system" "8 0 "
 done
 teardown
 
-ab_setup "A/B: only a missing place is written, and nothing when both are there"
-misc_put 0 boot-recovery
-with_both_commands
-restored "offset 16384 missing" "8 "
-ab_media
-misc_put 16384 boot-recovery
-with_both_commands
-restored "offset 0 missing" "0 "
-with_both_commands
-restored "both present" ""
-grep -qx 'boot command: ok, nothing to do' out || fail "both present: '$(cat out)'"
+ab_setup "A/B: only a missing place is written, in the long form, and nothing when both are there"
+for form in short long; do
+	ab_media
+	put_$form 0
+	expect_long 16384
+	restored "$form at 0, offset 16384 missing" "8 "
+	ab_media
+	put_$form 16384
+	expect_long 0
+	restored "$form at 16384, offset 0 missing" "0 "
+done
+for first in short long; do
+	for second in short long; do
+		ab_media
+		put_$first 0
+		put_$second 16384
+		expect_long
+		restored "$first and $second" ""
+		grep -qx 'boot command: ok, nothing to do' out || fail "$first and $second: '$(cat out)'"
+		boot status
+		grep -qx 'boot command: ok' out || fail "$first and $second: status '$(grep 'boot command' out)'"
+	done
+done
 refused "the loader image in recovery does not have the given SHA-256" "$(printf '%064d' 0)"
+teardown
+
+ab_setup "A/B: the whole command reaches misc even when it comes through the pipe in parts"
+stub head <<EOF
+#!/bin/sh
+case "\$*" in */dev/zero) "$REAL_SLEEP" 0.5 ;; esac
+exec "$REAL_HEAD" "\$@"
+EOF
+misc_surroundings
+expect_long 0 16384
+restored "slow writer" "8 0 "
+teardown
+
+ab_setup "A/B: linux --check makes every check and never writes"
+for system in A golden; do
+	for first in command empty; do
+		for second in command empty; do
+			ab_media
+			[ "$system" = A ] || on_golden
+			misc_surroundings
+			[ "$first" = empty ] || put_long 0
+			[ "$second" = empty ] || put_long 16384
+			checked "$system, $first and $second" "$first" "$second"
+		done
+	done
+done
+for offset in 0 16384; do
+	ab_media
+	misc_put "$offset" bootonce-bootloader
+	refused "misc holds something else than boot-recovery at offset $offset" --check "$LOADER_SHA"
+	grep -qx "misc at offset $offset: other" out || fail "--check: offset $offset is not reported"
+	[ "$(grep -c '^misc at offset' out)" = 2 ] || fail "--check: both places are not reported: '$(cat out)'"
+done
+ab_media
+refused "the loader image in recovery does not have the given SHA-256" --check "$(printf '%064d' 0)"
+refused "expected one SHA-256 of 64 characters" --check
+refused "expected one SHA-256 of 64 characters" --check "$LOADER_SHA" again
+refused "expected one SHA-256 of 64 characters" --check --check "$LOADER_SHA"
+loader_with tree=other
+refused "the device tree in recovery differs from the one in boot" --check "$LOADER_SHA"
+teardown
+
+ab_setup "A/B: an unknown option refuses"
+for option in --chek --force -c -; do
+	ab_media
+	refused "unknown option" "$option" "$LOADER_SHA"
+done
+ab_media
+refused "unknown option" "$LOADER_SHA" --check
+refused "unknown option" --force
 teardown
 
 ab_setup "A/B: the argument is the one SHA-256 of the loader"
@@ -813,21 +923,23 @@ for offset in 0 4096; do
 	ab_media
 	on_golden
 	put_bytes 12 "$offset" '\000\000\000\000'
-	with_both_commands
+	expect_long 0 16384
 	restored "golden, record copy at $offset lost" "8 0 "
 	ab_media
 	on_golden
 	echo "$offset mmcblk0p12" > stub/bad-read
-	with_both_commands
+	expect_long 0 16384
 	restored "golden, record copy at $offset unreadable" "8 0 "
 done
 teardown
 
 ab_setup "A/B: anything else than boot-recovery in misc stays"
 for offset in 0 16384; do
-	for text in 0:bootonce-bootloader 0:boot-recoverx 64:boot-recovery 0:boot-recovery,64:recovery 0:boot-recovery,2047:x; do
+	for text in 0:bootonce-bootloader 0:boot-recoverx 64:boot-recovery 0:boot-recovery,64:recovery 0:boot-recovery,2047:x \
+		'64:recovery\012' '0:boot-recovery,65:recovery\012' '0:boot-recovery,63:recovery\012' '0:boot-recovery,64:recoverx\012' \
+		'0:boot-recovery,64:recovery\012x' '0:boot-recovery,64:recovery\012,2047:x' '0:boot-recovery,32:x,64:recovery\012'; do
 		ab_media
-		for part in $(echo "$text" | tr , ' '); do
+		for part in $(printf '%s' "$text" | tr , ' '); do
 			misc_put $((offset + ${part%%:*})) "${part#*:}"
 		done
 		refused "misc holds something else than boot-recovery at offset $offset"
@@ -895,6 +1007,25 @@ printf '0 mmcblk0p12\n4096 mmcblk0p12\n' > stub/bad-read
 refused "golden without a state record, this is not confirmed as an A/B panel"
 teardown
 
+ab_setup "A/B: a read that prints nothing or too little and still succeeds refuses"
+for kind in nothing half; do
+	for offset in 16384 0; do
+		ab_media
+		misc_put $((offset + 2000)) x
+		echo "$offset mmcblk0p3 $kind" > stub/short-read
+		refused "misc cannot be read at offset $offset"
+		boot status
+		grep -qx 'boot command: unexpected' out || fail "$kind at $offset: status '$(grep 'boot command' out)'"
+	done
+	ab_media
+	printf '18944 mmcblk0p7 %s\n20992 mmcblk0p6 %s\n' "$kind" "$kind" > stub/short-read
+	refused "recovery has no device tree at block 13 of its resource image"
+	ab_media
+	echo "20992 mmcblk0p6 $kind" > stub/short-read
+	refused "the boot partition has no device tree to compare with"
+done
+teardown
+
 ab_setup "A/B: a missing program refuses"
 programs="cat cut dd flock grep head hexdump sed sha1sum sha256sum sync"
 shell=$(command -v "$TEST_SHELL")
@@ -904,7 +1035,7 @@ for missing in $programs; do
 	rm -rf only
 	mkdir only
 	for program in $programs; do
-		[ "$program" = "$missing" ] || ln -s "$(command -v "$program")" "only/$program"
+		[ "$program" = "$missing" ] || ln -s "$(PATH=$ROOT/bin:$TOOL_PATH; command -v "$program")" "only/$program"
 	done
 	cp dev/mmcblk0p3 misc.before
 	PATH=$ROOT/only "$shell" bin/wallview-boot linux "$LOADER_SHA" > out 2>&1
@@ -917,7 +1048,7 @@ done
 teardown
 
 ab_setup "A/B: a failed write exits 3 and warns, a cut between the writes is finished by a second run"
-for fault in "drop 8" "error 8" "drop 0" "error 0" caches; do
+for fault in "drop 8" "error 8" "short 8" "tail 8" "drop 0" "error 0" "short 0" "tail 0" caches; do
 	ab_media
 	case $fault in
 	caches) mkdir drop_caches ;;
@@ -934,15 +1065,15 @@ for fault in "drop 8" "error 8" "drop 0" "error 0" caches; do
 done
 ab_media
 misc_surroundings
-with_both_commands
+expect_long 16384
 echo "cut 8" > stub/dd-fault
 : > writes
 boot linux "$LOADER_SHA"
 expect_status 137
 expect_writes "8 "
-[ "$(sector 32)" = boot-recovery ] || fail "offset 16384 is not written before the cut"
-[ -z "$(sector 0)" ] || fail "offset 0 was written before offset 16384 was checked"
+cmp -s misc.expected dev/mmcblk0p3 || fail "after the cut, not exactly offset 16384 is written"
 rm stub/dd-fault
+expect_long 0
 restored "second run" "0 "
 teardown
 
@@ -994,6 +1125,18 @@ for argument in "" anything; do
 	boot linux $argument
 	expect_status 0
 	[ "$(sector 0)" = boot-recovery ] && [ "$(sector 32)" = boot-recovery ] || fail "legacy linux $argument: '$(cat out)'"
+done
+teardown
+
+setup "legacy: an option never reaches the write"
+sha=$(printf '%064d' 0)
+for arguments in "--check $sha" --check "--chek $sha" "$sha --check" -x; do
+	dd if=/dev/zero of=dev/mmcblk0p3 bs=512 count=2048 2>/dev/null
+	cp dev/mmcblk0p3 misc.before
+	boot linux $arguments
+	expect_status 1
+	grep -q '^refusing linux: .*; nothing written$' out || fail "legacy linux $arguments: '$(cat out)'"
+	cmp -s misc.before dev/mmcblk0p3 || fail "legacy linux $arguments: misc was written"
 done
 teardown
 
