@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use crate::motion::{Motion, Source};
-use crate::voice::{Badge, Chip, Look, Overlay};
+use crate::motion::{expression::Direction, Motion, Source};
+use crate::voice::{Badge, Chip, Look, Overlay, Playback};
 use crate::voice_render::{self, Area, Label};
 
 pub const BUFFERS: usize = 2;
@@ -12,6 +12,25 @@ const BUSY_RETRY: Duration = Duration::from_millis(4);
 const CHIP_OUT: u64 = 150;
 const WORDS_OUT: u64 = 300;
 
+#[derive(Clone, Copy, Default)]
+struct Layers {
+    face: Area,
+    label: Area,
+    revision: u64,
+    alpha: u16,
+}
+
+impl Layers {
+    fn damage(self, before: Self) -> Area {
+        let moving = self.face.union(before.face);
+        if self.revision == before.revision && self.alpha == before.alpha {
+            moving
+        } else {
+            moving.union(before.label).union(self.label)
+        }
+    }
+}
+
 pub struct Stage {
     motion: Motion,
     overlay: Overlay,
@@ -19,11 +38,12 @@ pub struct Stage {
     badge: Option<Label>,
     solid: bool,
     worded: Look,
-    pending: Option<(u64, Option<Label>)>,
+    pending: Option<(u64, Option<Label>, Look)>,
+    revision: u64,
     under: Option<Vec<u8>>,
-    drawn: [Area; BUFFERS],
+    drawn: [Layers; BUFFERS],
     filled: [bool; BUFFERS],
-    shown: Area,
+    shown: Layers,
     awaiting: Option<(u64, u64)>,
     worst: Duration,
     frames: u32,
@@ -39,6 +59,7 @@ impl Stage {
     pub fn enter(overlay: Overlay, label: Option<Label>, under: Option<Vec<u8>>, seed: u64, now: u64) -> Option<Stage> {
         let look = overlay.look.clone()?;
         let mut motion = Motion::new(look.pose, seed, now);
+        motion.describe(look.chip);
         if !look.chip.is_some_and(Chip::listens) {
             motion.label_appear(now);
         }
@@ -50,10 +71,11 @@ impl Stage {
             badge: None,
             worded: look,
             pending: None,
+            revision: 0,
             under,
-            drawn: [Area::EMPTY; BUFFERS],
+            drawn: [Layers::default(); BUFFERS],
             filled: [false; BUFFERS],
-            shown: Area::EMPTY,
+            shown: Layers::default(),
             awaiting: None,
             worst: Duration::ZERO,
             frames: 0,
@@ -78,6 +100,7 @@ impl Stage {
         let resumed = self.motion.leaving();
         let same = self.overlay.look.as_ref().is_some_and(|old| old.chip == look.chip && old.words == look.words);
         self.motion.show(look.pose, now);
+        self.motion.describe(look.chip);
         if overlay.listening_run.is_none() {
             self.motion.microphone_closed(now);
         }
@@ -93,12 +116,12 @@ impl Stage {
             }
         } else if !same {
             self.relabel(label, look, now);
-        } else if let Some((_, next)) = &mut self.pending {
+        } else if let Some((_, next, pending)) = &mut self.pending {
             *next = label;
+            *pending = look;
         } else {
-            self.label = label;
+            self.swap(label, look);
         }
-        self.filled = [false; BUFFERS];
     }
 
     pub fn confirms(&self, badge: Option<Badge>) -> Option<Badge> {
@@ -106,6 +129,7 @@ impl Stage {
     }
 
     fn swap(&mut self, label: Option<Label>, look: Look) {
+        self.revision += 1;
         self.label = label;
         self.worded = look;
         self.pending = None;
@@ -124,7 +148,7 @@ impl Stage {
         } else {
             let out = if worded { WORDS_OUT } else { CHIP_OUT };
             self.motion.label_in(now, out);
-            self.pending = Some((now + out, label));
+            self.pending = Some((now + out, label, look));
         }
     }
 
@@ -163,7 +187,16 @@ impl Stage {
         self.solid || self.motion.covers(now)
     }
 
-    pub fn level(&mut self, source: Source, level: u8, at: u64) {
+    pub fn playback(&mut self, state: Playback, now: u64) {
+        self.motion.playback(state, now);
+    }
+
+    pub fn direct(&mut self, run: u64, at: u64, direction: Direction<'_>) {
+        self.motion.direct(run, at, direction);
+    }
+
+    pub fn level(&mut self, run: u64, source: Source, level: u8, at: u64) {
+        self.motion.for_run(run);
         self.motion.level(source, level, at);
     }
 
@@ -199,17 +232,30 @@ impl Stage {
     }
 
     pub fn paint(&mut self, index: usize, target: &mut [u8], now: u64) -> Painted {
-        if self.pending.as_ref().is_some_and(|(at, _)| now >= *at) {
-            if let (Some((_, label)), Some(look)) = (self.pending.take(), self.overlay.look.clone()) {
+        self.paint_layers(index, target, now, true)
+    }
+
+    pub fn paint_layers(&mut self, index: usize, target: &mut [u8], now: u64, glow: bool) -> Painted {
+        if self.pending.as_ref().is_some_and(|(at, _, _)| now >= *at) {
+            if let Some((_, label, look)) = self.pending.take() {
                 self.swap(label, look);
             }
         }
-        let figure = self.motion.figure(now);
+        let mut figure = self.motion.figure(now);
+        if !glow {
+            figure.glow_alpha = 0.0;
+            figure.halo = 0.0;
+        }
         let label = self.label.as_ref().map(|label| (label, figure.label));
-        let content = voice_render::content(&figure, self.label.as_ref());
+        let content = Layers {
+            face: voice_render::content(&figure, None),
+            label: self.label.as_ref().map_or(Area::EMPTY, |l| l.area),
+            revision: self.revision,
+            alpha: (figure.label.clamp(0.0, 1.0) * 256.0) as u16,
+        };
         let full = !self.filled[index] || figure.backdrop < 1.0;
-        let damage = if full { Area::WHOLE } else { content.union(self.shown) };
-        let repaint = if full { Area::WHOLE } else { content.union(self.drawn[index]) };
+        let damage = if full { Area::WHOLE } else { content.damage(self.shown) };
+        let repaint = if full { Area::WHOLE } else { content.damage(self.drawn[index]) };
         voice_render::paint(&figure, label, self.under.as_deref(), repaint, target);
         if let Some(badge) = &self.badge {
             let alpha = if self.motion.leaving() { figure.backdrop } else { 1.0 };
@@ -217,7 +263,7 @@ impl Stage {
         }
         self.filled[index] = figure.backdrop >= 1.0;
         self.drawn[index] = content;
-        self.shown = if full { Area::WHOLE } else { content };
+        self.shown = content;
         let badged = self.badge.is_some() && self.overlay.listening_run.is_none();
         Painted { damage, labelled: badged || label.is_some_and(|(_, alpha)| alpha >= 1.0) }
     }
@@ -281,7 +327,7 @@ mod tests {
 
     fn showing(chip: Option<Chip>, words: Option<&str>) -> Overlay {
         let pose = if chip.is_some_and(Chip::listens) { Pose::Listening } else { Pose::Thinking };
-        let look = Look { pose, chip, words: words.map(str::to_string) };
+        let look = Look { pose, chip, words: words.map(Into::into) };
         Overlay { look: Some(look), badge: None, listening_run: chip.is_some_and(Chip::listens).then_some(1) }
     }
 
@@ -289,6 +335,33 @@ mod tests {
         let mut pixmap = tiny_skia::Pixmap::new(8, 8)?;
         pixmap.fill(tiny_skia::Color::WHITE);
         Label::cut(&pixmap)
+    }
+
+    #[test]
+    fn settled_labels_stay_out_of_damage_until_replaced_or_removed() {
+        let mut stage = Stage::enter(listening(), text(), None, 4, 1000).unwrap();
+        let mut full = Stage::enter(listening(), text(), None, 4, 1000).unwrap();
+        let mut buffers = [vec![0; BUFFER_BYTES], vec![0; BUFFER_BYTES]];
+        for (frame, now) in (1500..2700).step_by(40).enumerate() {
+            for target in [&mut stage, &mut full] {
+                match now {
+                    1700 => target.show(showing(None, Some("a line")), text(), now),
+                    1900 => target.show(showing(Some(Chip::Thinking), None), text(), now),
+                    2540 => target.show(showing(None, None), None, now),
+                    _ => {}
+                }
+            }
+            let index = frame % BUFFERS;
+            let painted = stage.paint(index, &mut buffers[index], now);
+            full.filled = [false; BUFFERS];
+            assert!(buffers[index] == whole(&mut full, now), "{frame}");
+            if now == 1620 {
+                assert!(painted.damage.top > 0);
+            }
+            if now == 1700 {
+                assert_eq!(painted.damage.top, 0);
+            }
+        }
     }
 
     fn label_at(stage: &mut Stage, at: u64) -> f32 {

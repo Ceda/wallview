@@ -26,13 +26,13 @@ ${css`
     overscroll-behavior: contain;
     overflow-anchor: none;
     scrollbar-width: none;
-    touch-action: pan-x;
+    touch-action: pan-x pan-y;
     will-change: transform;
   }
   .pager::-webkit-scrollbar {
     display: none;
   }
-  :host([offline]) .grid {
+  :host([offline]) .directory, :host([offline]) .grid {
     opacity: ${disabledOpacity};
     pointer-events: none;
   }
@@ -150,6 +150,7 @@ ${css`
   .slot[hidden] {
     display: none;
   }
+  .page:has(.directory) .zone,.home + .zone {height:14px}
   .zone {
     position: absolute;
     left: 0;
@@ -174,16 +175,35 @@ ${css`
       transform: translateY(12px);
     }
   }
+  .bar .title:first-child {margin:0;padding:0;width:44px;justify-content:center}
+  .bar .title + .title {padding:0;flex:1}
+  .bar {column-gap:4px}
+  .edge {position:absolute;inset:auto 0 0;height:12px;touch-action:pan-x}
+  .directory {position:absolute;inset:56px 12px 14px;display:flex;flex-direction:column;gap:8px}
+  .directory button {overflow:hidden;position:relative;border:0;border-radius:16px;background:var(--wv-elevated);color:inherit;font:600 15px var(--wv-font);padding:0}
+  .directory button:active {background:var(--wv-muted-fill)}
+  .house {flex:none;height:44px}
+  .rooms {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow-y:auto;scrollbar-width:none;overscroll-behavior-y:contain}
+  .rooms button {height:118px;min-width:0}
+  .rooms img {background:var(--outside);display:block;width:100%;height:80px;object-fit:cover}
+  .rooms span {display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;padding:0 10px;line-height:38px;text-align:left}
+  .rooms b {position:absolute;right:6px;top:6px;padding:4px 8px;border-radius:14px;color:var(--wv-surface);background:var(--wv-warning-pale)}
+  .dots {
+    opacity:0;
+    transition:opacity .15s;
+  }
+  .dots.show {opacity:1}
+  @media(prefers-reduced-motion:reduce){.dots{transition:none}.overlays .ov.open{animation:none}}
   .dots {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    height: 32px;
+    height: 14px;
     display: flex;
     justify-content: center;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
     pointer-events: none;
   }
   .dots i {
@@ -199,12 +219,6 @@ ${css`
   .dots i.sm {
     width: 5px;
     height: 5px;
-  }
-  .dots .idx {
-    position: absolute;
-    right: 16px;
-    top: 8px;
-    color: var(--wv-text-2);
   }
   .pstrip {
     position: absolute;

@@ -193,6 +193,7 @@ static int lock_fd = -1;
 static long write_count;
 static long cut_after_write;
 static long corrupt_readback_of_write;
+static long drop_write;
 static struct logged_write logged_writes[MAX_LOGGED_WRITES];
 static uint8_t *bounce;
 static sigset_t previous_signals;
@@ -921,6 +922,7 @@ static void load_test_hooks(void)
 {
 	if (major(partitions[METADATA].disk_number) != LOOP_DEVICE_MAJOR)
 		return;
+	drop_write = environment_number("WALLVIEW_STATE_TEST_DROP_WRITE");
 	cut_after_write = environment_number("WALLVIEW_STATE_TEST_CUT_AFTER_WRITE");
 	corrupt_readback_of_write = environment_number("WALLVIEW_STATE_TEST_CORRUPT_READBACK");
 }
@@ -1022,7 +1024,7 @@ static void write_partition(enum target target, uint64_t offset, const uint8_t *
 	writes_started = 1;
 	while (done < length) {
 		uint64_t size = length - done < CHUNK_SIZE ? length - done : CHUNK_SIZE;
-		uint64_t written = 0;
+		uint64_t written = write_count + 1 == drop_write ? size : 0;
 
 		memcpy(bounce, data + done, size);
 		while (written < size) {
@@ -1581,6 +1583,23 @@ static int command_is_trial(void)
 	return booted_status(&state) == STATUS_TRIAL ? 0 : 1;
 }
 
+static void verify_golden(struct state *state)
+{
+	struct boot_image golden;
+	uint8_t digest[SHA256_SIZE];
+	const char *problem;
+
+	if (get_u32(state->record + REC_GOLDEN_LENGTH) == 0)
+		fail("golden has no references in the record");
+	problem = load_boot_image(BACKUP, &golden);
+	if (problem)
+		fail("golden: %s", problem);
+	sha256(golden.data, golden.length, digest);
+	if (golden.length != get_u32(state->record + REC_GOLDEN_LENGTH) || memcmp(digest, state->record + REC_GOLDEN_SHA, SHA256_SIZE))
+		fail("golden does not match its references");
+	free(golden.data);
+}
+
 static int command_expect(struct options *options)
 {
 	struct state state;
@@ -1606,6 +1625,7 @@ static int command_expect(struct options *options)
 			fail("the primary slot is not the booted slot %c: a finished boot copy awaits its reboot", slot_letters[booted_slot]);
 		if (slot == booted_slot)
 			fail("slot %c is the booted slot", slot_letters[slot]);
+		verify_golden(&state);
 	}
 	if (length > partition_bytes(slot_targets[slot]))
 		fail("the image length %" PRIu64 " exceeds slot %c (%" PRIu64 " bytes)", length, slot_letters[slot], partition_bytes(slot_targets[slot]));
@@ -1764,23 +1784,6 @@ static void verify_slot_references(int slot, const uint8_t *field, struct boot_i
 		fail("slot %c does not match its boot image references", slot_letters[slot]);
 }
 
-static void verify_golden(struct state *state)
-{
-	struct boot_image golden;
-	uint8_t digest[SHA256_SIZE];
-	const char *problem;
-
-	if (get_u32(state->record + REC_GOLDEN_LENGTH) == 0)
-		fail("golden has no references in the record");
-	problem = load_boot_image(BACKUP, &golden);
-	if (problem)
-		fail("golden: %s", problem);
-	sha256(golden.data, golden.length, digest);
-	if (golden.length != get_u32(state->record + REC_GOLDEN_LENGTH) || memcmp(digest, state->record + REC_GOLDEN_SHA, SHA256_SIZE))
-		fail("golden does not match its references");
-	free(golden.data);
-}
-
 static void write_boot_image(enum target target, struct boot_image *copy, int sector_only)
 {
 	static const uint8_t zero[SECTOR_SIZE];
@@ -1794,6 +1797,7 @@ static void write_boot_image(enum target target, struct boot_image *copy, int se
 		return;
 	}
 	write_partition(target, 0, zero, SECTOR_SIZE);
+	verify_partition(target, 0, zero, SECTOR_SIZE);
 	write_partition(target, SECTOR_SIZE, copy->data + SECTOR_SIZE, copy->length - SECTOR_SIZE);
 	sync_partition(target);
 	if (!dry_run) {

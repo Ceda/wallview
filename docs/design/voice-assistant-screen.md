@@ -32,6 +32,46 @@ All sizes in dp (1 dp = 1.5 px, [physical frame](../panel-ui.md#physical-frame))
 
 The chip and the words are the only text. Status that has to be read from 2 m is 16 dp Medium with a shaped icon, as everywhere on the panel.
 
+## Native eye motion
+
+The native actor supersedes the repeated loops, blink intervals and fixed pose curves in the original storyboard below. State priority, chip timing, the presentation clock and the audio path are unchanged. A seeded choice with memory varies the entrance, focus, thought changes, emphasis and release. A blink in progress finishes even on a cut. New speech above 0.105 defers an unstarted listening blink for 260 ms. Closed microphone and voice-off lines keep moving without opening.
+
+Each eye follows position, dimensions, tilt, curvature, lid and lean with critically damped springs. Retargeting keeps their velocities. Speech adapts to a decaying peak once per timestamped block with a floor for quiet passages. The eyes anticipate playback by up to 50 ms while the halo follows the presented level. A 28 ms attack and 132 ms release drive accents with a refractory period set by recent spacing. Silence releases a phrase after 145 ms. A quiet answer, chime hold or error continues to breathe. No animation schedules audio or controls microphone access.
+
+Body coverage and light use fixed scratch space. The face reuses the transcript and cached label between changes. See [the benchmark and panel gate](voice-face-measurement.md).
+
+### Direction during speech
+
+The native face uses the ordinary ESPHome TTS start text and the existing reply request. A delivery tag describes the voice only. It never certifies a successful action, starts a microphone, changes follow-up eligibility or changes the spoken text. A real request for another reply takes precedence. An untagged answer still follows the audible speech envelope.
+
+The renderer also accepts one pending direction with a run ID and a timestamp in the playback clock. Only the frame generator, benchmark and tests supply these richer directions. Submit the next one when its presentation time is known. A newer direction replaces a pending one. Drop repeats, a different run, a cue over 100 ms late, or a cue without audible speech within that interval. Stop on a hold, exit or change of pose. The direction sets motor targets, so replacement preserves position and velocity. No synthesis request, word matching or external label decoder is part of the renderer.
+
+| Gesture | Key drawing and timing | Limit |
+|---|---|---|
+| Pleased | Lift 8 px into a 65 × 35 px arch with 13.5 px bow by 260 ms, relax by 780 ms | A complete, independently confirmed harmless action covering the entire reply can smile lightly. Require successes and no failures. Limit to light, media player, cover and scene domains with verified safe effects. |
+| Curious | Lean 6 px with a 23 px height offset per eye, then ease back towards centre | A real request for a reply or an explicit `[curious]` delivery tag, always light |
+| Amazed | Gather for 115 ms, open to 76–78 px wide per eye and hold until 613 ms | Surprise and strong delight both require a certified celebration and the matching author direction. An unverified answer gets neither. |
+| Sorry | Lower the eyes to 39 px with an 18 px slope, retaining a moving 49 px pose with 12.5 px slope during the explanation | A failure cancels current positive acting and vetoes later positive and questioning cues for that run. |
+| Hushed | Move inward and breathe under nearly level tops. Soften glow by up to a third | Requires an explicit direction. Quiet audio alone carries no such meaning. |
+
+Routine actions are capped at light before any voice styling. A statement by the answer writer cannot certify its own result. Unknown or mixed safety scope never grants a smile. The bench scenes are synthetic and grant no permission to connect a source.
+
+### Audio tags in stock Assist
+
+For [ElevenLabs](../voice-assistant.md#optional-eye-expressions-with-elevenlabs), the agent reads a single leading tag from exactly one `text` field in `TTS_START`. It accepts leading whitespace, a lowercase literal below, a whitespace separator and a nonempty answer without other square brackets. The UI gets only the bounded tag name and the run ID. The agent leaves the original text untouched, including in the opt-in test record. It never copies the reply into the UI event or logs.
+
+| Prefix | Light delivery gesture |
+|---|---|
+| `[excited]` | Brief dip followed by a wide, upward accent |
+| `[laughs]` | Two unequal lifts with arched lids |
+| `[sighs]` | Small inhale followed by a slow drop and recovery |
+| `[whispers]` | Bring the eyes together and soften the glow |
+| `[curious]` | Tilt with unequal eye heights, independent of permission to listen |
+
+Eligibility starts at intent end and ends at the first audio write. Duplicate or out-of-order events clear the hint. The first audible answer block consumes it once. A failed, dismissed, muted or held run cannot start a new expression. No model call or playback wait is added. A quoted tag in exactly the accepted form is indistinguishable from a genuine style hint. Never use these hints for decisions about devices, safety or permissions.
+
+This works with unmodified Home Assistant. The panel cannot tell which synthesizer is handling a generic ESPHome text event. It does not insert prompts, tags or speakable markup. Only configure an upstream writer to emit these tags for compatible voices. Revisit that prompt before changing synthesizers. Separate style settings and embedded SSML are not parsed. The evidence-based gestures above remain available to the offline animation scenarios only.
+
 ## Motion vocabulary
 
 | Name | Curve | Used for |
@@ -282,6 +322,8 @@ The `voice` line, `{"type": "voice", ...}`:
 - `microphone`: `speech`, `wake` or `null`, the only source of the chip and the badge ([privacy](#privacy-181)); in the agent, `speech` while `Pipeline::speech_starting()` or `streaming_stage() == Some("speech")`, `wake` while `streaming_stage() == Some("wake")`;
 - `badge`: while `microphone` is `wake`, the id of the current wake period, a strictly increasing integer that changes whenever the stream starts again, a new UI connection speaks for the first time, the mode changes or what the display shows changes (the sleep state or the UI's screen); `null` otherwise. The agent says `wake` only together with an id;
 - `run`: the run id (milliseconds since boot, strictly increasing), new with every run, follow-ups included; `follow_up`: this run is a follow-up;
+- `reply_requested` is optional and defaults to false. It carries the current run's Home Assistant `continue_conversation` request from intent end if known before playback starts. The run clears it on a known error. It gives the first audible answer block one light questioning look even if automatic follow-up is disabled. A silent answer, an interruption, a resolved run or a late request gives no new gesture. Only the existing follow-up policy may start a new run. Only the microphone fact controls the recording chip.
+- `expression` is optional and limited to `excited`, `laughs`, `sighs`, `whispers` and `curious` on a speaking run. Clearing it cancels the performance. It cannot grant microphone access.
 - `phase`: `idle`, `waking` (the run accepted, until the first unmuted block), `listening`, `thinking` (from `speech_end`, when the thinking sound starts, until the answer's first block is written), `speaking` (from the answer's first block written into `aplay`, heard 10–40 ms later, until the answer has played: this run's answer only, not a cue, the error tone, the thinking sound, a filler word or a chime), `announcing`, `timer`;
 - `outcome`: `{run, result, ended_at}` of the last run, also sent as a `voice_outcome` event; `ended_at` in `CLOCK_MONOTONIC` ms;
 - `audio_trouble`: the counter of capture overruns and playback underruns, cumulative since the agent started (a number, `0` before the first); a change publishes the line, at most once per 100 ms ([implemented in #394](../voice-assistant.md#audio-trouble-394)).

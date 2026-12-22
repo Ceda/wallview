@@ -1,4 +1,4 @@
-import { reloadOnce, VERSION } from "./version";
+import { loadFailed, reloadOnce, VERSION } from "./version";
 
 type Impl = HTMLElement & Record<string, unknown>;
 
@@ -8,54 +8,52 @@ let implLoaded = false;
 
 export class WallViewPanelShell extends HTMLElement {
   static readonly version = VERSION;
-  private impl?: Impl;
-  private props = new Map<string, unknown>();
+  #impl?: Impl;
+  #props = new Map<string, unknown>();
 
   get hass(): unknown {
-    return this.props.get("hass");
+    return this.#props.get("hass");
   }
 
   set hass(value: unknown) {
-    this.forward("hass", value);
+    this.#forward("hass", value);
   }
 
   set panel(value: unknown) {
-    this.forward("panel", value);
+    this.#forward("panel", value);
   }
 
   set route(value: unknown) {
-    this.forward("route", value);
+    this.#forward("route", value);
   }
 
   set narrow(value: unknown) {
-    this.forward("narrow", value);
+    this.#forward("narrow", value);
   }
 
-  private forward(key: string, value: unknown): void {
-    this.props.set(key, value);
-    if (this.impl) this.impl[key] = value;
+  #forward(key: string, value: unknown): void {
+    this.#props.set(key, value);
+    if (this.#impl) this.#impl[key] = value;
   }
 
   connectedCallback(): void {
     this.style.display = "block";
-    if (this.impl) return;
-    const config = (this.props.get("panel") as { config?: { version?: string; _panel_custom?: { module_url?: string } } } | undefined)?.config;
+    if (this.#impl) return;
+    const config = (this.#props.get("panel") as { config?: { version?: string; _panel_custom?: { module_url?: string } } } | undefined)?.config;
     const configured = String(config?.version ?? "");
     const moduleUrl = config?._panel_custom?.module_url ? new URL(config._panel_custom.module_url, location.href).href : undefined;
     const stale = (configured && configured !== VERSION) || (moduleUrl && moduleUrl !== import.meta.url);
     if (stale && !implLoaded && reloadOnce(`${import.meta.url}->${moduleUrl ?? configured}`)) return;
+    this.textContent = "Loading WallView…";
     import("./panel")
       .then(() => {
         implLoaded = true;
-        if (this.impl) return;
+        if (this.#impl) return;
         const impl = document.createElement("wallview-panel-impl") as Impl;
-        for (const key of ORDER) if (this.props.has(key)) impl[key] = this.props.get(key);
-        this.impl = impl;
-        this.append(impl);
+        for (const key of ORDER) if (this.#props.has(key)) impl[key] = this.#props.get(key);
+        this.#impl = impl;
+        this.replaceChildren(impl);
       })
-      .catch(() => {
-        if (reloadOnce(`chunk:${VERSION}`)) return;
-        this.textContent = "WallView could not load. Reload the page.";
-      });
+      .catch(() => loadFailed(this, "chunk"));
   }
 }
