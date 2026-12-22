@@ -101,7 +101,9 @@ P
 	X
 	stub sync <<-X
 		#!/bin/sh
-		[ ! -e "\$P/stuck" ] || exec "$SLEEP" 86400
+		[ -e "\$P/stuck" ] || exit 0
+		echo "\$\$" >> "\$P/stuck-pids"
+		exec "$SLEEP" 600
 	X
 	stub limactl <<-'X'
 		#!/bin/sh
@@ -171,8 +173,9 @@ new_panel() {
 }
 
 stop_panel() {
-	for pid in $(cat "$P/tmp/cstfw.run/pid" "$P/tmp/cstfw.run/writer" 2>/dev/null) $(pidof cstfw); do
-		! pgrep -f "$P|sleep 86400" | grep -qx "$pid" || kill -9 "$pid" 2>/dev/null
+	rm -f "$P/stuck"
+	for pid in $(cat "$P/tmp/cstfw.run/pid" "$P/tmp/cstfw.run/writer" "$P/stuck-pids" 2>/dev/null) $(pidof cstfw); do
+		! pgrep -f "$P|sleep (86400|600)" | grep -qx "$pid" || kill -9 "$pid" 2>/dev/null
 	done
 	{ kill -9 "$(cat "$P/agent")" && wait "$(cat "$P/agent")"; } 2>/dev/null
 	true
@@ -288,6 +291,13 @@ wait_for() {
 
 no_writer() {
 	! pidof cstfw > /dev/null && flock -n "$P/tmp/cstfw.alive" true
+}
+
+nothing_stuck() {
+	[ -s "$P/stuck-pids" ] || return 1
+	for pid in $(cat "$P/stuck-pids"); do
+		! pgrep -f "sleep 600" | grep -qx "$pid" || return 1
+	done
 }
 
 recovers() {

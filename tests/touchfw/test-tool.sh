@@ -354,6 +354,11 @@ test_slot_write() {
 	echo "1700.00 0" > "$P/proc/uptime"
 	expect 0 tool session-end
 	check "session-end kept the hold after the slot write" [ ! -e "$P/run/wallview/no-reboot" ]
+	begin own-hold-ends
+	echo "14800.00 0" > "$P/proc/uptime"
+	check "our own hold does not have 600 s left" [ $(($(cat "$P/run/wallview/no-reboot") - 14800)) = 600 ]
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 tool session-end
 	begin update-starts
 	echo 'touch "$P/data/wallview/update-pending"' > "$P/on-pause"
 	expect 2 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
@@ -618,6 +623,7 @@ test_hung_read() {
 	check "state shows the writer of an old run" shows_no "$old"
 	end_as_shown
 	wait $! 2> /dev/null
+	check "a stuck process is left behind" nothing_stuck
 	rm "$P/stuck"
 	recovers
 }
@@ -637,6 +643,7 @@ test_stuck_runner() {
 	expect 75 tool recover "$VENDOR" --erase-and-program
 	expect 5 tool state
 	end_as_shown
+	check "a stuck process is left behind" nothing_stuck
 	rm "$P/stuck"
 	recovers
 }
@@ -645,7 +652,7 @@ test_hung_writer() {
 	begin hung-writer
 	echo "hang 60" > "$P/faults"
 	expect 0 on_panel flash-vendor "$VENDOR_CHECKSUM"
-	check "the writer did not start" wait_for in_use
+	check "the writer did not start" wait_for [ -s "$RUN/writer" ]
 	touch -t 202601010000 "$RUN/log"
 	expect 5 tool state
 	says "write in progress"
@@ -706,7 +713,7 @@ test_interrupted_runs() {
 	upload_candidate
 	echo "hang 200" > "$P/faults"
 	expect 0 on_panel flash-candidate "$P/tmp/cstfw.in.test" "$VENDOR_CHECKSUM"
-	check "the writer did not start" wait_for in_use
+	check "the writer did not start" wait_for [ -s "$RUN/writer" ]
 	stop_panel_run
 	: > "$P/faults"
 	recovers
@@ -715,7 +722,7 @@ test_interrupted_runs() {
 	echo "hang 60" > "$P/faults"
 	for try in 1 2; do
 		expect 0 on_panel recover
-		check "the writer did not start" wait_for in_use
+		check "the writer did not start" wait_for [ -s "$RUN/writer" ]
 		stop_panel_run
 	done
 	: > "$P/faults"
