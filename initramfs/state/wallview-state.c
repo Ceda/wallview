@@ -30,6 +30,9 @@
 #define RECORD_SIZE 512
 #define RECORD_COPIES 2
 #define RECORD_READ_ATTEMPTS 3
+#define RECORD_REREADS 4
+#define RECORD_REREAD_PAUSE_MS 500
+#define RECORD_REREAD_LIMIT_MS 2000
 #define RECORD_COPY_DISTANCE 4096
 #define RECORD_MAGIC "WVAB"
 #define RECORD_FORMAT 1
@@ -186,6 +189,7 @@ static int dry_run;
 static int test_mode;
 static int deadman;
 static int writes_started;
+static int mirroring;
 static int golden_writable;
 static int booted_slot = NO_SLOT;
 static int slot_argument;
@@ -203,11 +207,13 @@ __attribute__((noreturn, format(printf, 1, 2))) static void fail(const char *for
 {
 	va_list arguments;
 
-	fputs("wallview-state: ", stderr);
+	fputs(mirroring ? "wallview-state: the second record copy was not refreshed: " : "wallview-state: ", stderr);
 	va_start(arguments, format);
 	vfprintf(stderr, format, arguments);
 	va_end(arguments);
 	fputc('\n', stderr);
+	if (mirroring)
+		exit(EXIT_SUCCESS);
 	exit(writes_started ? EXIT_IO : EXIT_REFUSED);
 }
 
@@ -1140,6 +1146,39 @@ static void load_writable_state(struct state *state)
 			fail("refusing to write without reading both record copies");
 }
 
+static int unreadable_copies(const struct state *state)
+{
+	int count = 0;
+
+	for (int copy = 0; copy < RECORD_COPIES; copy++)
+		count += state->read_errors[copy] != 0;
+	return count;
+}
+
+static int64_t monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void load_state_with_rereads(struct state *state)
+{
+	const struct timespec pause = { .tv_nsec = RECORD_REREAD_PAUSE_MS * 1000000L };
+	int64_t started = monotonic_ms();
+
+	load_known_state(state);
+	for (int reread = 0; reread < RECORD_REREADS && unreadable_copies(state) == 1; reread++) {
+		if (monotonic_ms() - started >= RECORD_REREAD_LIMIT_MS)
+			break;
+		nanosleep(&pause, NULL);
+		load_known_state(state);
+	}
+	if (unreadable_copies(state) == RECORD_COPIES)
+		fail("refusing to write without reading a record copy");
+}
+
 static void require_valid(const struct state *state)
 {
 	if (state->winner < 0)
@@ -1169,13 +1208,29 @@ static void store_record(struct state *state)
 	state->winner = copy;
 }
 
+static int same_content(const uint8_t *first, const uint8_t *second)
+{
+	return !memcmp(first, second, REC_SEQUENCE) &&
+	       !memcmp(first + REC_PRIMARY, second + REC_PRIMARY, REC_CRC - REC_PRIMARY);
+}
+
 static void store_record_if_changed(struct state *state)
 {
-	const uint8_t *current = state->copies[state->winner];
-
-	if (memcmp(state->record, current, REC_SEQUENCE) ||
-	    memcmp(state->record + REC_PRIMARY, current + REC_PRIMARY, REC_CRC - REC_PRIMARY))
+	if (!same_content(state->record, state->copies[state->winner]))
 		store_record(state);
+}
+
+static void mirror_record(struct state *state)
+{
+	int other = 1 - state->winner;
+
+	if (unreadable_copies(state) || state->unknown_format[0] || state->unknown_format[1])
+		return;
+	if (state->valid[other] && same_content(state->record, state->copies[other]))
+		return;
+	mirroring = 1;
+	store_record(state);
+	mirroring = 0;
 }
 
 static uint8_t *slot_field(struct state *state, int slot)
@@ -1681,7 +1736,7 @@ static int mark_good(struct options *options, int requested_slot, const char *co
 	require_booted(command);
 	if (requested_slot != NO_SLOT && requested_slot != booted_slot)
 		fail("%s: only the booted slot %c can be marked good", command, slot_letters[booted_slot]);
-	load_writable_state(&state);
+	load_state_with_rereads(&state);
 	require_valid(&state);
 	if ((state.record[REC_FLAGS] & FLAG_MANUAL_GOOD) && !options->manual)
 		fail("the manual mark-good flag is set: mark good with --manual");
@@ -1689,6 +1744,15 @@ static int mark_good(struct options *options, int requested_slot, const char *co
 	status = field[SLOT_STATUS];
 	if (status != STATUS_TRIAL && status != STATUS_GOOD)
 		fail("the booted slot %c is neither on trial nor good", slot_letters[booted_slot]);
+	if (unreadable_copies(&state)) {
+		if (status == STATUS_GOOD) {
+			write_tries(0);
+			return 0;
+		}
+		if (record_primary(&state) != booted_slot || boot_copy_slot() != booted_slot)
+			fail("refusing to confirm slot %c with an unreadable record copy: it is not both the primary and the boot copy",
+			     slot_letters[booted_slot]);
+	}
 	apply_reconcile(&state);
 	field[SLOT_STATUS] = STATUS_GOOD;
 	field[SLOT_REASON] = REASON_NONE;
@@ -1696,6 +1760,7 @@ static int mark_good(struct options *options, int requested_slot, const char *co
 	state.record[REC_REPAIR] = 0;
 	store_record_if_changed(&state);
 	write_tries(0);
+	mirror_record(&state);
 	return 0;
 }
 
@@ -1951,6 +2016,17 @@ static int command_reconcile(void)
 	return 0;
 }
 
+static int survivor_confirms_booted(struct state *state)
+{
+	int primary = record_primary(state);
+
+	if (primary == booted_slot)
+		return !(state->record[REC_FLAGS] & FLAG_COPY_PENDING);
+	if (primary == NO_SLOT || boot_copy_slot() != booted_slot)
+		return 0;
+	return slot_field(state, primary)[SLOT_STATUS] != STATUS_GOOD || (state->record[REC_FLAGS] & FLAG_RETRY);
+}
+
 static int command_userspace_up(void)
 {
 	struct state state;
@@ -1962,9 +2038,9 @@ static int command_userspace_up(void)
 	require_valid(&state);
 	if (slot_field(&state, booted_slot)[SLOT_STATUS] != STATUS_GOOD)
 		fail("the booted slot %c is not good", slot_letters[booted_slot]);
-	if (state.read_errors[1 - state.winner]) {
-		if (record_primary(&state) != booted_slot || (state.record[REC_FLAGS] & FLAG_COPY_PENDING))
-			fail("cannot confirm the booted primary with an unreadable record copy");
+	if (unreadable_copies(&state)) {
+		if (!survivor_confirms_booted(&state))
+			fail("cannot confirm the booted slot %c with an unreadable record copy", slot_letters[booted_slot]);
 		write_tries(0);
 		return 0;
 	}
@@ -1973,6 +2049,7 @@ static int command_userspace_up(void)
 	state.record[REC_REPAIR] = 0;
 	store_record_if_changed(&state);
 	write_tries(0);
+	mirror_record(&state);
 	return 0;
 }
 
@@ -2092,6 +2169,7 @@ static int command_manual_good(struct options *options)
 	else
 		state.record[REC_FLAGS] &= (uint8_t)~FLAG_MANUAL_GOOD;
 	store_record_if_changed(&state);
+	mirror_record(&state);
 	return 0;
 }
 
