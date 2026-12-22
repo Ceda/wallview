@@ -2654,6 +2654,7 @@ static void golden_execute(struct state *state, struct golden_plan *plan)
 	state->record[REC_REPAIR]++;
 	if (plan->action == GOLDEN_RETRY) {
 		*flags |= FLAG_RETRY;
+		write_tries(0);
 		store_record(state);
 	} else {
 		*flags &= (uint8_t)~(FLAG_RETRY | FLAG_COPY_PENDING);
@@ -2663,8 +2664,8 @@ static void golden_execute(struct state *state, struct golden_plan *plan)
 		store_record(state);
 		patch_cmdline(plan->image.data, plan->source, plan->cmdline_length);
 		write_boot_image(CACHE, &plan->image, 0);
+		write_tries(0);
 	}
-	write_tries(0);
 	unblock_signals();
 }
 

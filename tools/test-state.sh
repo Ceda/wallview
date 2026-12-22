@@ -1956,6 +1956,89 @@ golden 0 "boot copy id mismatch, A fails verification: copy B" decision=copy-aga
 flip_byte "$P_STBACK" 5000
 restore golden-base
 
+planned_writes() { sed -n 's/^dry-run: write \([a-z]*\) .*/\1/p' "$1" | tr '\n' ' '; }
+state --dry-run golden-repair > "$work/dry" 2>&1 || true
+check "retry: the counter is written before the record" [ "$(planned_writes "$work/dry")" = "misc metadata " ]
+newest_copy() { shown | sed 's/.* //'; }
+cut_retry() {
+	restore "$1"
+	cmdline=$CMDLINE_GOLDEN
+	fault_env=(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=$2)
+	run 137 "$1: retry cut after write $2" golden-repair
+	fault_env=()
+	cmdline=$CMDLINE_A
+}
+run 0 "retry cuts: B is still installing" --admin slot-set B status=installing
+snapshot retry-installing
+restore golden-base
+cmdline=$CMDLINE_A
+fault_env=(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=1)
+run 137 "retry cuts: set-primary B cut after its first record write" set-primary B
+fault_env=()
+snapshot retry-pending
+for base in retry-installing retry-pending; do
+	restore "$base"
+	written=$((1 - $(newest_copy)))
+	before=$(records_hash)
+	for cut in 1 2; do
+		cut_retry "$base" "$cut"
+		[ "$cut" = 2 ] || check "$base: cut after write 1: both records unchanged" [ "$(records_hash)" = "$before" ]
+		check "$base: cut after write $cut: tries 0" [ "$(loader_tries)" = 0 ]
+		stays_in_service "$base: cut after write $cut"
+		expect_values "$base: cut after write $cut: A confirmed itself" primary=A slot_a_status=good retry=0 repair_counter=0 copy_pending=0 tries=0
+		cut_retry "$base" "$cut"
+		flip_byte "$P_METADATA" $((written * 4096 + 100))
+		stays_in_service "$base: cut after write $cut, copy $written torn"
+		check "$base: cut after write $cut, copy $written torn: both copies say the same" mirrored
+		state_tool=io-fault
+		for copy in 0 1; do
+			cut_retry "$base" "$cut"
+			records=$(records_hash)
+			fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+			stays_in_service "$base: cut after write $cut, copy $copy unreadable"
+			fault_env=()
+			check "$base: cut after write $cut, copy $copy unreadable: no record write" [ "$(records_hash)" = "$records" ]
+		done
+		unset state_tool
+	done
+	restore "$base"
+	cmdline=$CMDLINE_GOLDEN
+	state_tool=io-fault
+	fault_env=(FAIL_RECORD_WRITE=1)
+	run 3 "$base: retry with a failing record write: exit 3" golden-repair
+	fault_env=()
+	unset state_tool
+	cmdline=$CMDLINE_A
+	check "$base: retry with a failing record write: both records unchanged" [ "$(records_hash)" = "$before" ]
+	stays_in_service "$base: retry with a failing record write"
+done
+starts_golden_next() {
+	local label=$1
+	if loader_start && loader_start && ! loader_start; then ok "$label"; else not_ok "$label" "tries $(loader_tries)"; fi
+}
+for base in retry-installing golden-base; do
+	restore "$base"
+	before=$(records_hash)
+	for number in 1 2 3; do
+		cmdline=$CMDLINE_GOLDEN
+		fault_env=(WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=1)
+		run_says 137 "$base: cut retry $number" "decision=retry" golden-repair
+		fault_env=()
+		starts_golden_next "$base: cut retry $number: two starts of A, then golden"
+	done
+	check "$base: three cut retries leave both records unchanged" [ "$(records_hash)" = "$before" ]
+	golden 0 "$base: the first retry that is not cut" decision=retry action=retry boot_copy=A
+	expect_values "$base: the first retry that is not cut sets the flag" retry=1 repair_counter=1 tries=0
+	starts_golden_next "$base: after the finished retry: two starts of A, then golden"
+	if [ "$base" = golden-base ]; then
+		golden 0 "$base: no further retry, B is copied" decision=switch action=copy source=B switched=1
+	else
+		golden 1 "$base: no further retry, rescue" decision=switch action=rescue
+	fi
+done
+cmdline=$CMDLINE_GOLDEN
+restore golden-base
+
 cmdline="$CMDLINE_GOLDEN wallview.test=1"
 zero_boot_copy
 before=$(fingerprint)
