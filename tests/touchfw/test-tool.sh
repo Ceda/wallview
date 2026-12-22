@@ -439,6 +439,12 @@ test_tools_absent() {
 	check "the build machine was used" [ ! -e "$T/limactl-called" ]
 	expect 1 "$TOOL" build
 	check "build does not use the build machine" [ -e "$T/limactl-called" ]
+	check "build does not use the usual compiler" grep -qx build/br/host/bin/aarch64-none-linux-gnu-gcc "$T/limactl-called"
+	rm "$T/limactl-called"
+	export WALLVIEW_TOUCHFW_CC=other/gcc
+	expect 1 "$TOOL" build
+	unset WALLVIEW_TOUCHFW_CC
+	check "build ignores WALLVIEW_TOUCHFW_CC" grep -qx other/gcc "$T/limactl-called"
 	rm "$T/limactl-called"
 }
 
