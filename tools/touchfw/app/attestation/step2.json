@@ -1,11 +1,11 @@
 {
  "format": 1,
  "step": "step2",
- "date": "2026-12-07",
- "source_sha256": "c921cf49822ccc7b9ba6d8d380ec3c56964d64835855b59df3aa7d1c27565e25",
+ "date": "2026-12-22",
+ "source_sha256": "80448c9b9a21be7f48bc03c310be5e0f112dc9ca5987b59ad90ab314915c6a9c",
  "variant": "vendor",
  "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
- "image_sha256": "2998f3ab9a838e86227f473f0af8e3ae840b576881a638e81837303e675fcfe1",
+ "image_sha256": "2838b6d3647cf902e61c9d725de99ccfbe2fdbf9a122d1de8fee4d57a105c2b2",
  "rom_sha256": "d677c79c8aa0ce3113d5f4ff7a9e3a92afc4ff5a5f84ac9276a7e8e7488deb25",
  "python": "3.15.2",
  "platform": "Darwin arm64",
@@ -34,24 +34,24 @@
    "host_content_digest": "8f839ab4942a8bf6",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ]
    ],
    "int_edge_count": 2,
-   "first_frame_ms": 48.195,
+   "first_frame_ms": 48.045,
    "mean_period_ms": 9.937,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 0,
@@ -75,45 +75,45 @@
     "INT high only after noise_stat_cm of its frame": true,
     "proximity off without a D04B write": true
    },
-   "frames": 499,
+   "frames": 500,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "155e386376d568e2",
+   "host_content_digest": "1fb4c9d715397c1e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     730.584,
+     730.227,
      0
     ],
     [
-     747.813,
+     747.444,
      1
     ],
     [
-     748.389,
+     748.011,
      0
     ],
     [
-     764.005,
+     763.617,
      1
     ]
    ],
-   "int_edge_count": 629,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 16.962,
+   "int_edge_count": 631,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 16.943,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
@@ -136,50 +136,50 @@
     "no finding, fault or unexpected reset": true,
     "proximity enabled by the D04B write: only 0x80 and 0x81 after it": true
    },
-   "frames": 586,
+   "frames": 582,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "5f80cfc2122c1177",
+   "host_content_digest": "1a53fb9ceb35bd0e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     728.972,
+     728.701,
      0
     ],
     [
-     743.776,
+     742.655,
      1
     ],
     [
-     744.369,
+     743.25,
      0
     ],
     [
-     758.335,
+     758.035,
      1
     ]
    ],
-   "int_edge_count": 330,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.662,
+   "int_edge_count": 328,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 12.75,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 45,
+    "row_spread": 37,
     "neg_peak": 6000
    },
    "palm_holdoff_max": 59,
@@ -205,43 +205,43 @@
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "53aa4c0a62e0ba23",
+   "host_content_digest": "bf2f8df166073166",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     756.236,
+     755.884,
      0
     ],
     [
-     756.639,
+     756.286,
      1
     ],
     [
-     1369.208,
+     1371.189,
      0
     ],
     [
-     1369.61,
+     1371.592,
      1
     ]
    ],
-   "int_edge_count": 26,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.993,
+   "int_edge_count": 28,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 13.001,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 59,
@@ -276,24 +276,24 @@
    "host_content_digest": "8f839ab4942a8bf6",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ]
    ],
    "int_edge_count": 2,
-   "first_frame_ms": 48.195,
+   "first_frame_ms": 48.045,
    "mean_period_ms": 9.937,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 0,
@@ -317,45 +317,45 @@
     "INT high only after noise_stat_cm of its frame": true,
     "proximity off without a D04B write": true
    },
-   "frames": 499,
+   "frames": 500,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "155e386376d568e2",
+   "host_content_digest": "1fb4c9d715397c1e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     730.584,
+     730.227,
      0
     ],
     [
-     747.813,
+     747.444,
      1
     ],
     [
-     748.389,
+     748.011,
      0
     ],
     [
-     764.005,
+     763.617,
      1
     ]
    ],
-   "int_edge_count": 629,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 16.962,
+   "int_edge_count": 631,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 16.943,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
@@ -378,50 +378,50 @@
     "no finding, fault or unexpected reset": true,
     "proximity enabled by the D04B write: only 0x80 and 0x81 after it": true
    },
-   "frames": 586,
+   "frames": 582,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "5f80cfc2122c1177",
+   "host_content_digest": "1a53fb9ceb35bd0e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     728.972,
+     728.701,
      0
     ],
     [
-     743.776,
+     742.655,
      1
     ],
     [
-     744.369,
+     743.25,
      0
     ],
     [
-     758.335,
+     758.035,
      1
     ]
    ],
-   "int_edge_count": 330,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.662,
+   "int_edge_count": 328,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 12.75,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 45,
+    "row_spread": 37,
     "neg_peak": 6000
    },
    "palm_holdoff_max": 59,
@@ -447,43 +447,43 @@
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "53aa4c0a62e0ba23",
+   "host_content_digest": "bf2f8df166073166",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     756.236,
+     755.884,
      0
     ],
     [
-     756.639,
+     756.286,
      1
     ],
     [
-     1369.208,
+     1371.189,
      0
     ],
     [
-     1369.61,
+     1371.592,
      1
     ]
    ],
-   "int_edge_count": 26,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.993,
+   "int_edge_count": 28,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 13.001,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 59,
@@ -518,24 +518,24 @@
    "host_content_digest": "8f839ab4942a8bf6",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ]
    ],
    "int_edge_count": 2,
-   "first_frame_ms": 48.195,
+   "first_frame_ms": 48.045,
    "mean_period_ms": 9.937,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 0,
@@ -559,45 +559,45 @@
     "INT high only after noise_stat_cm of its frame": true,
     "proximity off without a D04B write": true
    },
-   "frames": 499,
+   "frames": 500,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "155e386376d568e2",
+   "host_content_digest": "1fb4c9d715397c1e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     730.584,
+     730.227,
      0
     ],
     [
-     747.813,
+     747.444,
      1
     ],
     [
-     748.389,
+     748.011,
      0
     ],
     [
-     764.005,
+     763.617,
      1
     ]
    ],
-   "int_edge_count": 629,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 16.962,
+   "int_edge_count": 631,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 16.943,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 0,
     "palm_holdoff": 0,
@@ -620,50 +620,50 @@
     "no finding, fault or unexpected reset": true,
     "proximity enabled by the D04B write: only 0x80 and 0x81 after it": true
    },
-   "frames": 586,
+   "frames": 582,
    "findings": [],
    "reset_causes": [
     "reset line"
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "5f80cfc2122c1177",
+   "host_content_digest": "1a53fb9ceb35bd0e",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     728.972,
+     728.701,
      0
     ],
     [
-     743.776,
+     742.655,
      1
     ],
     [
-     744.369,
+     743.25,
      0
     ],
     [
-     758.335,
+     758.035,
      1
     ]
    ],
-   "int_edge_count": 330,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.662,
+   "int_edge_count": 328,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 12.75,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 45,
+    "row_spread": 37,
     "neg_peak": 6000
    },
    "palm_holdoff_max": 59,
@@ -689,43 +689,43 @@
    ],
    "unexpected_resets": [],
    "host_errors": 0,
-   "host_content_digest": "53aa4c0a62e0ba23",
+   "host_content_digest": "bf2f8df166073166",
    "int_edges_ms": [
     [
-     273.477,
+     273.171,
      0
     ],
     [
-     285.587,
+     285.269,
      1
     ],
     [
-     756.236,
+     755.884,
      0
     ],
     [
-     756.639,
+     756.286,
      1
     ],
     [
-     1369.208,
+     1371.189,
      0
     ],
     [
-     1369.61,
+     1371.592,
      1
     ]
    ],
-   "int_edge_count": 26,
-   "first_frame_ms": 48.195,
-   "mean_period_ms": 12.993,
+   "int_edge_count": 28,
+   "first_frame_ms": 48.045,
+   "mean_period_ms": 13.001,
    "frame_order_problems": [],
-   "row_spread_before_first_ref_minus_raw_ends_ms": 11.687,
+   "row_spread_before_first_ref_minus_raw_ends_ms": 11.679,
    "end_state": {
     "d04b": 128,
     "palm_holdoff": 0,
     "raised_frames": 0,
-    "row_spread": 64,
+    "row_spread": 42,
     "neg_peak": 1000
    },
    "palm_holdoff_max": 59,
@@ -775,26 +775,26 @@
     "80"
    ],
    "state_changes_ms": [
-    1018.373,
-    1830.044,
-    2221.975,
-    2719.823
+    1018.036,
+    1831.271,
+    2223.204,
+    2720.675
    ],
    "pulses_ms": [
     [
-     1017.986,
+     1017.649,
      0.386
     ],
     [
-     1829.657,
+     1830.884,
      0.386
     ],
     [
-     2221.588,
+     2222.817,
      0.386
     ],
     [
-     2719.436,
+     2720.289,
      0.386
     ]
    ],
@@ -802,18 +802,28 @@
    "findings": []
   },
   {
-   "name": "step2 stack high-water (idle, recal, palm, every instruction)",
-   "high_water": {
-    "idle": 244,
-    "recal": 552,
-    "palm": 560
-   },
-   "static_peak": 716,
+   "name": "step2 proximity against the vendor image: every RAM and IO read and write, ROM call and return at the vendor's cycle, on every path",
    "pass": true,
    "items": {
-    "high-water 244 bytes in idle within the static peak 716": true,
-    "high-water 552 bytes in recal within the static peak 716": true,
-    "high-water 560 bytes in palm within the static peak 716": true
+    "416 proximity runs (host-test cases and random node maps)": true,
+    "every run equal to the vendor's (22 distinct vendor access sequences)": true
+   },
+   "differing_runs": 0,
+   "first_difference": null
+  },
+  {
+   "name": "step2 stack high-water (idle, recal, palm, every instruction)",
+   "high_water": {
+    "idle": 284,
+    "recal": 512,
+    "palm": 556
+   },
+   "static_peak": 696,
+   "pass": true,
+   "items": {
+    "high-water 284 bytes in idle within the static peak 696": true,
+    "high-water 512 bytes in recal within the static peak 696": true,
+    "high-water 556 bytes in palm within the static peak 696": true
    }
   }
  ]
