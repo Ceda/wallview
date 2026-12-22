@@ -6,7 +6,7 @@ Most steps below were written for the development setup. Two layouts exist: the 
 
 ## Safety first
 
-The current [legacy layout check](bring-up-guide.md#legacy-layout-check) refuses the legacy installer, BCB changes and counter resets on A/B or ambiguous media. Older copies can still perform the dangerous operations described below. Keep the running rescue system intact if the check refuses. A one-shot boot does not verify the loader or the slots. If only the BCB is missing, stop and seek review. Do not use `wallview-boot linux` on A/B, bypass the guard or rewrite the loader. USB repair of confirmed loader damage cannot restore `cache`.
+The current [legacy layout check](bring-up-guide.md#legacy-layout-check) refuses the legacy installer, BCB changes and counter resets on A/B or ambiguous media. Older copies can still perform the dangerous operations described below. Keep the running rescue system intact if the check refuses. A one-shot boot does not verify the loader or the slots. The one BCB change allowed on A/B is restoring a [lost boot command](#lost-boot-command-on-ab) with the SHA-256 of the installed loader. Do not bypass the guard or rewrite the loader. USB repair of confirmed loader damage cannot restore `cache`.
 
 - **The panel runs on mains voltage (230 V AC).** Switch it off at the breaker before you take it off the wall, and never connect mains while it is open ([bring-up guide](bring-up-guide.md#what-you-need)). Everything that needs USB or the BOOT button needs the panel opened.
 - **These steps can leave the panel without a way back. Do not take them to "try something":**
@@ -31,10 +31,36 @@ The current [legacy layout check](bring-up-guide.md#legacy-layout-check) refuses
 
 SSH runs on every image, but CI and release images have no key built in: it is read from `/data/wallview/ssh/authorized_keys`, and the planned way to add one (a confirmation on the panel, [production image](ota.md#production-image-and-development-access)) is not built yet. Steps marked **(SSH)** need a local build with `local/ssh/authorized_keys` or a key already on `/data`.
 
+## Lost boot command on A/B
+
+The boot command is the text `boot-recovery` in `misc`, at offset 0 and at offset 16384. The vendor U-Boot reads the one at 16 KiB and starts the loader in `recovery` while it is there. Without it the next start is the vendor's own, which after the A/B migration is expected not to start the panel (not tried).
+
+**(SSH)** `wallview-boot status` only reads. Its last line is one of:
+
+- `boot command: ok`: both places hold the command.
+- `boot command: missing`: one or both are empty.
+- `boot command: unexpected`: one of them holds something else or cannot be read. The tool does not overwrite it: do not restart, and open an issue.
+
+If `status` prints no `boot command:` line, the tool in this image is older: do not run `linux` with it, because it either refuses A/B or writes without any check.
+
+When the line says `missing`, run on the panel **(SSH)**:
+
+```
+wallview-boot linux <SHA-256 of the installed loader>
+wallview-boot status
+```
+
+**Do not restart the panel and do not cut power until `status` says `boot command: ok`.**
+
+The SHA-256 comes from the record kept when the loader was installed ([before anything goes wrong](#before-anything-goes-wrong), item 6), or from `sha256sum` of the kept image file on your computer. Do not take it from `status` and do not compute it from `recovery` now: it has to prove that `recovery` still holds what you installed. Without the record leave the BCB as it is and open an issue.
+
+The command writes only when all of this holds, and otherwise refuses with nothing written: it runs in an A/B slot or in golden, not in a test boot; the partitions are the panel's; no other tool holds the state lock; in golden there is a state record; each of the two places is empty or already holds the command; the loader image in `recovery` has a usable header, the given SHA-256 and an id that matches its content; its device tree starts at block 13 of the resource image, is the vendor's and is byte for byte the one in `boot`. It then writes only the empty places, the one at 16 KiB first, and reads each back. Exit status 3 means that a write failed or did not read back: do not restart and do not cut power, and run the command again until `status` says `boot command: ok`.
+
 ## Find the symptom
 
 | Symptom | Go to |
 |---|---|
+| `wallview-boot status` says `boot command: missing` or `unexpected` | [Lost boot command on A/B](#lost-boot-command-on-ab) |
 | Panel restarts again and again | [Boot loop](#boot-loop) |
 | An update failed or was rolled back | [Update failed](#update-failed-or-rolled-back) |
 | "Installing" or "verifying" does not end | [Stuck in an update](#stuck-in-an-update) |

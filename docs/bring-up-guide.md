@@ -162,7 +162,7 @@ The loader and the slots currently contain the same image; the loader is a separ
 
 ## Autoboot, slots and fallbacks
 
-This section describes the legacy layout, which a panel set up with this guide has. On the A/B layout, after the [migration](ota.md#migration-of-the-development-panel), `cache` 0–64 MiB holds the boot copy of the active slot, golden is a rescue system that repairs the boot copy and retries or switches slots, golden resets the counter itself, as do the good slot's mark-good and `wallview-state userspace-up` ([counter writers](ota.md#counter-writers)), and updates are RAUC bundles. The [legacy commands](#legacy-layout-check) refuse A/B.
+This section describes the legacy layout, which a panel set up with this guide has. On the A/B layout, after the [migration](ota.md#migration-of-the-development-panel), `cache` 0–64 MiB holds the boot copy of the active slot, golden is a rescue system that repairs the boot copy and retries or switches slots, golden resets the counter itself, as do the good slot's mark-good and `wallview-state userspace-up` ([counter writers](ota.md#counter-writers)), and updates are RAUC bundles. The [legacy commands](#legacy-layout-check) refuse A/B, except `linux <loader SHA-256>`, which has its own checks there ([lost boot command](recovery.md#lost-boot-command-on-ab)).
 
 For an assembled panel (no BOOT button, no USB, mains power) the BCB `boot-recovery` is written to `misc`; U-Boot then selects `recovery` on every power-up, still running on the vendor DTB. BOOT + PC still gives Loader mode with the BCB set (tested).
 
