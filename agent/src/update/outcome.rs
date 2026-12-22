@@ -46,6 +46,7 @@ pub struct SlotState {
 pub struct Status {
     pub booted: Option<Slot>,
     pub valid: bool,
+    pub copy_fault: Option<String>,
     pub primary: Option<Slot>,
     pub switched_by_golden: Option<bool>,
     pub a: SlotState,
@@ -60,6 +61,11 @@ impl Status {
             match key {
                 "booted" => status.booted = Slot::parse(value),
                 "record" => status.valid = value == "valid",
+                "record_copy_0" | "record_copy_1" if matches!(value, "read-error" | "unknown-format") => {
+                    let copy = if key == "record_copy_0" { 0 } else { 1 };
+                    let fault = if value == "read-error" { "cannot be read" } else { "has an unknown format" };
+                    status.copy_fault = Some(format!("A/B state copy {copy} {fault}. Operator recovery required."));
+                }
                 "primary" => status.primary = Slot::parse(value),
                 "switched_by_golden" => status.switched_by_golden = match value {
                     "0" => Some(false),
@@ -75,6 +81,7 @@ impl Status {
                 _ => {}
             }
         }
+        status.valid &= status.copy_fault.is_none();
         status
     }
 
@@ -86,6 +93,9 @@ impl Status {
     }
 
     pub fn ready_for_change(&self) -> Result<Slot, String> {
+        if let Some(reason) = &self.copy_fault {
+            return Err(reason.clone());
+        }
         if !self.valid {
             return Err("the A/B state record is not valid".into());
         }
@@ -321,6 +331,9 @@ pub fn resolve(status: Option<&Status>, pending: Option<&Pending>, reported_swit
     if let Some(record) = pending.filter(|_| install == InstallState::Writing) {
         return Resolution::Unknown(format!("the update to {} has not finished writing slot {}", record.version, record.slot.letter()));
     }
+    if let Some(reason) = status.and_then(|status| status.copy_fault.as_ref()) {
+        return Resolution::Unknown(reason.clone());
+    }
     let unreadable = |reason: &str| if pending.is_some() { Resolution::Unknown(reason.into()) } else { Resolution::Nothing };
     let Some(status) = status.filter(|status| status.valid) else {
         return unreadable("the A/B state record cannot be read");
@@ -415,6 +428,49 @@ mod tests {
         assert_eq!(Status::parse("record=valid\n").switched_by_golden, None);
         assert_eq!(Status::parse("record=valid\nswitched_by_golden=?\n").switched_by_golden, None);
         assert_eq!(Status::parse("booted=none\n").booted, None);
+    }
+
+    #[test]
+    fn a_copy_fault_blocks_changes_and_surfaces_even_without_a_pending_update() {
+        let update = pending(Kind::Install, "2026.12.0", "", Slot::A);
+        for (fault, detail) in [("record_copy_0=read-error", "copy 0 cannot be read"), ("record_copy_1=unknown-format", "copy 1 has an unknown format")] {
+            let status = Status::parse(&format!("{fault}\nrecord=valid\nbooted=A\nprimary=A\nslot_a_status=good\n"));
+            assert!(!status.valid);
+            let reason = status.ready_for_change().unwrap_err();
+            assert!(reason.contains(detail));
+            assert_eq!(resolve(Some(&status), Some(&update), None, "", InstallState::Idle), Resolution::Unknown(reason.clone()));
+            assert_eq!(resolve(Some(&status), None, None, "", InstallState::Idle), Resolution::Unknown(reason));
+        }
+        assert!(Status::parse("record=valid\nrecord_copy_0=invalid\nrecord_copy_1=valid\n").valid);
+    }
+
+    #[test]
+    fn writing_defers_copy_faults_until_idle_and_faults_block_trial_inference() {
+        let update = pending(Kind::Install, "2026.12.1", "2026.12.0", Slot::B);
+        for a in ["valid", "read-error", "unknown-format"] {
+            for b in ["valid", "read-error", "unknown-format"] {
+                if a == "valid" && b == "valid" {
+                    continue;
+                }
+                let record = if a == "valid" || b == "valid" { "valid" } else { "invalid" };
+                for (flag, expected) in [("", None), ("switched_by_golden=0", Some(false)), ("switched_by_golden=1", Some(true)), ("switched_by_golden=?", None)] {
+                    let state = Status::parse(&format!(
+                        "record_copy_0={a}\nrecord_copy_1={b}\nrecord={record}\nbooted=A\nprimary=A\nslot_a_status=good\nslot_b_status=bad\nslot_b_reason=trial-failed\nslot_b_version=2026.12.1\n{flag}\n"
+                    ));
+                    assert_eq!(state.switched_by_golden, expected);
+                    assert!(!state.valid);
+                    let reason = state.ready_for_change().unwrap_err();
+                    assert!(reason.contains("Operator recovery"));
+                    let writing = resolve(Some(&state), Some(&update), None, "", InstallState::Writing);
+                    assert!(matches!(writing, Resolution::Unknown(message) if message.contains("has not finished writing")));
+                    for idle in [InstallState::IdleOnInstallBoot, InstallState::Idle] {
+                        for pending in [Some(&update), None] {
+                            assert_eq!(resolve(Some(&state), pending, None, "", idle), Resolution::Unknown(reason.clone()));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
