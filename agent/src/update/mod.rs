@@ -1,15 +1,17 @@
 pub mod channel;
 mod install;
+pub(crate) use install::rauc_busy;
 pub mod outcome;
 
 use std::fs::{self, File};
 use std::io::Read;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::operation::{Gate, Kind as Operation, Reservation};
 use crate::{clock, command, incidents, os_release, storage};
 use channel::{Channel, Hold, Offer, Verdict};
 use outcome::{Finished, Kind, Outcome, Pending, Phase, Resolution, Slot, Status};
@@ -26,7 +28,6 @@ const TOOL_LIMIT: Duration = Duration::from_secs(10);
 const SET_PRIMARY_LIMIT: Duration = Duration::from_secs(300);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 const RESTART_DELAY: Duration = Duration::from_secs(3);
-const RESTART_GRACE: Duration = Duration::from_secs(120);
 const REBOOT_HOLD_SECONDS: &str = "900";
 const VERIFY_INTERVAL: Duration = Duration::from_secs(10);
 const WAIT_INTERVAL: Duration = Duration::from_secs(60);
@@ -172,6 +173,20 @@ fn read_pending() -> std::io::Result<Option<Pending>> {
     read_record(PENDING_FILE, Pending::parse)
 }
 
+pub(crate) fn pending_change() -> Result<Option<Pending>, &'static str> {
+    read_pending().map_err(|_| "Cannot read the pending OS change. Check update-pending over SSH.")
+}
+
+fn first_boot_due(busy: Option<bool>, status: Option<&Status>, pending: &Pending, running: &str) -> bool {
+    let install = if busy == Some(false) { outcome::InstallState::Idle } else { outcome::InstallState::Writing };
+    matches!(outcome::resolve(status, Some(pending), None, running, install), Resolution::Waiting(_))
+}
+
+pub(crate) fn awaits_first_boot(pending: &Pending) -> bool {
+    let busy = install::rauc_busy();
+    first_boot_due(busy, read_status().as_ref(), pending, os_release::version_or_unknown())
+}
+
 fn write_pending(pending: &Pending) -> Result<(), String> {
     if !storage::ready() {
         return Err("/data is not ready to record the update".into());
@@ -229,11 +244,12 @@ struct Writer {
     next_renewal: Duration,
     polling: bool,
     held: bool,
+    reservation: Option<Reservation>,
 }
 
 impl Writer {
     fn new(start: Instant, grace: Duration) -> Self {
-        Self { identity: Identity::default(), start, grace, next_renewal: Duration::ZERO, polling: false, held: false }
+        Self { identity: Identity::default(), start, grace, next_renewal: Duration::ZERO, polling: false, held: false, reservation: None }
     }
 
     fn identify(&mut self, id: &str, saved: &str, current: Option<&str>, following: bool) -> InstallBoot {
@@ -353,6 +369,11 @@ impl Live {
     fn new(phase: Phase, version: &str, detail: impl Into<String>, progress: Option<f32>) -> Live {
         Live { phase, version: version.into(), detail: outcome::one_line(&detail.into()), progress }
     }
+
+    fn awaiting_restart(version: &str) -> Live {
+        let detail = format!("{version} starts at the next restart. Press Restart to start it.");
+        Live::new(Phase::Installing, version, detail, None)
+    }
 }
 
 struct State {
@@ -373,8 +394,6 @@ struct Shared {
     wake: Condvar,
     store: Mutex<()>,
     changes: AtomicU64,
-    changing: AtomicBool,
-    restarted: Mutex<Option<Instant>>,
 }
 
 struct Job {
@@ -386,6 +405,7 @@ struct Job {
 #[derive(Clone)]
 pub struct Update {
     shared: Arc<Shared>,
+    pub(crate) operations: Gate,
 }
 
 impl Update {
@@ -394,6 +414,7 @@ impl Update {
         let settings = fs::read_to_string(SETTINGS_FILE).map_or_else(|_| Settings::defaults(development), |text| Settings::parse(&text, development));
         let next = settings.automatic.then(|| Instant::now() + START_JITTER.mul_f64(random_fraction()));
         Update {
+            operations: Gate::shared(),
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     settings,
@@ -410,31 +431,12 @@ impl Update {
                 wake: Condvar::new(),
                 store: Mutex::new(()),
                 changes: AtomicU64::new(0),
-                changing: AtomicBool::new(false),
-                restarted: Mutex::new(None),
             }),
         }
     }
 
-    pub fn changing_os(&self) -> bool {
-        self.shared.changing.load(Ordering::SeqCst) || self.restart_pending() || install::rauc_busy() == Some(true)
-    }
-
-    fn restart_pending(&self) -> bool {
-        self.shared.restarted.lock().unwrap().is_some_and(|since| since.elapsed() < RESTART_GRACE)
-    }
-
-    #[cfg(test)]
-    pub fn set_changing(&self, changing: bool) {
-        self.shared.changing.store(changing, Ordering::SeqCst);
-    }
-
-    fn finish_change(&self) {
-        self.shared.changing.store(false, Ordering::SeqCst);
-    }
-
     pub fn changes(&self) -> u64 {
-        self.shared.changes.load(Ordering::SeqCst)
+        self.shared.changes.load(Ordering::SeqCst).wrapping_add(self.operations.changes())
     }
 
     pub fn settings(&self) -> Settings {
@@ -559,52 +561,39 @@ impl Update {
     }
 
     pub fn install(&self) {
-        let Some((offer, hold, channel, source)) = self.begin(Live::new(Phase::Downloading, "", "checking whether the update can be installed", None), |state| {
+        let Some((reservation, (offer, hold, channel, source))) = self.begin(Operation::Install, Live::new(Phase::Downloading, "", "checking whether the update can be installed", None), |state| {
             (state.offer.clone(), state.hold.clone(), state.settings.channel, state.settings.source.clone())
         }) else {
             return;
         };
         let update = self.clone();
         thread::spawn(move || {
-            update.install_offer(offer, hold, channel, source);
-            update.finish_change();
+            update.install_offer(offer, hold, channel, source, reservation);
         });
     }
 
     pub fn previous_version(&self) {
-        if self.begin(Live::new(Phase::Installing, "", "checking whether the previous version can be started", None), |_| ()).is_some() {
+        if let Some((reservation, ())) = self.begin(Operation::Previous, Live::new(Phase::Installing, "", "checking whether the previous version can be started", None), |_| ()) {
             let update = self.clone();
             thread::spawn(move || {
-                update.switch_back();
-                update.finish_change();
+                update.switch_back(reservation);
             });
         }
     }
 
-    fn begin<T>(&self, live: Live, take: impl FnOnce(&State) -> T) -> Option<T> {
+    fn begin<T>(&self, kind: Operation, live: Live, take: impl FnOnce(&State) -> T) -> Option<(Reservation, T)> {
+        let reservation = self.operations.reserve(kind).ok()?;
         let mut state = self.shared.state.lock().unwrap();
         if state.busy {
-            crate::log_notice!("update: an update is already running, the command is ignored");
-            return None;
-        }
-        if !matches!(read_pending(), Ok(None)) {
-            crate::log_notice!("update: waiting for the earlier update record");
+            self.operations.refuse("The previous OS change is still being checked.");
             return None;
         }
         state.busy = true;
-        self.shared.changing.store(true, Ordering::SeqCst);
-        drop(state);
-        if crate::radio::flashing() {
-            self.conclude(refused("", "the radio is being flashed; try again when Radio status says it has finished"));
-            self.finish_change();
-            return None;
-        }
-        let mut state = self.shared.state.lock().unwrap();
         state.live = Some(live);
         let taken = take(&state);
         drop(state);
         self.changed();
-        Some(taken)
+        Some((reservation, taken))
     }
 
     fn show(&self, live: Live) {
@@ -640,7 +629,7 @@ impl Update {
         Ok((offer, url, booted, boot))
     }
 
-    fn install_offer(&self, offer: Option<Offer>, hold: Option<Hold>, channel: Channel, source: String) {
+    fn install_offer(&self, offer: Option<Offer>, hold: Option<Hold>, channel: Channel, source: String, reservation: Reservation) {
         let (offer, url, booted, boot) = match Update::accept(offer, hold.as_ref(), channel, &source) {
             Ok(accepted) => accepted,
             Err(finished) => return self.conclude(finished),
@@ -663,11 +652,11 @@ impl Update {
             recorded = result.is_ok() || self.owns_pending(&pending);
             result
         }) {
-            Ok(()) => self.restart(&version, format!("{version} is written to slot {}, restarting", target.letter()), &format!("update to {version}")),
+            Ok(()) => self.restart(reservation, &version, format!("{version} is written to slot {}, restarting", target.letter()), &format!("update to {version}")),
             Err(failure) if failure.uncertain => {
                 crate::log_warning!("update: the install of {version} has an uncertain ending: {}", failure.reason);
                 self.show(Live::new(Phase::Unknown, &version, format!("{}; waiting for RAUC", outcome::one_line(&failure.reason)), None));
-                self.follow(&pending);
+                self.follow(&pending, reservation);
             }
             Err(failure) => {
                 if failure.written {
@@ -679,7 +668,7 @@ impl Update {
         }
     }
 
-    fn switch_back(&self) {
+    fn switch_back(&self, reservation: Reservation) {
         let running = os_release::version_or_unknown().to_string();
         let accepted = ready_for_change().and_then(|booted| {
             let status = read_status().ok_or("cannot read the A/B state")?;
@@ -709,10 +698,10 @@ impl Update {
             let failure = failed(&version, format!("cannot make slot {} the primary slot", target.letter()));
             return self.conclude(Finished { id: Some(pending.id), ..failure });
         }
-        self.restart(&version, format!("{version} starts from slot {}, restarting", target.letter()), &format!("Previous version {version}"));
+        self.restart(reservation, &version, format!("{version} starts from slot {}, restarting", target.letter()), &format!("Previous version {version}"));
     }
 
-    fn restart(&self, version: &str, detail: String, reason: &str) {
+    fn restart(&self, reservation: Reservation, version: &str, detail: String, reason: &str) {
         self.show(Live::new(Phase::Installing, version, detail, None));
         release_reboots();
         crate::log_notice!("update: restarting for {reason}");
@@ -720,13 +709,17 @@ impl Update {
         command::run("wallview-log", &["shutdown", "--by", "update", reason], SHUTDOWN_LIMIT);
         let restarted = Command::new("reboot").status().is_ok_and(|status| status.success());
         if restarted {
-            *self.shared.restarted.lock().unwrap() = Some(Instant::now());
+            reservation.restarting();
         } else {
             crate::log_warning!("update: the restart failed");
         }
         let mut state = self.shared.state.lock().unwrap();
         state.busy = false;
-        state.live = Some(Live::new(Phase::Installing, version, format!("{version} starts at the next restart"), None));
+        state.live = Some(if restarted {
+            Live::new(Phase::Installing, version, format!("{version} starts at the next restart"), None)
+        } else {
+            Live::awaiting_restart(version)
+        });
         drop(state);
         self.changed();
     }
@@ -922,7 +915,12 @@ impl Update {
                 (None, None)
             }
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
-            Resolution::Waiting(version) => (Some(Live::new(Phase::Installing, &version, format!("{version} starts at the next restart"), None)), Some(WAIT_INTERVAL)),
+            Resolution::Waiting(version) => {
+                if let Some(watch) = writer.as_mut() {
+                    watch.reservation = None;
+                }
+                (Some(Live::awaiting_restart(&version)), Some(WAIT_INTERVAL))
+            }
             Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(poll)),
             Resolution::Finished(finished) => {
                 self.conclude(finished);
@@ -939,8 +937,9 @@ impl Update {
         interval
     }
 
-    fn follow(&self, pending: &Pending) {
+    fn follow(&self, pending: &Pending, reservation: Reservation) {
         let mut watch = Writer::new(Instant::now(), START_GRACE);
+        watch.reservation = Some(reservation);
         watch.renew();
         let mut writer = Some(watch);
         while let Some(interval) = self.settle(Some(pending), &mut writer) {
@@ -1098,6 +1097,29 @@ mod tests {
         assert!(!writer.waiting(Some(false), start + Duration::from_secs(2)));
         let mut absent = Writer::new(start, Duration::from_secs(3));
         assert!(!absent.waiting(Some(false), start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn only_a_written_change_on_an_idle_installer_awaits_its_first_boot() {
+        let status = |primary: &str, booted: &str, target: &str| {
+            Status::parse(&format!(
+                "booted=A\nrecord=valid\nprimary={primary}\nswitched_by_golden=0\nslot_a_status={booted}\nslot_a_version=2026.12.0\nslot_b_status={target}\nslot_b_reason=none\nslot_b_version=2026.12.1\n"
+            ))
+        };
+        let waiting = status("B", "good", "trial");
+        for kind in [Kind::Install, Kind::Previous] {
+            let pending = new_pending(kind, "2026.12.1", "2026.12.0", Slot::B, "0123abcd".into());
+            let due = |busy, status: Option<&Status>| first_boot_due(busy, status, &pending, "2026.12.0");
+            assert!(due(Some(false), Some(&waiting)));
+            assert!(!due(Some(true), Some(&waiting)));
+            assert!(!due(None, Some(&waiting)));
+            assert!(!due(Some(false), None));
+            assert!(!due(Some(false), Some(&Status { valid: false, ..waiting.clone() })));
+            assert!(!due(Some(false), Some(&Status { booted: None, ..waiting.clone() })));
+            for other in [status("A", "good", "trial"), status("A", "good", "installing"), status("B", "trial", "good"), status("B", "good", "bad")] {
+                assert!(!due(Some(false), Some(&other)), "{other:?}");
+            }
+        }
     }
 
     fn offer(version: &str) -> Offer {
