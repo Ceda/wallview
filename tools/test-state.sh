@@ -1734,10 +1734,11 @@ cmdline="rauc.slot=A $CMD_b wallview.slot=primary"
 section "golden decisions"
 snapshot pre-golden
 cmdline_before_golden=$cmdline
+golden_options=()
 golden() {
 	local expected=$1 label=$2 pair status=0 mismatch=""
 	shift 2
-	state golden-repair > "$work/out" 2> "$work/err" || status=$?
+	state golden-repair "${golden_options[@]}" > "$work/out" 2> "$work/err" || status=$?
 	[ "$status" = "$expected" ] || mismatch=" exit $status (want $expected)"
 	for pair in "$@"; do
 		grep -qxF -- "$pair" "$work/out" || mismatch="$mismatch missing $pair"
@@ -2048,6 +2049,251 @@ check "wallview.test=1: golden wrote nothing" [ "$(fingerprint)" = "$before" ]
 restore golden-base
 cmdline=$cmdline_before_golden
 restore pre-golden
+
+section "golden with one unreadable record copy"
+golden_return() {
+	golden_options=(--unreadable-copy)
+	golden "$@"
+	golden_options=()
+}
+slot_of() { if [ "$1" = A ]; then echo a; else echo b; fi; }
+slot_cmdline() { if [ "$1" = A ]; then echo "$CMDLINE_A"; else echo "$CMDLINE_B"; fi; }
+in_service() {
+	local image
+	image=$(slot_of "$2")
+	expect_loader "$1: the frozen loader boots $2" "$image" "$(slot_cmdline "$2" | sed 's/ wallview\.slot=primary$//')"
+	cmdline=$(slot_cmdline "$2")
+	stays_in_service "$1: $2"
+	cmdline=$CMDLINE_GOLDEN
+}
+returns_to() {
+	local slot=$1 action=$2 label="copy $copy unreadable: $3" records
+	shift 3
+	records=$(records_hash)
+	golden_return 0 "$label: $action $slot" decision=read-error "action=$action" "source=$slot" "$@"
+	check "$label: tries 0, no record write" [ "$(records_hash) $(loader_tries)" = "$records 0" ]
+	in_service "$label" "$slot"
+	check "$label: no record write in service" [ "$(records_hash)" = "$records" ]
+}
+keeps_rescue() {
+	local label="copy $copy unreadable: $1" before
+	shift
+	before=$(fingerprint)
+	golden_return 1 "$label: rescue" "$@"
+	check "$label: nothing written" [ "$(fingerprint)" = "$before" ]
+}
+survivor() {
+	local base=$1 pairs=() pair
+	shift
+	restore "$base"
+	for pair in "$@"; do pairs+=("$((1 - copy)):$pair"); done
+	craft "newest=$copy" slot_a=1 slot_b=1 primary=0 flags=0 repair=0 "${pairs[@]}"
+}
+cmdline=$CMDLINE_A
+restore golden-base
+snapshot return-a
+zero_boot_copy
+snapshot return-none
+restore golden-base
+flip_byte "$P_CACHE" 3000
+snapshot return-torn
+restore golden-base
+write_image "$work/legacy.img" "$P_CACHE"
+snapshot return-legacy
+restore golden-base
+run 0 "golden return setup: the boot copy names B" set-primary B
+run 0 "golden return setup: tries 3" --admin tries 3
+snapshot return-b
+cmdline=$CMDLINE_GOLDEN
+state_tool=io-fault
+for copy in 0 1; do
+	fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+	for status in 0 1 2 3 4; do
+		survivor return-a primary=1 slot_a=3 slot_b=$status
+		returns_to A retry "A good and primary, B status $status" boot_copy=A
+		[ "$status" = 3 ] || {
+			survivor return-a primary=1 slot_a=$status slot_b=3
+			returns_to B copy "A primary with status $status, B good" boot_copy=A
+			survivor return-a primary=1 slot_a=$status slot_b=2
+			keeps_rescue "A primary with status $status, B on trial" decision=read-error action=rescue source=none
+		}
+	done
+	survivor return-a primary=1 slot_a=3 slot_b=3 flags=2
+	returns_to A retry "A good after a retry, the boot copy names A"
+	survivor return-b primary=1 slot_a=3 slot_b=3 flags=2
+	returns_to B retry "A good after a retry, the boot copy names B"
+	survivor return-none primary=1 slot_a=3 slot_b=3 flags=2
+	returns_to B copy "A good after a retry, no boot copy" boot_copy=none
+	survivor return-none primary=1 slot_a=3 slot_b=4 flags=2
+	returns_to A copy "A good after a retry, B bad, no boot copy" boot_copy=none
+	survivor return-b primary=1 slot_a=3 slot_b=3
+	returns_to A copy "A good without a retry, the boot copy names B" boot_copy=B
+	survivor return-b primary=2 slot_a=3 slot_b=2
+	returns_to A copy "failed trial of B" boot_copy=B
+	survivor return-none primary=2 slot_a=3 slot_b=2 flags=4
+	returns_to A copy "copy of B on trial cut" boot_copy=none
+	survivor return-torn primary=1 slot_a=3 slot_b=3
+	returns_to A copy "A good, damaged boot copy" boot_copy=A "boot_copy_problem=the header id does not match the content"
+	survivor return-a primary=1 slot_a=3 slot_b=3 flags=4
+	keeps_rescue "A good with a pending copy" decision=read-error action=rescue source=none \
+		"message=one record copy cannot be read and no slot is started: slot A: a pending copy keeps it from confirming its start, slot B is good"
+	survivor return-a primary=0 slot_a=3 slot_b=3
+	keeps_rescue "no primary slot" decision=read-error action=rescue source=none
+	survivor return-a primary=1 slot_a=3 slot_b=3 repair=3
+	keeps_rescue "three repairs" decision=repair-limit action=rescue
+	survivor return-legacy primary=1 slot_a=3 slot_b=3
+	keeps_rescue "boot copy without a slot" decision=legacy action=rescue-only
+
+	survivor return-b primary=2 slot_a=3 slot_b=2
+	flip_byte "$P_STBACK" 5000
+	keeps_rescue "the image of A does not verify" decision=read-error action=rescue source=none \
+		"slot_a_rejected=the header id does not match the content"
+	flip_byte "$P_STBACK" 5000
+	write_image "$work/b.slot" "$P_STBACK"
+	keeps_rescue "another image in A" decision=read-error action=rescue source=none \
+		"slot_a_rejected=the boot image does not match its references"
+	write_image "$work/a.slot" "$P_STBACK"
+	survivor return-a primary=1 slot_a=3 slot_b=3
+	flip_byte "$P_STBACK" 5000
+	keeps_rescue "the image of the primary A does not verify, B is not tried" decision=read-error action=rescue source=none
+	flip_byte "$P_STBACK" 5000
+
+	survivor return-b primary=2 slot_a=3 slot_b=2
+	before=$(fingerprint)
+	golden 1 "copy $copy unreadable: without the option rescue only" decision=read-error action=rescue-only
+	check "copy $copy unreadable: without the option nothing written" [ "$(fingerprint)" = "$before" ]
+	run_says 0 "copy $copy unreadable: golden-decide reports the return" "action=copy" golden-decide --unreadable-copy
+	check "copy $copy unreadable: golden-decide wrote nothing" [ "$(fingerprint)" = "$before" ]
+	cmdline="$CMDLINE_GOLDEN wallview.test=1"
+	golden_return 0 "copy $copy unreadable: wallview.test=1 reports the return" decision=read-error action=copy source=A
+	check "copy $copy unreadable: wallview.test=1 wrote nothing" [ "$(fingerprint)" = "$before" ]
+	cmdline=$CMDLINE_GOLDEN
+	fault_env=()
+	run 0 "tries 99 during the wait" --admin tries 99
+	fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+	keeps_rescue "tries 99" decision=rescue-hold action=rescue-only
+
+	restore return-a
+	record_copies golden.copies
+	python3 -I "$work/record.py" format "$work/golden.copies" 2 "$work/golden.format2"
+	sudo dd if="$work/golden.format2" of="$P_METADATA" bs=4096 conv=notrunc,fsync status=none
+	keeps_rescue "the other has an unknown format" decision=unknown-format action=rescue-only
+	restore return-a
+	sudo dd if=/dev/zero of="$P_METADATA" bs=512 seek=$(((1 - copy) * 8)) count=1 conv=notrunc,fsync status=none
+	keeps_rescue "the other is not valid" decision=read-error action=rescue-only "message=no valid state record can be read"
+
+	for case in "return-b copy primary=2 slot_a=3 slot_b=2" "return-a retry primary=1 slot_a=3 slot_b=3" \
+		"return-a copy-b primary=1 slot_a=3 slot_b=3 flags=2"; do
+		read -r base action fields <<< "$case"
+		slot=A
+		if [ "$action" = copy-b ]; then
+			base=return-none action=copy slot=B
+		fi
+		cut=1
+		while :; do
+			survivor "$base" $fields
+			records=$(records_hash)
+			fault_env=(FAIL_RECORD_READ=$((1 << copy)) WALLVIEW_STATE_TEST_CUT_AFTER_WRITE=$cut)
+			status=0
+			state golden-repair --unreadable-copy > "$work/out" 2> "$work/err" || status=$?
+			fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+			[ "$status" = 137 ] || break
+			check "copy $copy unreadable: $action $slot cut after write $cut: no record write" [ "$(records_hash)" = "$records" ]
+			if [ "$(loader_tries)" = 0 ]; then
+				in_service "copy $copy unreadable: $action $slot cut after the last write $cut" "$slot"
+			else
+				returns_to "$slot" "$(grep -qxF "boot_copy=$slot" <(state golden-decide --unreadable-copy) && echo retry || echo copy)" \
+					"$action $slot cut after write $cut, golden again"
+			fi
+			cut=$((cut + 1))
+		done
+		writes=1
+		[ "$action" = retry ] || writes=4
+		check "copy $copy unreadable: $action $slot: every one of the $((cut - 1)) writes was cut" [ "$status $((cut - 1 >= writes))" = "0 1" ]
+	done
+	survivor return-b primary=2 slot_a=3 slot_b=2
+	records=$(records_hash)
+	fault_env=(FAIL_RECORD_READ=$((1 << copy)) WALLVIEW_STATE_TEST_CORRUPT_READBACK=2)
+	run 3 "copy $copy unreadable: the boot copy reads back wrong: exit 3" golden-repair --unreadable-copy
+	fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+	check "copy $copy unreadable: the boot copy reads back wrong: tries and record kept" [ "$(records_hash) $(loader_tries)" = "$records 3" ]
+	returns_to A copy "after a wrong read back, golden again"
+done
+
+restore golden-base
+fault_env=(FAIL_RECORD_READ=3)
+before=$(fingerprint)
+golden_return 1 "both copies unreadable: rescue only" decision=read-error action=rescue-only "message=no valid state record can be read"
+check "both copies unreadable: nothing written" [ "$(fingerprint)" = "$before" ]
+fault_env=()
+golden_return 0 "both copies read again: the normal table" decision=retry action=retry boot_copy=A
+expect_values "both copies read again: the record is written" retry=1 repair_counter=1 tries=0
+restore golden-base
+unset state_tool
+for command in status userspace-up "set-primary A"; do
+	run 2 "usage: --unreadable-copy on $command" $command --unreadable-copy
+done
+
+cat > "$work/golden-round.sh" <<'ROUND'
+. "$WALLVIEW/initramfs/ab.sh"
+AB_RUN=$ROUND/run
+AB_KMSG=$ROUND/kmsg
+AB_TTY=$ROUND/tty
+AB_SYSRQ=$ROUND/sysrq
+AB_UPTIME=$ROUND/uptime
+AB_STATE=$ROUND/state
+sleep() {
+	if [ "$1" = "$AB_GOLDEN_TIMEOUT" ]; then
+		command sleep 60 > /dev/null 2>&1
+		return 1
+	fi
+	echo "$(($(cut -d. -f1 "$AB_UPTIME") + $1)).00 0.00" > "$AB_UPTIME"
+}
+dmesg() { :; }
+sync() { :; }
+save_log() { :; }
+ab_confirm_chain() { echo confirm >> "$ROUND/events"; }
+reboot() {
+	echo reboot >> "$ROUND/events"
+	exit 0
+}
+ab_test=""
+ab_golden
+echo rescue >> "$ROUND/events"
+ROUND
+golden_round() {
+	rm -rf "$work/round"
+	mkdir -p "$work/round/run"
+	: > "$work/round/run/wallview-ssh"
+	: > "$work/round/run/wallview-log3"
+	echo "30.00 0.00" > "$work/round/uptime"
+	{
+		echo '#!/bin/bash'
+		echo "exec sudo env $(printf '%q ' "${fault_env[@]}") python3 -I $work/ns.py $boottime $(cmdline_file) $work/io-fault \"\$@\""
+	} > "$work/round/state"
+	chmod 0755 "$work/round/state"
+	WALLVIEW=$WALLVIEW ROUND=$work/round "$BUSYBOX" sh "$work/golden-round.sh"
+	tr '\n' ' ' < "$work/round/events"
+}
+for copy in 0 1; do
+	for case in "return-b A primary=2 slot_a=3 slot_b=2" "return-a A primary=1 slot_a=3 slot_b=3" "return-a B primary=1 slot_a=4 slot_b=3"; do
+		read -r base slot fields <<< "$case"
+		survivor "$base" $fields
+		cmdline=$CMDLINE_GOLDEN
+		fault_env=(FAIL_RECORD_READ=$((1 << copy)))
+		label="ab_golden, copy $copy unreadable, $base, $fields"
+		check "$label: golden restarts by itself" [ "$(golden_round)" = "confirm reboot " ]
+		check "$label: after 300 s" [ "$(cut -d. -f1 "$work/round/uptime")" = 330 ]
+		state_tool=io-fault
+		in_service "$label" "$slot"
+		unset state_tool
+	done
+	survivor return-a primary=1 slot_a=2 slot_b=4
+	check "ab_golden, copy $copy unreadable, only a trial slot: rescue" [ "$(golden_round)" = "rescue " ]
+	fault_env=()
+done
+restore pre-golden
+cmdline=$cmdline_before_golden
 
 section "write-golden"
 snapshot pre-write-golden
