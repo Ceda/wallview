@@ -1,0 +1,73 @@
+<svg id="on" xmlns="http://www.w3.org/2000/svg" class="art" aria-hidden="true" viewBox="0 0 218 150" preserveAspectRatio="xMidYMid slice">
+<style>svg#on:not(:target) {filter:saturate(.6) brightness(.65)} svg#on:not(:target) g[opacity]{opacity:0}</style>
+<defs>
+<linearGradient id="roomScene2sky" x2="0" y2="1">
+<stop stop-color="#385c78"/>
+<stop offset="1" stop-color="#ffad7b" />
+</linearGradient>
+<linearGradient id="roomScene2wall" x2="0" y2="1">
+<stop stop-color="#36526e"/>
+<stop offset="1" stop-color="#192e46"/>
+</linearGradient>
+<linearGradient id="roomScene2shade0" x2="0" y2="1">
+<stop stop-color="#ffc16f" stop-opacity=".78"/>
+<stop offset="1" stop-color="#ffc16f"/>
+</linearGradient>
+<linearGradient id="roomScene2beam0" x2="0" y2="1">
+<stop stop-color="#ffc16f"/>
+<stop offset="1" stop-color="#ffc16f" stop-opacity="0"/>
+</linearGradient>
+<radialGradient id="roomScene20">
+<stop stop-color="#ffc16f"/>
+<stop offset="1" stop-color="#ffc16f" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="roomScene2shade1" x2="0" y2="1">
+<stop stop-color="#fff2dd" stop-opacity=".78"/>
+<stop offset="1" stop-color="#fff2dd"/>
+</linearGradient>
+<linearGradient id="roomScene2beam1" x2="0" y2="1">
+<stop stop-color="#fff2dd"/>
+<stop offset="1" stop-color="#fff2dd" stop-opacity="0"/>
+</linearGradient>
+<radialGradient id="roomScene21">
+<stop stop-color="#fff2dd"/>
+<stop offset="1" stop-color="#fff2dd" stop-opacity="0"/>
+</radialGradient>
+<mask id="pane"><rect width="218" height="150" fill="white"/><rect x="119" y="17" width="76" height="64" fill="black"/></mask></defs>
+<g mask="url(#pane)">
+<rect x="0" y="0" width="218" height="150" rx="0" fill="url(#roomScene2wall)"/>
+<rect x="0" y="128" width="218" height="25" rx="0" fill="#16283d"/>
+<rect x="0" y="125" width="218" height="3" rx="0" fill="#746078"/>
+<ellipse cx="111" cy="133" rx="91" ry="6" fill="#17152a66"/>
+<rect x="0" y="12" width="99" height="42" rx="3" fill="#946975"/>
+<rect x="48" y="12" width="3" height="42" rx="3" fill="#16283d"/>
+<rect x="114" y="12" width="86" height="74" rx="7" fill="#16283d"/>
+
+<rect x="156" y="17" width="2" height="64" rx="3" fill="#16283d"/>
+<rect x="113" y="81" width="88" height="4" rx="3" fill="#88728a"/>
+<rect x="0" y="88" width="218" height="48" rx="3" fill="#946975"/>
+<rect x="0" y="83" width="218" height="8" rx="3" fill="#e7c2a8"/>
+<rect x="40" y="93" width="61" height="40" rx="3" fill="#16283d"/>
+<rect x="48" y="101" width="45" height="24" rx="3" fill="#344e66"/>
+<circle cx="65" cy="73" r="9" fill="#c6948c"/>
+<rect x="47" y="69" width="34" height="14" rx="3" fill="#e7c2a8"/>
+<path d="M174 65q-31 -32 -8 -21l8 12q-6 -38 6 -29l-2 24q28 -24 13 -4l-10 18Z" fill="#77a594"/>
+<rect x="163" y="65" width="24" height="17" rx="3" fill="#ce9278"/>
+<rect x="162" y="65" width="26" height="4" rx="3" fill="#e6b193"/>
+<rect x="0" y="51" width="98" height="4" rx="3" fill="url(#roomScene2shade0)"/>
+<g opacity="0.85">
+<circle cx="50" cy="56" r="82" fill="url(#roomScene20)"/>
+</g>
+<rect x="132" y="0" width="2" height="41" rx="3" fill="#16283d"/>
+<g opacity="0.2222222222222222">
+<path d="M115 41h36l29 74h-94Z" fill="url(#roomScene2beam1)"/>
+</g>
+<g opacity="0.8">
+<circle cx="133" cy="41" r="82" fill="url(#roomScene21)"/>
+</g>
+<path d="M111 41q22 -45 44 0Z" fill="url(#roomScene2shade1)"/>
+<rect x="113" y="41" width="40" height="4" rx="3" fill="#fff1d2"/>
+<path d="M13 44h22M62 44h22M115 98h29M166 98h29M52 105h36" stroke="#fff1db66" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+<circle cx="53" cy="97" r="2" fill="#e7c2a8"/>
+<circle cx="60" cy="97" r="2" fill="#e7c2a8"/>
+</g></svg>

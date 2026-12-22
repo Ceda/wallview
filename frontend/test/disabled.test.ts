@@ -234,7 +234,8 @@ describe("an inactive control does nothing", () => {
 
     const home$ = home();
     const panel = await mount(home$);
-    panel.jump(2);
+    const tile = [...panel.shadowRoot!.querySelectorAll("wallview-tile")].find(node => (node as unknown as { config: { entity: string } }).config.entity === "light.lamp")!;
+    panel.jump(Number(tile.closest<HTMLElement>(".page")!.dataset.index));
     await settle();
     const lamp = cards(panel.shadowRoot!).find((card) => card.config.entity === "light.lamp")!;
     lamp.onTap(lamp.shadowRoot!.querySelector("[data-press=body]") as HTMLElement);
@@ -272,7 +273,8 @@ describe("an inactive control does nothing", () => {
     const hass = home();
     const sent = record(hass);
     const panel = await mount(hass);
-    panel.jump(1);
+    const tile = [...panel.shadowRoot!.querySelectorAll("wallview-tile")].find(node => (node as unknown as { config: { entity: string } }).config.entity === "cover.window")!;
+    panel.jump(Number(tile.closest<HTMLElement>(".page")!.dataset.index));
     await settle();
     const window$ = cards(panel.shadowRoot!).find((card) => card.config.entity === "cover.window")!;
     panel.hass = { ...hass, connected: false };
@@ -382,8 +384,7 @@ describe("an inactive control does nothing", () => {
     const target = lock.shadowRoot!.querySelector("[data-hold]") as HTMLElement | null;
     expect(target).not.toBe(null);
     expect(target!.hasAttribute("disabled")).toBe(false);
-    const hold = (lock as unknown as { hold: { down(event: unknown): void } }).hold;
-    hold.down({ isPrimary: true, clientX: 0, clientY: 0, composedPath: () => [target] });
+    target!.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, isPrimary: true, bubbles: true, composed: true }));
     expect(target!.hasAttribute("data-holding")).toBe(false);
   });
 

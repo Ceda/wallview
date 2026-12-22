@@ -1,5 +1,6 @@
 """Test delivering and redeeming kiosk sign-in codes."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 import socket
@@ -202,9 +203,23 @@ async def test_code_redeemed_concurrently(
     """Test a code consumed while its request was checked is rejected."""
     await _setup(hass, wallview_entry)
     client = await hass_client_no_auth()
-    with patch.object(hass.data[DATA_PAIRINGS], "consume", return_value=False):
-        response = await _redeem(client, pair_calls[0].data["secret"])
-    assert response.status == HTTPStatus.FORBIDDEN
+    pairings = hass.data[DATA_PAIRINGS]
+    resolve = pairings.async_panel_addresses
+    barrier = asyncio.Barrier(2)
+
+    async def together(entry: MockConfigEntry) -> set[str]:
+        await barrier.wait()
+        return await resolve(entry)
+
+    secret = pair_calls[0].data["secret"]
+    with patch.object(pairings, "async_panel_addresses", side_effect=together):
+        responses = await asyncio.gather(
+            _redeem(client, secret), _redeem(client, secret)
+        )
+    assert sorted(response.status for response in responses) == [
+        HTTPStatus.OK,
+        HTTPStatus.FORBIDDEN,
+    ]
 
 
 @pytest.mark.usefixtures("esphome_entry")
@@ -408,3 +423,103 @@ async def test_panel_address_from_hostname(
 def test_normalized_address(address: str | None, expected: str) -> None:
     """Test IP addresses are normalized."""
     assert normalized_address(address) == expected
+
+
+@pytest.mark.parametrize("paired", [False, True])
+async def test_unloaded_session(
+    hass: HomeAssistant,
+    wallview_entry: MockConfigEntry,
+    pair_calls: list[ServiceCall],
+    panel_device: dr.DeviceEntry,
+    hass_client_no_auth: ClientFactory,
+    paired: bool,
+) -> None:
+    """Only a live panel session can send and accept codes."""
+    await _setup(hass, wallview_entry)
+    client = await hass_client_no_auth()
+    if paired:
+        assert (
+            await _redeem(client, pair_calls[0].data["secret"])
+        ).status == HTTPStatus.OK
+        hass.bus.async_fire(EVENT_SIGN_IN_REQUESTED, {"device_id": panel_device.id})
+        await hass.async_block_till_done()
+    secret = pair_calls[-1].data["secret"]
+    await hass.config_entries.async_unload(wallview_entry.entry_id)
+    hass.bus.async_fire(EVENT_SIGN_IN_REQUESTED, {"device_id": panel_device.id})
+    await hass.async_block_till_done()
+    assert len(pair_calls) == 1 + paired
+    await _setup(hass, wallview_entry)
+    assert (await _redeem(client, secret)).status == HTTPStatus.FORBIDDEN
+    hass.bus.async_fire(EVENT_SIGN_IN_REQUESTED, {"device_id": panel_device.id})
+    await hass.async_block_till_done()
+    assert (
+        await _redeem(client, pair_calls[-1].data["secret"])
+    ).status == HTTPStatus.OK
+
+
+@pytest.mark.usefixtures("esphome_entry")
+@pytest.mark.parametrize("stage", ["address", "user", "lookup", "token"])
+async def test_session_ends_during_sign_in(
+    hass: HomeAssistant,
+    wallview_entry: MockConfigEntry,
+    pair_calls: list[ServiceCall],
+    hass_client_no_auth: ClientFactory,
+    stage: str,
+) -> None:
+    """Disabling a panel stops pending work at every sign-in boundary."""
+    await _setup(hass, wallview_entry)
+    client = await hass_client_no_auth()
+    auth = hass.auth
+    if stage == "lookup":
+        assert (
+            await _redeem(client, pair_calls[0].data["secret"])
+        ).status == HTTPStatus.OK
+        await hass.data[DATA_PAIRINGS].async_send(wallview_entry)
+    before = wallview_entry.data
+    owner, method = {
+        "address": (hass.data[DATA_PAIRINGS], "async_panel_addresses"),
+        "user": (auth, "async_create_user"),
+        "lookup": (auth, "async_get_user"),
+        "token": (auth, "async_create_refresh_token"),
+    }[stage]
+    original = getattr(owner, method)
+    result = None
+
+    async def disable(*args: Any, **kwargs: Any) -> Any:
+        nonlocal result
+        result = await original(*args, **kwargs)
+        await hass.config_entries.async_set_disabled_by(
+            wallview_entry.entry_id, ConfigEntryDisabler.USER
+        )
+        return result
+
+    with patch.object(owner, method, side_effect=disable):
+        response = await _redeem(client, pair_calls[-1].data["secret"])
+    assert response.status == HTTPStatus.FORBIDDEN
+    assert wallview_entry.data == before
+    if stage == "token":
+        assert auth.async_get_refresh_token(result.id) is None
+
+
+@pytest.mark.usefixtures("esphome_entry")
+async def test_code_expires_during_lookup(
+    hass: HomeAssistant,
+    wallview_entry: MockConfigEntry,
+    pair_calls: list[ServiceCall],
+    hass_client_no_auth: ClientFactory,
+) -> None:
+    """The code must still be valid when the address lookup finishes."""
+    await _setup(hass, wallview_entry)
+    client = await hass_client_no_auth()
+    pairings = hass.data[DATA_PAIRINGS]
+    resolve = pairings.async_panel_addresses
+    with patch("custom_components.wallview.pairing.time") as clock:
+        clock.monotonic.return_value = 0
+
+        async def expire(entry: MockConfigEntry) -> set[str]:
+            clock.monotonic.return_value = 1e12
+            return await resolve(entry)
+
+        with patch.object(pairings, "async_panel_addresses", side_effect=expire):
+            response = await _redeem(client, pair_calls[0].data["secret"])
+    assert response.status == HTTPStatus.FORBIDDEN

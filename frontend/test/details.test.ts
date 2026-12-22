@@ -154,7 +154,8 @@ describe("overlays in the panel", () => {
   it("holds back page updates while an overlay is open and hands them out after", async () => {
     const hass = home();
     const panel = await mount(hass);
-    panel.jump(1);
+    const tile = [...panel.shadowRoot!.querySelectorAll("wallview-tile")].find(node => (node as unknown as { config: { entity: string } }).config.entity === "light.lamp")!;
+    panel.jump(Number(tile.closest<HTMLElement>(".page")!.dataset.index));
     await settle();
     panel.dispatchEvent(new CustomEvent("wallview-details", { cancelable: true, detail: { config: { type: "custom:wallview-tile", entity: "climate.kitchen" } } }));
     await settle();

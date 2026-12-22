@@ -4,9 +4,17 @@ use std::sync::OnceLock;
 
 use tiny_skia::{Color, Pixmap};
 
-use crate::motion::{Eye, Figure, CENTRE, ERROR_SQUINT, EYE_HEIGHT, LINE_HEIGHT};
+use crate::motion::{Eye, Figure, CENTRE, ERROR_SQUINT, EYE_HEIGHT};
 
 mod masks {
+    #[derive(Clone, Copy)]
+    pub struct Mask {
+        pub columns: usize,
+        pub pixels: &'static [u8],
+        pub spans: &'static [(u16, u16)],
+        pub bounds: [usize; 4],
+    }
+
     include!(concat!(env!("OUT_DIR"), "/masks.rs"));
 }
 
@@ -92,7 +100,7 @@ pub fn prepare() {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
-    area: Area,
+    pub area: Area,
     pixels: Vec<u8>,
 }
 
@@ -122,9 +130,7 @@ impl Label {
 
 #[derive(Clone, Copy)]
 struct Sprite {
-    mask: &'static [u8],
-    columns: usize,
-    rows: usize,
+    mask: masks::Mask,
     left: i32,
     top: i32,
     weight: u16,
@@ -132,34 +138,38 @@ struct Sprite {
 }
 
 impl Sprite {
-    fn centred((columns, rows, mask): (usize, usize, &'static [u8]), x: f32, y: f32, alpha: f32) -> Sprite {
+    fn centred(mask: masks::Mask, x: f32, y: f32, alpha: f32) -> Sprite {
         Sprite {
             mask,
-            columns,
-            rows,
-            left: (x - columns as f32 / 2.0).round() as i32,
-            top: (y - rows as f32 / 2.0).round() as i32,
+            left: (x - mask.columns as f32 / 2.0).round() as i32,
+            top: (y - mask.spans.len() as f32 / 2.0).round() as i32,
             weight: (alpha.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16,
             mirrored: false,
         }
     }
 
+    fn columns(&self, left: usize, right: usize) -> (i32, i32) {
+        let (a, b) = if self.mirrored { (self.mask.columns - right, self.mask.columns - left) } else { (left, right) };
+        (self.left + a as i32, self.left + b as i32)
+    }
+
     fn area(&self) -> Area {
-        Area::around(self.left, self.top, self.columns as i32, self.rows as i32)
+        let [left, top, right, bottom] = self.mask.bounds;
+        let (first, last) = self.columns(left, right);
+        Area::around(first, self.top + top as i32, last - first, (bottom - top) as i32)
     }
 
     fn add(&self, y: usize, left: usize, light: &mut [u16]) -> Option<(usize, usize)> {
-        let row = y as i32 - self.top;
-        if row < 0 || row >= self.rows as i32 {
-            return None;
-        }
-        let start = (self.left.max(left as i32)) as usize;
-        let end = (self.left + self.columns as i32).min((left + light.len()) as i32);
+        let row = (y as i32 - self.top) as usize;
+        let &(a, b) = self.mask.spans.get(row)?;
+        let (start, end) = self.columns(usize::from(a), usize::from(b));
+        let start = start.max(left as i32) as usize;
+        let end = end.min((left + light.len()) as i32);
         if end <= start as i32 {
             return None;
         }
         let end = end as usize;
-        let line = &self.mask[row as usize * self.columns..(row as usize + 1) * self.columns];
+        let line = &self.mask.pixels[row * self.mask.columns..(row + 1) * self.mask.columns];
         let from = (start as i32 - self.left) as usize;
         let into = &mut light[start - left..end - left];
         let weight = self.weight;
@@ -180,44 +190,40 @@ fn high(a: u16, b: u16) -> u16 {
     ((u32::from(a) * u32::from(b)) >> 16) as u16
 }
 
-fn glows(figure: &Figure) -> Vec<Sprite> {
-    let mut sprites = Vec::with_capacity(10);
+fn glows(figure: &Figure) -> [Option<Sprite>; 6] {
+    let mut sprites = [None; 6];
     if figure.halo > VISIBLE {
-        sprites.push(Sprite::centred(masks::CORE, CENTRE.0, CENTRE.1, figure.halo * HALO_CORE_ALPHA));
-        sprites.push(Sprite::centred(masks::OUTER, CENTRE.0, CENTRE.1, figure.halo * figure.halo_outer * HALO_OUTER_ALPHA));
+        sprites[0] = Some(Sprite::centred(masks::CORE, CENTRE.0, CENTRE.1, figure.halo * HALO_CORE_ALPHA));
+        sprites[1] = Some(Sprite::centred(masks::OUTER, CENTRE.0, CENTRE.1, figure.halo * figure.halo_outer * HALO_OUTER_ALPHA));
     }
-    if figure.glow_alpha <= VISIBLE {
+    let alpha = figure.glow_alpha;
+    if alpha <= VISIBLE {
         return sprites;
     }
     for (side, eye) in figure.eyes.iter().enumerate() {
-        let open = ((eye.height - LINE_HEIGHT) / (0.7 * EYE_HEIGHT * ERROR_SQUINT - LINE_HEIGHT)).clamp(0.0, 1.0);
-        let tilted = figure.glow_alpha * figure.tilted * open;
-        let upright = figure.glow_alpha - tilted;
-        if upright > VISIBLE {
-            let upper = masks::GLOWS.iter().position(|(height, ..)| *height >= eye.height).unwrap_or(masks::GLOWS.len() - 1);
-            let lower = upper.saturating_sub(1);
-            let (low, high) = (masks::GLOWS[lower].0, masks::GLOWS[upper].0);
-            let share = if high > low { ((eye.height - low) / (high - low)).clamp(0.0, 1.0) } else { 1.0 };
-            for (index, weight) in [(lower, 1.0 - share), (upper, share)] {
-                let (_, columns, rows, mask) = masks::GLOWS[index];
-                if upright * weight > VISIBLE {
-                    sprites.push(Sprite::centred((columns, rows, mask), eye.x, eye.y, upright * weight));
-                }
-            }
-        }
-        if tilted > VISIBLE {
-            let mut sprite = Sprite::centred(masks::TILTED, eye.x, eye.y, tilted);
+        let offset = 2 + side * 2;
+        if figure.tilted >= 0.5 && eye.height >= 0.7 * EYE_HEIGHT * ERROR_SQUINT {
+            let mut sprite = Sprite::centred(masks::TILTED, eye.x, eye.y, alpha);
             sprite.mirrored = side == 0;
-            sprites.push(sprite);
+            sprites[offset] = Some(sprite);
+            continue;
+        }
+        let upper = masks::GLOWS.iter().position(|(height, _)| *height >= eye.height).unwrap_or(masks::GLOWS.len() - 1);
+        let lower = upper.saturating_sub(1);
+        let (low, high) = (masks::GLOWS[lower].0, masks::GLOWS[upper].0);
+        let share = if high > low { ((eye.height - low) / (high - low)).clamp(0.0, 1.0) } else { 1.0 };
+        for (i, weight) in [(lower, 1.0 - share), (upper, share)] {
+            if alpha * weight > VISIBLE {
+                sprites[offset + i - lower] = Some(Sprite::centred(masks::GLOWS[i].1, eye.x, eye.y, alpha * weight));
+            }
         }
     }
     sprites
 }
 
 fn eye_area(eye: &Eye) -> Area {
-    let (sine, cosine) = eye.tilt.to_radians().sin_cos();
-    let half_width = (eye.width * cosine.abs() + eye.height * sine.abs()) / 2.0 + 1.0;
-    let half_height = (eye.width * sine.abs() + eye.height * cosine.abs()) / 2.0 + 1.0;
+    let half_width = (eye.width + eye.lean.abs()) * 0.5 + 1.0;
+    let half_height = eye.height * 0.5 + 0.58 * eye.tilt.abs() + 0.54 * eye.bow.abs() + 1.0;
     let left = (eye.x - half_width).floor() as i32;
     let top = (eye.y - half_height).floor() as i32;
     Area::around(left, top, (eye.x + half_width).ceil() as i32 - left, (eye.y + half_height).ceil() as i32 - top)
@@ -225,7 +231,7 @@ fn eye_area(eye: &Eye) -> Area {
 
 pub fn content(figure: &Figure, label: Option<&Label>) -> Area {
     let mut area = label.map_or(Area::EMPTY, |label| label.area);
-    for sprite in glows(figure) {
+    for sprite in glows(figure).into_iter().flatten() {
         area = area.union(sprite.area());
     }
     if figure.opacity > VISIBLE {
@@ -273,12 +279,21 @@ fn paint_light(figure: &Figure, under: Option<&[u8]>, area: Area, target: &mut [
     let fade = (figure.backdrop.clamp(0.0, 1.0) * 256.0) as u16;
     let base = backdrop();
     let color = [figure.glow[2], figure.glow[1], figure.glow[0]];
-    let dither: [Vec<u16>; 4] = std::array::from_fn(|row| (area.left..area.right).map(|x| DITHER[row][x % 4] * 16 + 8).collect());
-    let mut light = vec![0_u16; area.width()];
+    const DITHER_ROWS: [[u16; SIDE]; 4] = {
+        let mut rows = [[0; SIDE]; 4];
+        let mut i = 0;
+        while i < 4 * SIDE {
+            rows[i / SIDE][i % SIDE] = DITHER[i / SIDE][i % 4] * 16 + 8;
+            i += 1;
+        }
+        rows
+    };
+    let mut scratch = [0_u16; SIDE];
+    let light = &mut scratch[..area.width()];
     for y in area.top..area.bottom {
         light.fill(0);
         let (mut first, mut last) = (area.width(), 0);
-        for (start, end) in sprites.iter().filter_map(|sprite| sprite.add(y, area.left, &mut light)) {
+        for (start, end) in sprites.iter().flatten().filter_map(|sprite| sprite.add(y, area.left, light)) {
             (first, last) = (first.min(start), last.max(end));
         }
         let start = (y * SIDE + area.left) * 4;
@@ -290,7 +305,12 @@ fn paint_light(figure: &Figure, under: Option<&[u8]>, area: Area, target: &mut [
             fade_row(row, under.map(|under| &under[start..end]), &base[start..end], fade);
         }
         if first < last {
-            shine(&mut row.as_chunks_mut::<4>().0[first..last], &light[first..last], color, &dither[y % 4][first..last]);
+            shine(
+                &mut row.as_chunks_mut::<4>().0[first..last],
+                &light[first..last],
+                color,
+                &DITHER_ROWS[y % 4][area.left + first..area.left + last],
+            );
         }
     }
 }
@@ -366,17 +386,100 @@ fn paint_upright(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, targ
     }
 }
 
-fn paint_tilted(figure: &Figure, eye: &Eye, capsule: &Capsule, area: Area, target: &mut [u8]) {
-    let (sine, cosine) = eye.tilt.to_radians().sin_cos();
-    for y in area.top..area.bottom {
-        let dy = y as f32 + 0.5 - eye.y;
-        let row = &mut target[(y * SIDE + area.left) * 4..(y * SIDE + area.right) * 4];
-        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let dx = (area.left + x) as f32 + 0.5 - eye.x;
-            let (across, along) = (dx * cosine + dy * sine, dy * cosine - dx * sine);
-            let cover = capsule.cover(across, along);
-            if cover > 0 {
-                over(pixel, shade(figure, along / eye.height + 0.5), cover);
+const SPAN: usize = 96;
+const ROWS: usize = 208;
+const SAMPLES: usize = 4;
+const QUARTER: [(f32, f32); 11] = [
+    (1.0, 0.0),
+    (0.98768836, 0.15643446),
+    (0.95105654, 0.309017),
+    (0.8910065, 0.4539905),
+    (0.809017, 0.58778524),
+    (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+    (0.58778524, 0.809017),
+    (0.4539905, 0.8910065),
+    (0.309017, 0.95105654),
+    (0.15643446, 0.98768836),
+    (0.0, 1.0),
+];
+
+fn edge(rows: &mut [[i16; SPAN]], start: (f32, f32), end: (f32, f32)) {
+    if start.1 == end.1 {
+        return;
+    }
+    let (a, b, sign) = if start.1 < end.1 { (start, end, -1) } else { (end, start, 1) };
+    let scale = SAMPLES as f32;
+    let first = (scale * a.1 - 0.5).ceil().max(0.0) as usize;
+    let last = ((scale * b.1 - 0.5).ceil().max(0.0) as usize).min(rows.len() * SAMPLES);
+    if first >= last {
+        return;
+    }
+    let step = (b.0 - a.0) / (b.1 - a.1) / scale;
+    let mut x = a.0 + (first as f32 + 0.5 - scale * a.1) * step;
+    for sample in first..last {
+        let row = &mut rows[sample / SAMPLES];
+        let fraction = (x.max(0.0) * 64.0 + 0.5) as usize;
+        let column = fraction >> 6;
+        if column < SPAN - 1 {
+            let part = (fraction & 63) as i16;
+            row[column] += sign * (64 - part);
+            row[column + 1] += sign * part;
+        }
+        x += step;
+    }
+}
+
+fn paint_contour(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
+    let mut storage = [[0_i16; SPAN]; ROWS];
+    let rows = &mut storage[..area.height()];
+    let (w, h) = (eye.width * 0.5, eye.height * 0.5);
+    let radius = w.min(h);
+    let top = radius * (1.0 - 0.54 * eye.lid.clamp(0.0, 1.0));
+    let offset = (eye.x - area.left as f32, eye.y - area.top as f32);
+    let point = |x: f32, y: f32| {
+        let u = x / w;
+        let q = u * u;
+        let bow = eye.bow * (q * (1.68 - 0.78 * q) - 0.38);
+        (offset.0 + x + eye.lean * y / eye.height, offset.1 + y + 0.58 * eye.tilt * u + bow)
+    };
+    let first = point(w - top, -h);
+    let mut prev = first;
+    let mut line = |next| {
+        edge(rows, prev, next);
+        prev = next;
+    };
+    for corner in 0..4 {
+        let sx = if corner < 2 { 1.0 } else { -1.0 };
+        let sy = if corner == 0 || corner == 3 { -1.0 } else { 1.0 };
+        let r = if sy < 0.0 { top } else { radius };
+        let x = sx * (w - r);
+        for (c, s) in QUARTER {
+            let (dx, dy) = match corner {
+                0 => (s, -c),
+                1 => (c, s),
+                2 => (-s, c),
+                _ => (-c, -s),
+            };
+            line(point(x + r * dx, sy * (h - r) + r * dy));
+        }
+        if corner % 2 == 1 && eye.bow.abs() > 0.01 {
+            for n in 1..14 {
+                line(point(x * (1.0 - n as f32 / 7.0), sy * h));
+            }
+        }
+    }
+    line(first);
+    let alpha = (figure.opacity * 256.0) as u16;
+    for (y, deltas) in (area.top..area.bottom).zip(rows) {
+        let color = shade(figure, (y as f32 + 0.5 - eye.y) / eye.height + 0.5);
+        let row = &mut target[4 * (y * SIDE + area.left)..4 * (y * SIDE + area.right)];
+        let mut coverage = 0_i16;
+        for (pixel, change) in row.as_chunks_mut::<4>().0.iter_mut().zip(deltas) {
+            coverage += *change;
+            if coverage >= 256 && alpha == 256 {
+                *pixel = color;
+            } else if coverage > 0 {
+                over(pixel, color, ((u32::from(alpha) * coverage.min(256) as u32 + 128) >> 8) as u16);
             }
         }
     }
@@ -390,10 +493,10 @@ fn paint_eye(figure: &Figure, eye: &Eye, area: Area, target: &mut [u8]) {
     let radius = eye.width.min(eye.height) / 2.0;
     let straight = (eye.width / 2.0 - radius, eye.height / 2.0 - radius);
     let capsule = Capsule { straight, radius, opacity: figure.opacity * 256.0 };
-    if eye.tilt.abs() < UPRIGHT {
+    if eye.tilt.abs().max(eye.bow.abs()).max(eye.lean.abs()) < UPRIGHT && eye.lid < 0.002 {
         paint_upright(figure, eye, &capsule, area, target);
     } else {
-        paint_tilted(figure, eye, &capsule, area, target);
+        paint_contour(figure, eye, area, target);
     }
 }
 
@@ -495,6 +598,73 @@ mod tests {
     }
 
     #[test]
+    fn moving_holds_survive_dim_light_and_six_bit_channels_without_a_halo() {
+        let mut last = vec![0; BUFFER_BYTES];
+        let mut next = vec![0; BUFFER_BYTES];
+        for pose in [Pose::Speaking, Pose::Error, Pose::Busy, Pose::Unreachable, Pose::MicrophoneOff, Pose::Timer] {
+            let mut motion = Motion::new(pose, 97, 0);
+            for t in (0..4000).step_by(100) {
+                if t == 1800 {
+                    motion.hold(true, t);
+                }
+                let mut f = motion.figure(t);
+                f.opacity *= 0.4;
+                next.fill(0);
+                for eye in &f.eyes {
+                    paint_eye(&f, eye, Area::WHOLE, &mut next);
+                }
+                if t >= 500 {
+                    let changed = f.eyes.iter().any(|eye| {
+                        let area = eye_area(eye);
+                        (area.top..area.bottom).any(|y| {
+                            (area.left..area.right).any(|x| {
+                                let green = (SIDE * y + x) * 4 + 1;
+                                next[green] >> 2 != last[green] >> 2
+                            })
+                        })
+                    });
+                    assert!(changed, "{pose:?} at {t}");
+                }
+                std::mem::swap(&mut last, &mut next);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_bent_and_tilted_eyes_fit_the_scratch_rows_and_partial_damage() {
+        use crate::motion::expression::{Cue, Direction, Emotion, Evidence, Strength};
+        use crate::motion::Source;
+        let mut motion = Motion::new(Pose::Speaking, 4, 0);
+        motion.for_run(9);
+        let mut f = motion.figure(500);
+        let mut buffer = painted(&f, None);
+        for (i, emotion) in
+            [Emotion::Amazed, Emotion::Pleased, Emotion::Hushed, Emotion::Sorry, Emotion::Excited, Emotion::Laughing, Emotion::Sighing]
+                .into_iter()
+                .enumerate()
+        {
+            let at = 600 + i as u64 * 700;
+            motion.direct(
+                9,
+                at,
+                Direction { evidence: Evidence::CertifiedCelebration, author: Some(Cue { emotion, strength: Strength::Strong }) },
+            );
+            motion.level(Source::Speech, 192, at);
+            for offset in [0, 140, 260, 410, 580] {
+                let before = content(&f, None);
+                f = motion.figure(at + offset);
+                for eye in &f.eyes {
+                    let area = eye_area(eye);
+                    assert!(area.width() < SPAN && area.height() <= ROWS);
+                }
+                let damage = before.union(content(&f, None));
+                paint(&f, None, None, damage, &mut buffer);
+                assert!(buffer == painted(&f, None), "{emotion:?} {offset}");
+            }
+        }
+    }
+
+    #[test]
     fn the_damage_stays_small_once_the_screen_is_up() {
         for pose in [Pose::Listening, Pose::Speaking, Pose::Error] {
             let mut motion = Motion::new(pose, 1, 1_000);
@@ -540,6 +710,30 @@ mod tests {
         let ink = |x: usize, y: usize| at(&error, x, y)[2] > 150;
         assert!(ink(160, 232) && !ink(160, 188));
         assert!(ink(320, 232) && !ink(320, 188));
+    }
+
+    #[test]
+    fn one_tilted_glow_per_eye_matches_its_nonzero_pixels() {
+        let figure = Motion::still(Pose::Error);
+        let sprites = glows(&Figure { halo: 0.0, ..figure });
+        assert_eq!(sprites.iter().flatten().count(), 2);
+        for sprite in sprites.into_iter().flatten() {
+            assert_eq!(sprite.mask.columns, masks::TILTED.columns);
+            let area = sprite.area();
+            assert!(area.width() < sprite.mask.columns && area.height() < sprite.mask.spans.len());
+            for (row, line) in sprite.mask.pixels.chunks(sprite.mask.columns).enumerate() {
+                let mut sum = [0; SIDE];
+                let y = (sprite.top + row as i32) as usize;
+                sprite.add(y, 0, &mut sum);
+                for (i, pixel) in line.iter().enumerate() {
+                    let x = sprite.left as usize + if sprite.mirrored { line.len() - 1 - i } else { i };
+                    assert_eq!(sum[x], high(u16::from(*pixel) * 257, sprite.weight));
+                    if sum[x] != 0 {
+                        assert!((area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y));
+                    }
+                }
+            }
+        }
     }
 
     fn luminance(pixel: [u8; 4]) -> f32 {

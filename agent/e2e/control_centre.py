@@ -338,6 +338,24 @@ async def toggles(panel, home_assistant):
     await home_assistant.until("Off again", lambda: home_assistant.value("voice_assistant") == "Off")
 
 
+async def close_after_toggles(panel, home_assistant):
+    await panel.drain(0.6)
+    panel.set("voice_mode", "button")
+    panel.set("auto_brightness", True)
+    panel.set("voice_mode", "off")
+    panel.set("auto_brightness", False)
+    panel.screen("dashboard")
+    panel.set("voice_mode", "button")
+    panel.set("auto_brightness", True)
+    first = await panel.until(lambda state: state["voice"]["mode"] == "button" and state["display"]["auto"], 1)
+    check("both first choices are visible while the reversals wait", first is not None)
+    await panel.drain(1.2)
+    check("only the choices sent before close take effect", panel.state["voice"]["mode"] == "off" and not panel.state["display"]["auto"])
+    await home_assistant.until("Off survives the close", lambda: home_assistant.value("voice_assistant") == "Off")
+    await home_assistant.until("Auto off survives the close", lambda: home_assistant.value("auto_brightness") is False)
+    panel.screen("control-centre")
+
+
 async def drag(ui, control, values, rate, during=None):
     for index, value in enumerate(values):
         ui.set(control, value, "drag")
@@ -479,6 +497,7 @@ async def run():
     await bad_input(panel, home_assistant)
     await two_clients(panel, home_assistant)
     await toggles(panel, home_assistant)
+    await close_after_toggles(panel, home_assistant)
     await home_assistant_during_a_drag(panel, home_assistant)
     await a_dead_client(panel, home_assistant)
     await screens_and_switch(panel, home_assistant)
