@@ -229,7 +229,7 @@ return_approval=where the owner approved the return image for normal use
 return_approved_writes=2
 ```
 
-`predecessors` are the checksums that the image may be written over. The three `return_` fields at the end are needed only when the return image is not the vendor image: after `return` it stays on the chip in normal use. `approved_writes` and `return_approved_writes` are compared with all writes of that sha256 on this panel that may have changed the chip, as a candidate or as a return image, interrupted runs included. The count comes from `/data/wallview/cstfw-writes.log`, so writes from before this tool are not in it. `flash` also refuses when no write of the return image is left. The tools check that review and approval are filled in, not what they say.
+`predecessors` are the checksums that the image may be written over. The three `return_` fields at the end are needed only when the return image is not the vendor image: after `return` it stays on the chip in normal use. `approved_writes` and `return_approved_writes` are compared with all writes of that sha256 on this panel that may have changed the chip, as a candidate or as a return image, interrupted runs included. The count comes from `/data/wallview/cstfw-writes.log`, so writes from before this tool are not in it: the approval of an image that was written before, such as S, states these earlier writes. `flash` also refuses when no write of the return image is left. The tools check that review and approval are filled in, not what they say.
 
 #### States
 
@@ -257,7 +257,9 @@ return_approved_writes=2
 
 A running slot write and a slot on trial are only warnings for `recover`. Do not restart the panel until the slot write has finished; `session-end` then leaves the hold of that write in place. A slot on trial may restart the panel by itself: run `state` afterwards and `recover` again if it did.
 
-`session-end` ends with an error and keeps lock and hold when the driver cannot be bound. Repeat it; if that does not help, a restart with the owner's consent binds the driver.
+`session-end` ends with an error and keeps lock and hold when the driver cannot be bound. Repeat it; if that does not help, a restart with the owner's consent binds the driver. A restart may not cut the power of the touch controller: a chip that stays silent needs a power cycle, also with the owner's consent.
+
+With a read-only `/data` and no recovery files stored on the panel, a session cannot be closed after a good `recover`: `session-end` asks for `session-begin`, and `session-begin` refuses. The chip is fine, only the lock and the hold stay. When `recover` has returned 0, restart the panel with the owner's consent and run `state`.
 
 `return` never starts a second write. When it fails or the candidate does not answer (rc 3), it prints the `recover` command to use.
 
@@ -269,7 +271,7 @@ A write hangs when its log has not grown for 5 minutes. `state` shows how long a
 - The longest silence with such a bus is the wait for one page: 0.6 s plus 10 polls of 5 s and 0.1 s, about 52 s. The wait for the checksum takes about 50 s. The boot mode entry writes a line about every second.
 - If in addition each of the 128 data words of the page needs one repeat, it is about 3 minutes.
 
-So the age of a run says nothing: five attempts can take longer than 5 minutes. A read takes less than a minute, a `watch` as long as asked; after 5 minutes it hangs.
+So the age of a run says nothing: five attempts can take longer than 5 minutes. A read takes less than a minute, a `watch` as long as asked; after 5 minutes it hangs. For a command that has no read directory `/tmp/cstfw.query`, such as a hanging `session-end` or touch probe, `state` always says "has run for 0 s". Take the time from your own clock then; the printed `kill -9` command is right.
 
 `state` prints one `kill -9` command for everything to end: the writer or the read, otherwise the runner and its children. After it, run `state` again. If it still shows a process, that process waits inside the kernel and cannot be ended. Then only a restart helps: ask the owner, restart, then `recover`.
 
@@ -289,6 +291,8 @@ After a restart, the lock, the hold, the pause of the agent and the harmless pag
 | `recover` that failed after it may have written (rc 1, 4, 6 or no result) | 2 since the last verified write | independent review of the logs and the owner's decision, then `--override-limit` |
 | `recover` that did not reach the boot loader (rc 5) | 3 | check reset line and bus, power-cycle with the owner's consent, then `--override-limit` for two more; after 5 review and the owner's decision |
 | writes of an image other than the vendor image | `approved_writes`, or `return_approved_writes` when it is the return image | a new approval in the manifest |
+
+After a `recover` that failed and may have written, one repeat is allowed, and only after its log has been read (`local/touchfw/logs/`, or `/data/wallview/cstfw-logs/` on the panel). A third run needs an independent review and the owner's decision.
 
 `state` shows the counts of `recover`. A verified write sets them back to zero. With `--override-limit` every further `recover` still runs.
 
@@ -377,6 +381,18 @@ VENDOR=local/firmware/hynitron/cst226se-vendor-0x03000001.bin
 MANIFEST=local/touchfw/<new>.manifest
 ```
 
+<a id="results-of-a-write"></a>**Results of a write.** Steps 4, 5, 7 and 8 stop at every result except 0. The next command is:
+
+| Result of `flash`, `return` or `recover` | What it means | Next command |
+|---|---|---|
+| 0, but a later check of the step fails | written and verified | steps 4 and 5, and step 8 after `return`: repeat the check once, then `recover`. Step 7, and step 8 before `return`: `return`, or `recover` when the candidate does not answer |
+| 97 or 255 | no result yet, the write may still run | `follow`, again as long as it returns 97 or 255; then `state`, and this table with the result of `follow`. 0 there means that the step goes on. The first `runner:` line of the log names the start time in UTC and the kind (`vendor`, `candidate`, `return`, `recover`); if they are not those of this write, it is an earlier run and this write did not start: `state`, then repeat the command |
+| 96 from `follow` | no run on the panel, nothing was started | `state`, then repeat the command |
+| 75 | another command uses the chip, or the lock belongs to someone else; nothing was started | `state`; wait, or ask the holder of the lock |
+| 2, 3 or 5 | nothing was written | `flash` in steps 5 and 7: `session-end`; `return` would be refused. `return` in step 8, the candidate is still on the chip: after 2 correct the printed reason and repeat, or `recover`; after 3 or 5 `recover`. `recover`: after 2 correct the printed reason and repeat; after 5 [Limits](#limits) |
+| 1 with "nothing started" | the upload failed | `state`, then repeat the command |
+| every other one (1, 4, 6, 98, 137) | the chip may be partly written | only `recover`, within the [Limits](#limits); `return` is refused |
+
 **Step 1: state, hashes and reads. No write.**
 
 ```
@@ -397,7 +413,16 @@ $TOOL $PANEL watch 0 1 0xd105
 $TOOL $PANEL boot-check
 ```
 
-Stop if the first command does not print `d105 sent`, or `boot-check` does not enter the boot loader. The driver stays unbound until `rehearse clear` in step 3 or `session-end`. Way back: `boot-check` ends with a reset of the chip, then `session-end`; if the chip stays silent, a power cycle with the owner's consent.
+Stop if the first command does not print `d105 sent`, or `boot-check` does not enter the boot loader. The driver stays unbound until `rehearse clear` in step 3 or `session-end`. Way back: `boot-check` ends with a reset of the chip, then `session-end`.
+
+If the chip stays silent (`boot-check` returns 1), nothing has been written and no mark is set. `state` returns 0 and names only `session-end`. The full order is:
+
+1. `boot-check` once more. If it enters the boot loader: `session-end`, and stop.
+2. `session-end`. It returns 1 and keeps the lock when the driver cannot be bound; go on in both cases.
+3. Power cycle with the owner's consent: cut the supply of the panel. A restart is not enough, because it may not cut the power of the chip. The power cycle also clears the lock and the session.
+4. `state`, `session-begin $VENDOR`, `boot-check`, `session-end`.
+
+If `boot-check` still fails in point 4, stop there: the next move needs an independent review and the owner's decision. `recover` is a flash. It is not part of this step and not covered by its approval.
 
 **Step 3: a fake writer that fails, dies, is killed and is cut by a restart. No write.**
 
@@ -445,7 +470,7 @@ $TOOL $PANEL recover $VENDOR --erase-and-program
 $TOOL $PANEL boot-checksum
 ```
 
-Stop if `recover` returns anything but 0, or the checksum is not `0x99630e41`. Way back: [Limits](#limits).
+Stop if `recover` returns anything but 0, or the checksum is not `0x99630e41`. Way back: [results of a write](#results-of-a-write).
 
 **Step 5: an ordinary write of the vendor image over itself. Write 2.**
 
@@ -454,7 +479,7 @@ $TOOL $PANEL flash $VENDOR 0x99630e41 --erase-and-program
 $TOOL $PANEL boot-checksum
 ```
 
-Stop as in step 4. After rc 2, 3 or 5 nothing was written; after any other rc: `recover`.
+Stop as in step 4. Way back: [results of a write](#results-of-a-write). The approval covers one ordinary write of the vendor image. A second one needs a new approval: the tool logs vendor writes but does not limit them.
 
 **Step 6: baseline with the vendor image. No write.**
 
@@ -474,12 +499,14 @@ sleep 5
 $TOOL $PANEL watch 0 60
 ```
 
-Nobody touches the panel during `watch`. The five seconds are for the one low pulse of the interrupt line about 0.3 s after every reset. Stop if a command returns anything but 0 or `watch` prints a line that starts with `F`. Way back: `return`, or `recover` when the candidate does not answer:
+Nobody touches the panel during `watch`. The five seconds are for the one low pulse of the interrupt line about 0.3 s after every reset. Stop if a command returns anything but 0 or `watch` prints a line that starts with `F`. After a failed `flash`, the way back is in [results of a write](#results-of-a-write). When the candidate is on the chip, it is `return`, or `recover` when the candidate does not answer:
 
 ```
 $TOOL $PANEL return $MANIFEST --erase-and-program
 $TOOL $PANEL recover $VENDOR --erase-and-program
 ```
+
+After a restart or a lost connection in this step: [with a candidate](#after-a-restart-or-a-lost-connection-with-a-candidate).
 
 **Step 8: measure and return. Write 4.** `release` is a separate decision after the results of step 7.
 
@@ -492,7 +519,7 @@ $TOOL $PANEL boot-checksum
 $TOOL $PANEL session-end
 ```
 
-Stop measuring and `return` at once if the interrupt counts differ or anything is touched on the page without a finger. If `return` fails: `recover`, then `session-end`.
+Stop measuring and `return` at once if the interrupt counts differ or anything is touched on the page without a finger. If `return` does not end with 0: [results of a write](#results-of-a-write), then `session-end`. After a restart or a lost connection before `return` has succeeded: [with a candidate](#after-a-restart-or-a-lost-connection-with-a-candidate).
 
 ### Flashing an application that is not vendor code
 
