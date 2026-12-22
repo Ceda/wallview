@@ -417,45 +417,24 @@ test_unproven_chip() {
 	check "a session ended with an unproven chip" held
 }
 
-test_ssh_lost() {
-	for command in session-begin flash recover return; do
-		for side in before after; do
-			number=1
-			while [ "$number" -lt 40 ]; do
-				lose_ssh || break
-				number=$((number + ${STRIDE:-1}))
-			done
-			check "$command: the connection was never lost" [ "$number" -gt 1 ]
-		done
-	done
-}
-
-lose_ssh() {
-	new_panel "ssh-$command-$side-$number"
-	manifest "$P/manifest" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM"
-	[ "$command" = session-begin ] || expect 0 tool session-begin "$VENDOR"
-	[ "$command" != return ] || expect 0 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
-	rm -f "$P/ssh-calls"
-	echo "$side $number" > "$P/ssh-lost"
-	case $command in
-	session-begin) tool session-begin "$VENDOR" ;;
-	flash) tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program ;;
-	recover) tool recover "$VENDOR" --erase-and-program ;;
-	return) tool return "$P/manifest" --erase-and-program ;;
-	esac
-	reached=$(cat "$P/ssh-calls")
-	rm "$P/ssh-lost"
-	check "the writer did not end" wait_for no_writer
-	if [ "$reached" -ge "$number" ] && [ -e "$RUN/id" ]; then
-		check "the lost connection gave up the lock" held
-	fi
-	recovers
-	stop_panel
-	[ "$reached" -ge "$number" ]
+test_unwritten_session() {
+	new_panel unwritten-session
+	cp "$PATCHED" "$P/chip"
+	expect 0 tool session-begin "$VENDOR"
+	expect 3 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	check "a refused write did not restore normal operation" normal
+	expect 0 tool session-end
+	begin_candidate unwritten-after-return
+	expect 0 tool return "$P/manifest" --erase-and-program
+	expect 1 tool rehearse fail
+	expect 0 tool rehearse clear
+	expect 3 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 tool session-end
+	check "the session did not end" free
 }
 
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip ssh_lost}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"

@@ -311,8 +311,6 @@ start_runner() {
 		return) image_sha=$(field "$manifest" return_sha256) ;;
 		*) image_sha=$VENDOR_SHA ;;
 		esac
-		touch "$LOCK/wrote"
-		rm -f "$LOCK/proven"
 	fi
 	mv "$RUN.new" "$RUN"
 	rm -rf "$ROOT"/tmp/cstfw.in.*
@@ -389,6 +387,7 @@ settle_verified() {
 }
 
 settle_unwritten() {
+	[ ! -e "$RUN/proven" ] || mv "$RUN/proven" "$LOCK/proven"
 	if [ "$marked" = yes ]; then
 		if [ -s "$RUN/previous" ]; then keep_candidate "$RUN/previous"; else drop_candidate; fi
 	fi
@@ -423,6 +422,7 @@ run_writer() {
 		pause_agent
 		unbind_driver
 		if check_write "$3" "$4" && { record launch "kind=$kind" "sha256=$3" || [ "$kind" != candidate ]; }; then
+			[ "$kind" = rehearsal ] || [ ! -e "$LOCK/proven" ] || mv "$LOCK/proven" "$RUN/proven"
 			write_chip
 			rc=$?
 		fi
@@ -431,6 +431,7 @@ run_writer() {
 		echo "runner: the writer returned 0 without its success line; treated as failed"
 		rc=6
 	fi
+	case $kind-$rc in *-2 | *-3 | *-5 | rehearsal-*) ;; *) touch "$LOCK/wrote" ;; esac
 	case $rc in
 	0) settle_verified ;;
 	2 | 3 | 5) settle_unwritten ;;

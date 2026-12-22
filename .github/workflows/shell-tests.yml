@@ -70,16 +70,26 @@ jobs:
           sudo TEST_SHELL="busybox sh" TEST_BUSYBOX=1 sh tests/bluetooth/test-bluetooth-firmware.sh
   touch-flash-tool:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: writer on a simulated chip
+            run: sh tests/touchfw/test-writer.sh
+          - name: scenarios on a fake panel
+            run: TEST_SHELL=dash sh tests/touchfw/test-tool.sh
+          - name: scenarios with BusyBox
+            run: >-
+              sudo apt-get update &&
+              sudo apt-get install -y --no-install-recommends busybox &&
+              TEST_SHELL=busybox sh tests/touchfw/test-tool.sh
+          - name: connection lost at every call
+            run: TEST_SHELL=dash sh tests/touchfw/test-connection.sh
+          - name: killed at every step before and during a write
+            run: TEST_SHELL=dash JOBS=4 COMMANDS_TO_KILL="session-begin flash-candidate recover" sh tests/touchfw/test-kill.sh
+          - name: killed at every step after a write
+            run: TEST_SHELL=dash JOBS=4 COMMANDS_TO_KILL="return release touch-lost session-end" sh tests/touchfw/test-kill.sh
+    name: "Touch flash tool: ${{ matrix.name }}"
     steps:
       - uses: actions/checkout@v7
-      - name: Writer on a simulated chip
-        run: sh tests/touchfw/test-writer.sh
-      - name: Flash tool on a fake panel
-        run: TEST_SHELL=dash sh tests/touchfw/test-tool.sh
-      - name: Flash tool killed at every step
-        run: TEST_SHELL=dash JOBS=4 sh tests/touchfw/test-kill.sh
-      - name: Flash tool with BusyBox applets
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox
-          TEST_SHELL=busybox STRIDE=5 sh tests/touchfw/test-tool.sh
+      - run: ${{ matrix.run }}
