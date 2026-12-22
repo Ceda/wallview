@@ -229,7 +229,7 @@ pause_agent() {
 }
 
 resume_agent() {
-	for pid in $(cat "$PAUSED" 2>/dev/null); do
+	for pid in $(cat "$PAUSED" 2>/dev/null) $(pidof wallview-agent); do
 		is_agent "$pid" && kill -CONT "$pid" 2>/dev/null
 	done
 	rm -f "$PAUSED"

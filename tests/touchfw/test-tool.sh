@@ -341,6 +341,7 @@ test_slot_write() {
 	begin slot-write
 	echo 1600 > "$P/run/wallview/no-reboot"
 	expect 2 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	says "is running: wait until it has finished"
 	expect 2 tool release
 	recovers
 	says "WARNING: an update or a slot write"
@@ -387,6 +388,17 @@ test_data_read_only() {
 	expect 0 tool session-end
 	check "session-end kept the lock" free
 	chmod -R u+w "$P/data"
+}
+
+test_log_unwritable() {
+	begin_candidate log-unwritable
+	rm "$DATA/cstfw-writes.log"
+	mkdir "$DATA/cstfw-writes.log"
+	expect 2 tool return "$P/manifest" --erase-and-program
+	check "an own image was written without a log" chip_holds "$CANDIDATE"
+	recovers
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 tool session-end
 }
 
 test_data_full() {
@@ -451,6 +463,11 @@ test_touch_lost() {
 	check "touch-lost dropped the mark" grep -q "TOUCH LOST.*first" "$DATA/cstfw-failed"
 	: > "$P/faults"
 	recovers
+	echo no-loader > "$P/faults"
+	expect 5 tool recover "$VENDOR" --erase-and-program
+	expect 2 tool touch-lost
+	says "no failed write and no candidate"
+	: > "$P/faults"
 	expect 0 tool session-end
 }
 
@@ -578,18 +595,30 @@ test_hung_read() {
 	begin hung-read
 	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
 	old=$(cat "$RUN/writer")
-	echo "hang 3" > "$P/faults"
-	sh "$RUNNER" boot-checksum > "$P/read" 2>&1 &
-	check "the read did not start" wait_for in_use
+	for result in kept lost; do
+		[ "$result" = kept ] || rm "$RUN/rc"
+		echo "hang 3" > "$P/faults"
+		sh "$RUNNER" boot-checksum > "$P/read" 2>&1 &
+		check "the read did not start" wait_for in_use
+		expect 5 tool state
+		says "chip in use"
+		check "state shows the writer of an old run" shows_no "$old"
+		expect 75 tool recover "$VENDOR" --erase-and-program
+		expect 5 tool state
+		end_as_shown
+		wait $!
+		: > "$P/faults"
+		check "the ended read left the driver unbound" bound
+	done
+	touch "$P/stuck"
+	sh "$RUNNER" session-end > "$P/read" 2>&1 &
+	"$SLEEP" 0.5
 	expect 5 tool state
 	says "chip in use"
 	check "state shows the writer of an old run" shows_no "$old"
-	expect 75 tool recover "$VENDOR" --erase-and-program
-	expect 5 tool state
 	end_as_shown
-	wait $!
-	: > "$P/faults"
-	check "the ended read left the driver unbound" bound
+	wait $! 2> /dev/null
+	rm "$P/stuck"
 	recovers
 }
 
@@ -665,7 +694,9 @@ test_return_approval() {
 	expect 0 tool return "$P/second" --erase-and-program
 	says "1 of 2 approved writes used"
 	check "the return image is not on the chip" chip_holds "$CANDIDATE"
+	recovers
 	expect 2 tool return "$P/second" --erase-and-program
+	says "2 of 2 approved writes used"
 	expect 0 tool session-end
 }
 
@@ -835,13 +866,22 @@ test_tmp_full() {
 	check "something was sent to the chip" [ "$(transfers)" = 0 ]
 	rm "$P/tmp/filler"
 	recovers
-	echo 'dd if=/dev/zero of="$P/tmp/filler" bs=1024 count=4096 2> /dev/null' > "$P/on-pause"
-	tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
-	check "a write without its success line passed as good" [ $? != 0 ]
+	fill='dd if=/dev/zero of="$P/tmp/filler" bs=1024 count=4096 2> /dev/null'
+	echo "$fill" > "$P/on-pause"
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	check "a full /tmp left the agent paused after a good write" normal
+	rm "$P/tmp/filler"
+	log=$RUN/log
+	{
+		echo "head -c \$((4096 - \$(wc -c < '$log'))) /dev/zero >> '$log'"
+		echo "$fill"
+	} > "$P/on-pause"
+	expect 6 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
 	check "a write without its success line restored normal operation" blocked
 	rm "$P/on-pause" "$P/tmp/filler"
 	recovers
 	expect 0 tool session-end
+	check "session-end left the agent paused" normal
 	stop_panel
 	sudo umount "$P/tmp"
 }
@@ -882,7 +922,7 @@ test_touchprobe() {
 }
 
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other by_hand hung_read stuck_runner hung_writer writer_without_runner return_approval interrupted_runs changed_pin warnings failed_bind rehearsal_reboot agent_name watch torn_page tmp_full touchprobe}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only log_unwritable data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other by_hand hung_read stuck_runner hung_writer writer_without_runner return_approval interrupted_runs changed_pin warnings failed_bind rehearsal_reboot agent_name watch torn_page tmp_full touchprobe}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"
