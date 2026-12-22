@@ -20,6 +20,8 @@ on:
       - "tests/userdata/**"
       - "tests/kiosk/**"
       - "tests/bluetooth/**"
+      - "tools/touchfw/*"
+      - "tests/touchfw/**"
       - ".github/workflows/shell-tests.yml"
   pull_request:
     paths:
@@ -38,6 +40,8 @@ on:
       - "tests/userdata/**"
       - "tests/kiosk/**"
       - "tests/bluetooth/**"
+      - "tools/touchfw/*"
+      - "tests/touchfw/**"
       - ".github/workflows/shell-tests.yml"
 
 jobs:
@@ -64,3 +68,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends busybox
           sudo TEST_SHELL="busybox sh" TEST_BUSYBOX=1 sh tests/bluetooth/test-bluetooth-firmware.sh
+  touch-flash-tool:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Writer on a simulated chip
+        run: sh tests/touchfw/test-writer.sh
+      - name: Flash tool on a fake panel
+        run: TEST_SHELL=dash sh tests/touchfw/test-tool.sh
+      - name: Flash tool killed at every step
+        run: TEST_SHELL=dash JOBS=4 sh tests/touchfw/test-kill.sh
+      - name: Flash tool with BusyBox applets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox
+          TEST_SHELL=busybox STRIDE=5 sh tests/touchfw/test-tool.sh
