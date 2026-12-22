@@ -46,7 +46,7 @@ describe("generateDashboard", () => {
   it("starts with Home and skips areas with nothing to control", () => {
     const config = generateDashboard({}, home());
     expect(config.views.map((v) => v.path)).toEqual(["home", "living_room", "living_room-2", "bathroom"]);
-    expect(config.views[0].cards[0]).toEqual({ type: "custom:wallview-home", weather: "weather.home", scenes: ["scene.evening"] });
+    expect(config.views[0].cards[0]).toEqual({ type: "custom:wallview-home", generated: true, weather: "weather.home", scenes: ["scene.evening"] });
   });
 
   it("leaves out hidden, categorised, panel and lock entities by default", () => {
@@ -63,7 +63,7 @@ describe("generateDashboard", () => {
     const bathroom = generateDashboard({}, home()).views.find((v) => v.path === "bathroom")!;
     expect(bathroom.cards).toEqual([
       { type: "custom:wallview-tile", entity: "light.ceiling_bath" },
-      { type: "custom:wallview-group", kind: "other_lights", entities: ["light.bath_led_strip", "light.mirror", "light.shower", "light.night"] },
+      { type: "custom:wallview-group", room: "bathroom", kind: "other_lights", entities: ["light.bath_led_strip", "light.mirror", "light.shower", "light.night"] },
       { type: "custom:wallview-tile", entity: "climate.floor" },
       { type: "custom:wallview-tile", entity: "fan.bathroom" },
     ]);
@@ -96,7 +96,30 @@ describe("generateDashboard", () => {
     expect(config.views[1].cards).toHaveLength(6);
   });
 
-  it("shows locks only when allowed", () => {
+  it("forwards activities and hidden areas only to Home and keeps the doorbell panel-local", () => {
+    const activities = [{ kind: "washer", entity: "sensor.washer", active_states: ["washing"] }];
+    const strategy = { home: { activities }, hidden_areas: ["bathroom"], doorbell: { entity: "binary_sensor.bell" } };
+    const dashboard = generateDashboard(strategy, home());
+    expect(dashboard.views[0].cards[0]).toMatchObject({ activities, hiddenAreas: ["bathroom"] });
+    for (const card of dashboard.views.slice(1).flatMap((view) => view.cards)) {
+      expect(card).not.toHaveProperty("activities");
+      expect(card).not.toHaveProperty("hiddenAreas");
+    }
+    expect(JSON.stringify(dashboard)).not.toContain("binary_sensor.bell");
+  });
+
+  it("preserves explicitly empty Home lists", () => {
+    const dashboard = generateDashboard({ home: { activities: [] }, hidden_areas: [] }, home());
+    expect(dashboard.views[0].cards[0]).toMatchObject({ activities: [], hiddenAreas: [] });
+  });
+
+  it.each([undefined, false, "false", "true", 0, 1])("omits lock tiles for allow_locks = %j", (value) => {
+    const strategy = value === undefined ? {} : { allow_locks: value as boolean };
+    const dashboard = generateDashboard(strategy, home());
+    expect(dashboard.views.flatMap((view) => view.cards.map((card) => card.entity))).not.toContain("lock.front_door");
+  });
+
+  it("shows locks when allow_locks is boolean true", () => {
     const config = generateDashboard({ allow_locks: true }, home());
     const living = config.views.filter((v) => v.area === "living_room").flatMap((v) => v.cards.map((c) => c.entity));
     expect(living).toContain("lock.front_door");

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 224" preserveAspectRatio="xMidYMid slice">
+<style>
+.layer{display:none}
+#night:target~.stars,#fog:target~.mist,#partlycloudy:target~.cloud,#cloudy:target~.cloud,#pouring:target~.cloud,#rainy:target~.cloud,#snowy:target~.cloud,#snowy-rainy:target~.cloud,#lightning:target~.cloud,#lightning-rainy:target~.cloud,#snowy:target~.snow,#snowy-rainy:target~.snow,#pouring:target~.rain,#rainy:target~.rain,#lightning-rainy:target~.rain,#snowy-rainy:target~.rain,#lightning:target~.bolt,#lightning-rainy:target~.bolt{display:block}
+@media(prefers-reduced-motion:no-preference){
+.rain{animation:fall 1s linear 8}
+.snow{animation:fall 6s linear 3}
+.bolt{animation:flash 14.3s ease-out 2;opacity:0}
+}
+@keyframes fall{to{transform:translateY(90px)}}
+@keyframes flash{0%,17%,23%,100%{opacity:0}17.8%{opacity:.92}19%{opacity:.42}}
+</style>
+<g id="night"/><g id="fog"/><g id="partlycloudy"/><g id="cloudy"/><g id="rainy"/><g id="pouring"/><g id="lightning"/><g id="lightning-rainy"/><g id="snowy"/><g id="snowy-rainy"/>
+<defs>
+<pattern id="flakes" width="72" height="90" patternUnits="userSpaceOnUse"><g fill="#fffafa"><circle cx="7" cy="12" r="2"/><circle cx="37" cy="36" r="1.5"/><circle cx="65" cy="73" r="2"/><circle cx="14" cy="57" r="1"/></g></pattern>
+<pattern id="drops" width="50" height="90" patternUnits="userSpaceOnUse"><path d="M7 12l-2 8M40 43l-2 8M19 65l-2 8" stroke="#deefff" stroke-width="1.5"/></pattern>
+</defs>
+<rect class="layer stars" x="170" width="310" height="96" fill="url(#flakes)" opacity=".7"/>
+<rect class="layer mist" width="480" height="175" fill="#e7e2ee" opacity=".22"/>
+<path class="layer cloud" d="M241 65Q248 49 264 54Q278 23 302 50Q317 43 329 67H241M315 88Q347 51 366 60Q414 30 460 88Z" fill="#8ca4bc" opacity=".88"/>
+<path class="layer bolt" d="M283 71l-6 10 2 4-10 10 4 2-8 12 1 4-12 18M269 95l-7 1-6 7-6 2M266 113l5 4 2 7" stroke="#f6f5ff" stroke-width="1.25" fill="none" stroke-linejoin="round"/>
+<rect class="layer rain" x="168" y="-90" width="312" height="310" fill="url(#drops)" opacity=".5"/>
+<rect class="layer snow" x="168" y="-90" width="312" height="310" fill="url(#flakes)" opacity=".8"/>
+</svg>

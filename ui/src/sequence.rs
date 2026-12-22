@@ -4,13 +4,14 @@ use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 use crate::analog::Sweeper;
 use crate::clock::ClockStyle;
+use crate::motion::expression::{Cue, Direction, Emotion, Evidence, Strength};
 use crate::motion::Source;
 use crate::paint::{rgb, Canvas, SIZE};
 use crate::screens::{Kind, LocalTime, View};
 use crate::stage::{Stage, BUFFERS};
 use crate::strings::Language;
 use crate::text::Fonts;
-use crate::voice::{Chip, Look, Overlay, Pose};
+use crate::voice::{Chip, Look, Overlay, Playback, Pose};
 use crate::voice_render::{self, BUFFER_BYTES};
 use crate::voice_screen;
 
@@ -31,6 +32,9 @@ const WORDS: &str = "Turn on the living room light";
 enum Event {
     Show(Pose, Option<Chip>, Option<&'static str>),
     Filler,
+    Question,
+    Direction(Direction<'static>),
+    Hold,
     Leave,
 }
 
@@ -49,6 +53,21 @@ fn held(name: &'static str, pose: Pose, chip: Option<Chip>, length: u64) -> Scen
         over_clock: false,
         events: vec![(0, Event::Show(pose, chip, None)), (length, Event::Leave)],
         sound: Vec::new(),
+    }
+}
+
+fn delivery(name: &'static str, evidence: Evidence<'static>, author: Option<Cue>, length: u64) -> Scenario {
+    Scenario {
+        name,
+        length: length + 1000,
+        over_clock: false,
+        events: vec![
+            (0, Event::Show(Pose::Speaking, None, None)),
+            (480, Event::Direction(Direction { evidence, author })),
+            (length, Event::Hold),
+            (length + 500, Event::Leave),
+        ],
+        sound: vec![(Source::Speech, 480, length)],
     }
 }
 
@@ -74,12 +93,23 @@ fn scenarios() -> Vec<Scenario> {
     vec![
         conversation("conversation", false),
         conversation("conversation-over-clock", true),
+        delivery(
+            "pleased",
+            Evidence::Action { domain: "light", successes: 1, failures: 0, complete: true, harmless: true, covers_reply: true },
+            None,
+            2200,
+        ),
+        delivery("delighted", Evidence::CertifiedCelebration, Some(Cue { emotion: Emotion::Pleased, strength: Strength::Strong }), 2200),
+        delivery("amazed", Evidence::CertifiedCelebration, Some(Cue { emotion: Emotion::Amazed, strength: Strength::Strong }), 2400),
+        delivery("sorry", Evidence::Failed, None, 4500),
+        delivery("hushed", Evidence::CertifiedDelivery, Some(Cue { emotion: Emotion::Hushed, strength: Strength::Strong }), 3900),
         Scenario {
             name: "follow-up",
             length: 6_000,
             over_clock: false,
             events: vec![
                 (0, Show(Pose::Speaking, None, None)),
+                (0, Event::Question),
                 (2_000, Show(Pose::Wake, Some(Chip::ListeningAgain), None)),
                 (2_500, Show(Pose::Listening, Some(Chip::ListeningAgain), None)),
                 (5_200, Leave),
@@ -101,6 +131,7 @@ fn scenarios() -> Vec<Scenario> {
         },
         Scenario { sound: vec![(Source::Speech, 600, 4_000)], ..held("announcement", Pose::Announcement, Some(Chip::Announcement), 5_000) },
         Scenario {
+            events: vec![(0, Show(Pose::Timer, Some(Chip::Timer), None)), (3400, Event::Hold), (5400, Leave)],
             sound: vec![(Source::Speech, 600, 1_200), (Source::Speech, 1_700, 2_300), (Source::Speech, 2_800, 3_400)],
             ..held("timer", Pose::Timer, Some(Chip::Timer), 5_400)
         },
@@ -144,7 +175,7 @@ fn scenarios() -> Vec<Scenario> {
 }
 
 fn overlay(pose: Pose, chip: Option<Chip>, words: Option<&str>) -> Overlay {
-    let look = Look { pose, chip, words: words.map(str::to_string) };
+    let look = Look { pose, chip, words: words.map(Into::into) };
     Overlay { look: Some(look), badge: None, listening_run: chip.filter(|chip| chip.listens()).map(|_| 1) }
 }
 
@@ -159,7 +190,7 @@ struct Player<'a> {
     under: Option<Vec<u8>>,
     buffers: [Vec<u8>; BUFFERS],
     next_event: usize,
-    fed: u64,
+    fed: [u64; 2],
     frames: usize,
 }
 
@@ -172,22 +203,21 @@ impl<'a> Player<'a> {
             under,
             buffers: std::array::from_fn(|_| vec![0; BUFFER_BYTES]),
             next_event: 0,
-            fed: 0,
+            fed: [0; 2],
             frames: 0,
         }
     }
 
     fn feed(&mut self, elapsed: u64) {
-        while self.fed <= elapsed + SPEECH_AHEAD {
-            for (source, from, to) in &self.scenario.sound {
-                let lead = if *source == Source::Speech { SPEECH_AHEAD } else { 0 };
-                if self.fed >= *from && self.fed < *to && self.fed <= elapsed + lead {
+        for (next, (kind, lead)) in self.fed.iter_mut().zip([(Source::Microphone, 0), (Source::Speech, SPEECH_AHEAD)]) {
+            while *next <= elapsed + lead {
+                if self.scenario.sound.iter().any(|&(source, from, to)| source == kind && (from..to).contains(next)) {
                     if let Some(stage) = &mut self.stage {
-                        stage.level(*source, syllable(self.fed), START + self.fed);
+                        stage.level(1, kind, syllable(*next), START + *next);
                     }
                 }
+                *next += BLOCK;
             }
-            self.fed += BLOCK;
         }
     }
 
@@ -202,6 +232,25 @@ impl<'a> Player<'a> {
                     match &mut self.stage {
                         Some(stage) => stage.show(overlay, label, now),
                         None => self.stage = Stage::enter(overlay, label, self.under.clone(), SEED, now),
+                    }
+                }
+                Event::Direction(direction) => {
+                    if let Some(stage) = &mut self.stage {
+                        stage.playback(Playback { run: 1, ..Playback::default() }, now);
+                        stage.direct(1, now, direction);
+                    }
+                }
+                Event::Question | Event::Hold => {
+                    if let Some(stage) = &mut self.stage {
+                        stage.playback(
+                            Playback {
+                                run: 1,
+                                held: matches!(event, Event::Hold),
+                                reply_requested: matches!(event, Event::Question),
+                                expression: None,
+                            },
+                            now,
+                        );
                     }
                 }
                 Event::Filler => {
@@ -219,13 +268,13 @@ impl<'a> Player<'a> {
         }
     }
 
-    fn step(&mut self, elapsed: u64) -> Option<usize> {
+    fn step(&mut self, elapsed: u64, glow: bool) -> Option<usize> {
         self.act(elapsed);
         self.feed(elapsed);
         let stage = self.stage.as_mut()?;
         let index = self.frames % BUFFERS;
         self.frames += 1;
-        stage.paint(index, &mut self.buffers[index], START + elapsed);
+        stage.paint_layers(index, &mut self.buffers[index], START + elapsed, glow);
         Some(index)
     }
 }
@@ -293,7 +342,7 @@ fn record(
     let mut player = Player::new(fonts, scenario, scenario.over_clock.then(|| below.clone()));
     let mut next = 0;
     for elapsed in (0..scenario.length).step_by(FRAME as usize) {
-        let Some(index) = player.step(elapsed) else {
+        let Some(index) = player.step(elapsed, true) else {
             continue;
         };
         if elapsed >= next {
@@ -353,22 +402,25 @@ pub fn bench(fonts: &Path) -> Result<(), String> {
     let clock = clock_picture(&fonts);
     voice_screen::background();
     println!("{:<26} {:>7} {:>8} {:>8} {:>8}", "scenario", "frames", "p50 ms", "p99 ms", "max ms");
-    let mut all = Vec::new();
-    for scenario in scenarios() {
-        let mut player = Player::new(&fonts, &scenario, scenario.over_clock.then(|| clock.clone()));
-        let mut times = Vec::new();
-        for elapsed in (0..scenario.length).step_by(FRAME as usize) {
-            let started = thread_time();
-            if player.step(elapsed).is_some() {
-                times.push(thread_time().saturating_sub(started));
+    for glow in [true, false] {
+        println!("glow and halo {}", if glow { "on" } else { "off" });
+        let mut all = Vec::new();
+        for scenario in scenarios() {
+            let mut player = Player::new(&fonts, &scenario, scenario.over_clock.then(|| clock.clone()));
+            let mut times = Vec::new();
+            for elapsed in (0..scenario.length).step_by(FRAME as usize) {
+                let started = thread_time();
+                if player.step(elapsed, glow).is_some() {
+                    times.push(thread_time().saturating_sub(started));
+                }
             }
+            times.sort_unstable();
+            report(scenario.name, &times);
+            all.append(&mut times);
         }
-        times.sort_unstable();
-        report(scenario.name, &times);
-        all.append(&mut times);
+        all.sort_unstable();
+        report("every frame", &all);
     }
-    all.sort_unstable();
-    report("every frame", &all);
     analog_bench(&fonts);
     Ok(())
 }

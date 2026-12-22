@@ -1,5 +1,5 @@
 import { css, html, nothing } from "lit";
-import type { HomeAssistant } from "../hass";
+import { areaOf, inScope } from "../scope";
 import { t } from "../i18n";
 import { WallViewDetail, type DetailConfig } from "./shared";
 
@@ -11,6 +11,7 @@ export interface RoomEntry {
 
 export interface RoomsConfig extends DetailConfig {
   rooms: RoomEntry[];
+  scope?: ReadonlyMap<string, string>;
   current: number;
 }
 
@@ -43,50 +44,24 @@ export class WallViewRoomsDetail extends WallViewDetail<RoomsConfig> {
     this.dispatchEvent(new CustomEvent("wallview-jump", { bubbles: true, composed: true, detail: { page: Number(action.slice(5)) } }));
   }
 
-  private lights?: { entities: unknown; devices: unknown; list: [string, string | undefined][] };
-  private counts?: { states: unknown; lights: unknown; byArea: Map<string, number>; total: number };
-
-  private lightList(hass: HomeAssistant): [string, string | undefined][] {
-    if (this.lights?.entities !== hass.entities || this.lights.devices !== hass.devices) {
-      const list: [string, string | undefined][] = [];
-      for (const id of Object.keys(hass.entities)) {
-        if (!id.startsWith("light.")) continue;
-        const entry = hass.entities[id];
-        if (entry.hidden || entry.entity_category) continue;
-        list.push([id, entry.area_id ?? (entry.device_id ? (hass.devices[entry.device_id]?.area_id ?? undefined) : undefined)]);
-      }
-      this.lights = { entities: hass.entities, devices: hass.devices, list };
-    }
-    return this.lights.list;
-  }
-
-  private lightsOn(area: string | undefined): number {
-    const hass = this.hass;
-    if (!hass) return 0;
-    const lights = this.lightList(hass);
-    if (this.counts?.states !== hass.states || this.counts.lights !== lights) {
-      const byArea = new Map<string, number>();
-      let total = 0;
-      for (const [id, lightArea] of lights) {
-        const s = hass.states[id];
-        if (s?.state !== "on" || Array.isArray(s.attributes.entity_id)) continue;
-        total++;
-        if (lightArea) byArea.set(lightArea, (byArea.get(lightArea) ?? 0) + 1);
-      }
-      this.counts = { states: hass.states, lights, byArea, total };
-    }
-    return area ? (this.counts.byArea.get(area) ?? 0) : this.counts.total;
-  }
-
   render() {
     const hass = this.hass;
     if (!hass || !this.config) return nothing;
     const lang = hass.locale?.language;
+    const { scope } = this.config;
+    const byArea = new Map<string, number>();
+    let total = 0;
+    for (const id of scope?.keys() ?? Object.keys(hass.entities)) {
+      if (!id.startsWith("light.") || hass.states[id]?.state !== "on" || !inScope(hass, id, scope)) continue;
+      const area = areaOf(hass, id);
+      total++;
+      if (area) byArea.set(area, (byArea.get(area) ?? 0) + 1);
+    }
     return html`<div class="wv-bg" style="position:absolute;inset:0"></div>
       ${this.bar(t(lang, "rooms"), "", nothing, "close")}
       <div class="grid">
         ${this.config.rooms.map((room) => {
-          const count = this.lightsOn(room.area);
+          const count = room.area ? (byArea.get(room.area) ?? 0) : total;
           return html`<div class="room${room.page === this.config.current ? " cur" : ""}" data-press=${`page:${room.page}`} data-nav><div class="n">${room.name}</div>${count ? html`<div class="c">${count}</div>` : nothing}</div>`;
         })}
       </div>`;
