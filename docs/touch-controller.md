@@ -229,7 +229,7 @@ return_approval=where the owner approved the return image for normal use
 return_approved_writes=2
 ```
 
-`predecessors` are the checksums that the image may be written over. The three `return_` fields at the end are needed only when the return image is not the vendor image: after `return` it stays on the chip in normal use. `approved_writes` and `return_approved_writes` are compared with all writes of that sha256 on this panel that may have changed the chip, as a candidate or as a return image, interrupted runs included. `flash` also refuses when no write of the return image is left. The tools check that review and approval are filled in, not what they say.
+`predecessors` are the checksums that the image may be written over. The three `return_` fields at the end are needed only when the return image is not the vendor image: after `return` it stays on the chip in normal use. `approved_writes` and `return_approved_writes` are compared with all writes of that sha256 on this panel that may have changed the chip, as a candidate or as a return image, interrupted runs included. The count comes from `/data/wallview/cstfw-writes.log`, so writes from before this tool are not in it. `flash` also refuses when no write of the return image is left. The tools check that review and approval are filled in, not what they say.
 
 #### States
 
