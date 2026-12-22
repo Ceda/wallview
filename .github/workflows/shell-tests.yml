@@ -90,6 +90,7 @@ jobs:
           - name: killed at every step after a write
             run: TEST_SHELL=dash JOBS=4 COMMANDS_TO_KILL="return release touch-lost session-end" sh tests/touchfw/test-kill.sh
     name: "Touch flash tool: ${{ matrix.name }}"
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: ${{ matrix.run }}

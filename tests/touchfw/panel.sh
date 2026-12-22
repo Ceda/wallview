@@ -68,7 +68,7 @@ P
 	ln -s "$(command -v "${TEST_SHELL:-sh}")" "$BIN/sh"
 	if [ "${TEST_SHELL:-}" = busybox ]; then
 		for applet in awk cat chmod cp cut date flock grep mkdir mv od rm sed setsid sha256sum touch; do
-			ln -s "$(command -v busybox)" "$BIN/$applet"
+			! busybox --list | grep -qx "$applet" || ln -s "$(command -v busybox)" "$BIN/$applet"
 		done
 	fi
 	command -v flock > /dev/null || cp "${FALLBACKS:?flock is missing}/flock" "$BIN/flock"
