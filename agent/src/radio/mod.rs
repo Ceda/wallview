@@ -1031,7 +1031,14 @@ impl Radio {
             let image = self.image(firmware).cloned();
             let firmware_id = firmware.id();
             crate::log_notice!("radio: an interrupted flash left the radio in its bootloader, installing again");
-            let Ok(_reservation) = self.update.operations.reserve(crate::operation::Kind::Radio) else { return };
+            let _reservation = match self.update.operations.reserve(crate::operation::Kind::Radio) {
+                Ok(reservation) => reservation,
+                Err(reason) => {
+                    self.state().last_error = reason.into();
+                    self.changed();
+                    return;
+                }
+            };
             self.run_job(|radio| match image {
                 Some(image) => radio.flash(&mut serial, mode, &image, &running),
                 None => Err(format!("the image for the interrupted flash ({firmware_id}) is missing")),

@@ -423,21 +423,30 @@ fn radio_repair_requires_live_matching_firmware_and_durable_removal() {
     use crate::operation::Kind;
     let radio = radio(Mode::ZigbeeCoordinator, &[Firmware::ZigbeeNcp]);
     let gate = &radio.update.operations;
+    let changes = radio.changes();
     gate.set_radio_repair(true);
+    assert!(radio.changes() > changes);
     let running = probe(&mut Chip::running(Firmware::ZigbeeNcp), None).unwrap();
     radio.set_running(Some(running.clone()));
     assert!(radio.status().contains("Apply radio mode"));
     assert_eq!(radio.wanted_service(), None);
-    assert!(gate.reserve(Kind::Restart).is_err());
+    for kind in [Kind::Restart, Kind::Install, Kind::Previous] {
+        assert!(gate.reserve(kind).is_ok(), "{kind:?}");
+    }
+    assert!(gate.reserve(Kind::Network).is_err());
     radio.apply();
     let (job, reservation) = radio.take_job().unwrap();
+    for kind in [Kind::Restart, Kind::Install, Kind::Previous] {
+        assert_eq!(gate.reserve(kind).err(), Some("The radio is being flashed."), "{kind:?}");
+    }
     assert_eq!(job, super::Job::Repair(Mode::ZigbeeCoordinator));
     for other in [Running::Silent, Running::Bootloader("1".into()), probe(&mut Chip::running(Firmware::OpenThreadRcp), None).unwrap()] {
         assert!(radio.repair_marker(Mode::ZigbeeCoordinator, &other, || panic!("unexpected removal")).is_err());
     }
     assert!(radio.repair_marker(Mode::ZigbeeCoordinator, &running, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
     drop(reservation);
-    assert!(gate.reserve(Kind::Install).is_err());
+    assert!(gate.radio_repair());
+    assert!(gate.reserve(Kind::Network).is_err());
     let reservation = gate.reserve(Kind::Radio).unwrap();
     radio.repair_marker(Mode::ZigbeeCoordinator, &running, || Ok(())).unwrap();
     assert!(gate.reserve(Kind::Restart).is_err());

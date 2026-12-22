@@ -96,7 +96,11 @@ impl Gate {
     }
 
     pub(crate) fn set_radio_repair(&self, needed: bool) {
-        self.0.lock().unwrap().radio_repair = needed;
+        let mut state = self.0.lock().unwrap();
+        if state.radio_repair != needed {
+            state.radio_repair = needed;
+            state.changes += 1;
+        }
     }
 
     pub(crate) fn radio_repair(&self) -> bool {
@@ -113,7 +117,7 @@ impl Gate {
         if let Some(owner) = state.owner {
             return Err(state.refuse(owner.reason()));
         }
-        if state.radio_repair && kind != Kind::Radio {
+        if state.radio_repair && kind == Kind::Network {
             return Err(state.refuse(RADIO_RECOVERY));
         }
         state.owner = Some(kind);
@@ -145,17 +149,18 @@ fn check(gate: &Gate, kind: Kind) -> Result<(), &'static str> {
     if !storage::ready() {
         return Err("Settings storage is not ready.");
     }
-    if update::pending_change()? {
-        return Err("An OS change is pending. Check Last update detail.");
+    if let Some(pending) = update::pending_change()? {
+        if kind != Kind::Restart || !update::awaits_first_boot(&pending) {
+            return Err("An OS change is pending. Check Last update detail.");
+        }
     }
     if kind != Kind::Radio {
-        match radio::flash_pending() {
-            Ok(false) => {}
-            Ok(true) => return Err(RADIO_RECOVERY),
-            Err(_) => {
-                gate.set_radio_repair(true);
-                return Err(RADIO_RECOVERY);
-            }
+        let marker = radio::flash_pending();
+        if marker.is_err() {
+            gate.set_radio_repair(true);
+        }
+        if kind == Kind::Network && !matches!(marker, Ok(false)) {
+            return Err(RADIO_RECOVERY);
         }
     }
     match fs::read_to_string(NETWORK_PENDING) {

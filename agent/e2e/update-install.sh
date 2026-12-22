@@ -44,6 +44,7 @@ EOF
 for tool in wallview-boot wallview-log reboot; do
 	printf '#!/bin/sh\necho "%s $*" >> %s\n' "$tool" "$WORK/state/calls.log" > "$WORK/bin/$tool"
 done
+printf '[ ! -e %s ]\n' "$WORK/state/reboot-fails" >> "$WORK/bin/reboot"
 printf '#!/bin/sh\necho "wallview-ab $*" >> %s\n[ ! -e %s ]\n' "$WORK/state/calls.log" "$WORK/state/ab-fails" > "$WORK/lib-upper/wallview/wallview-ab"
 chmod +x "$WORK/bin/"* "$WORK/lib-upper/wallview/wallview-ab"
 cat > "$WORK/bus.conf" <<EOF

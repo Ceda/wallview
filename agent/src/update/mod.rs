@@ -173,8 +173,18 @@ fn read_pending() -> std::io::Result<Option<Pending>> {
     read_record(PENDING_FILE, Pending::parse)
 }
 
-pub(crate) fn pending_change() -> Result<bool, &'static str> {
-    read_pending().map(|record| record.is_some()).map_err(|_| "Cannot read the pending OS change. Check update-pending over SSH.")
+pub(crate) fn pending_change() -> Result<Option<Pending>, &'static str> {
+    read_pending().map_err(|_| "Cannot read the pending OS change. Check update-pending over SSH.")
+}
+
+fn first_boot_due(busy: Option<bool>, status: Option<&Status>, pending: &Pending, running: &str) -> bool {
+    let install = if busy == Some(false) { outcome::InstallState::Idle } else { outcome::InstallState::Writing };
+    matches!(outcome::resolve(status, Some(pending), None, running, install), Resolution::Waiting(_))
+}
+
+pub(crate) fn awaits_first_boot(pending: &Pending) -> bool {
+    let busy = install::rauc_busy();
+    first_boot_due(busy, read_status().as_ref(), pending, os_release::version_or_unknown())
 }
 
 fn write_pending(pending: &Pending) -> Result<(), String> {
@@ -234,11 +244,12 @@ struct Writer {
     next_renewal: Duration,
     polling: bool,
     held: bool,
+    reservation: Option<Reservation>,
 }
 
 impl Writer {
     fn new(start: Instant, grace: Duration) -> Self {
-        Self { identity: Identity::default(), start, grace, next_renewal: Duration::ZERO, polling: false, held: false }
+        Self { identity: Identity::default(), start, grace, next_renewal: Duration::ZERO, polling: false, held: false, reservation: None }
     }
 
     fn identify(&mut self, id: &str, saved: &str, current: Option<&str>, following: bool) -> InstallBoot {
@@ -360,7 +371,7 @@ impl Live {
     }
 
     fn awaiting_restart(version: &str) -> Live {
-        let detail = format!("{version} starts at the next restart. Restart requests are blocked. Before an operator restart, verify RAUC is idle, the intended slot is primary and no other write is active.");
+        let detail = format!("{version} starts at the next restart. Press Restart to start it.");
         Live::new(Phase::Installing, version, detail, None)
     }
 }
@@ -645,7 +656,7 @@ impl Update {
             Err(failure) if failure.uncertain => {
                 crate::log_warning!("update: the install of {version} has an uncertain ending: {}", failure.reason);
                 self.show(Live::new(Phase::Unknown, &version, format!("{}; waiting for RAUC", outcome::one_line(&failure.reason)), None));
-                self.follow(&pending);
+                self.follow(&pending, reservation);
             }
             Err(failure) => {
                 if failure.written {
@@ -904,7 +915,12 @@ impl Update {
                 (None, None)
             }
             Resolution::Verifying(version) => (Some(Live::new(Phase::Verifying, &version, format!("{version} runs on trial until it is marked good"), None)), Some(VERIFY_INTERVAL)),
-            Resolution::Waiting(version) => (Some(Live::awaiting_restart(&version)), Some(WAIT_INTERVAL)),
+            Resolution::Waiting(version) => {
+                if let Some(watch) = writer.as_mut() {
+                    watch.reservation = None;
+                }
+                (Some(Live::awaiting_restart(&version)), Some(WAIT_INTERVAL))
+            }
             Resolution::Unknown(reason) => (Some(Live::new(Phase::Unknown, pending.as_ref().map_or("", |pending| pending.version.as_str()), reason, None)), Some(poll)),
             Resolution::Finished(finished) => {
                 self.conclude(finished);
@@ -921,8 +937,9 @@ impl Update {
         interval
     }
 
-    fn follow(&self, pending: &Pending) {
+    fn follow(&self, pending: &Pending, reservation: Reservation) {
         let mut watch = Writer::new(Instant::now(), START_GRACE);
+        watch.reservation = Some(reservation);
         watch.renew();
         let mut writer = Some(watch);
         while let Some(interval) = self.settle(Some(pending), &mut writer) {
@@ -1080,6 +1097,29 @@ mod tests {
         assert!(!writer.waiting(Some(false), start + Duration::from_secs(2)));
         let mut absent = Writer::new(start, Duration::from_secs(3));
         assert!(!absent.waiting(Some(false), start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn only_a_written_change_on_an_idle_installer_awaits_its_first_boot() {
+        let status = |primary: &str, booted: &str, target: &str| {
+            Status::parse(&format!(
+                "booted=A\nrecord=valid\nprimary={primary}\nswitched_by_golden=0\nslot_a_status={booted}\nslot_a_version=2026.12.0\nslot_b_status={target}\nslot_b_reason=none\nslot_b_version=2026.12.1\n"
+            ))
+        };
+        let waiting = status("B", "good", "trial");
+        for kind in [Kind::Install, Kind::Previous] {
+            let pending = new_pending(kind, "2026.12.1", "2026.12.0", Slot::B, "0123abcd".into());
+            let due = |busy, status: Option<&Status>| first_boot_due(busy, status, &pending, "2026.12.0");
+            assert!(due(Some(false), Some(&waiting)));
+            assert!(!due(Some(true), Some(&waiting)));
+            assert!(!due(None, Some(&waiting)));
+            assert!(!due(Some(false), None));
+            assert!(!due(Some(false), Some(&Status { valid: false, ..waiting.clone() })));
+            assert!(!due(Some(false), Some(&Status { booted: None, ..waiting.clone() })));
+            for other in [status("A", "good", "trial"), status("A", "good", "installing"), status("B", "trial", "good"), status("B", "good", "bad")] {
+                assert!(!due(Some(false), Some(&other)), "{other:?}");
+            }
+        }
     }
 
     fn offer(version: &str) -> Offer {

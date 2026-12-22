@@ -21,6 +21,7 @@ RESULT = "/data/wallview/update-result"
 HOLD = "/data/wallview/update-hold"
 SWITCHED = "/data/wallview/update-switched"
 REFUSAL = "/run/wallview/update-refusal"
+RADIO_FLASH = "/data/wallview/radio-flash"
 INCIDENT_PLACES = ("/run/wallview/events", "/data/wallview/log/delivered")
 UPDATE_EVENT = "esphome.wallview_update_result"
 LAST_UPDATE = 48
@@ -119,6 +120,14 @@ def ui_state():
 
 def ui_update():
     return ui_state()["update"]
+
+
+def restarts():
+    return read(CALLS).splitlines().count("reboot ")
+
+
+def pending_refusals():
+    return read(os.path.join(WORK, "agent.log")).count("operation refused: An OS change is pending")
 
 
 def clear_logs():
@@ -438,12 +447,8 @@ async def restart_guards(panel, check):
     os.rmdir(trial)
     with open(trial, "w") as file:
         file.write("00000000 0\n")
-    marker = "/data/wallview/radio-flash"
-    with open(marker, "w") as file:
+    with open(RADIO_FLASH, "w") as file:
         file.write("zigbee_ncp zigbee-coordinator\n")
-    panel.client.button_command(restart)
-    check("an interrupted radio write blocks restart", await panel.wait(lambda: "Radio status" in (ui_state().get("operation_refusal") or ""), 4))
-    os.remove(marker)
     supervisor = "/run/wallview/no-reboot"
     with open(supervisor, "w") as file:
         file.write(str(int(time.clock_gettime(time.CLOCK_BOOTTIME)) + 60))
@@ -452,12 +457,14 @@ async def restart_guards(panel, check):
           and "reboot" not in read(CALLS))
     os.remove(supervisor)
     panel.client.button_command(restart)
-    check("a fresh restart succeeds when idle", await panel.wait(lambda: "reboot" in read(CALLS), 4))
+    check("a fresh restart succeeds when idle although a radio flash record is left", await panel.wait(lambda: restarts() == 1, 4)
+          and read(RADIO_FLASH) == "zigbee_ncp zigbee-coordinator\n")
     check("a previous boot cannot strand a network trial", not os.path.exists(trial))
     panel.client.button_command(PREVIOUS_VERSION)
     check("an accepted restart blocks a later slot switch", await panel.wait(lambda: "restart" in (ui_state().get("operation_refusal") or ""), 4)
           and "wallview-ab" not in read(CALLS))
     await panel.stop()
+    os.remove(RADIO_FLASH)
     if os.path.exists(PENDING):
         os.remove(PENDING)
 
@@ -472,16 +479,31 @@ async def lost_reply_trial(panel, check):
     identifier = fields(PENDING).get("id")
     check("a lost reply leaves the original install pending", identifier and panel.text(LAST_UPDATE) == "unknown")
     phase, detail = await panel.last_update("installing", 20)
-    check("the completed write waits for a verified restart", phase == "installing" and "next restart" in detail and "RAUC is idle" in detail
+    check("the completed write waits for a verified restart", phase == "installing" and "next restart" in detail and "Press Restart" in detail
           and fields(STATUS).get("primary") == "B" and fields(STATUS).get("slot_b_status") == "trial"
           and "wallview-boot release" in read(CALLS) and "reboot" not in read(CALLS))
-    panel.client.button_command(panel.entities["Restart"].key)
-    check("the original install refuses manual restart while waiting",
-          await panel.wait(lambda: "update is running" in (ui_state().get("operation_refusal") or ""), 4))
-    panel.client.update_command(key=panel.entities["WallView OS"].key, command=UpdateCommand.INSTALL)
-    await asyncio.sleep(1)
-    check("the pending trial keeps its id without a restart or another install", fields(PENDING).get("id") == identifier
-          and "reboot" not in read(CALLS) and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
+    restart = panel.entities["Restart"].key
+    written = read(STATUS)
+    with open(STATUS, "w") as file:
+        file.write(written.replace("record=valid", "record=invalid"))
+    panel.client.button_command(restart)
+    check("an uncertain slot state still refuses a restart", await panel.wait(
+        lambda: "OS change is pending" in (ui_state().get("operation_refusal") or ""), 4) and restarts() == 0)
+    with open(STATUS, "w") as file:
+        file.write(written)
+    for action in ("install", "previous"):
+        before = pending_refusals()
+        if action == "install":
+            panel.client.update_command(key=panel.entities["WallView OS"].key, command=UpdateCommand.INSTALL)
+        else:
+            panel.client.button_command(PREVIOUS_VERSION)
+        check(f"the waiting trial refuses {action}", await panel.wait(lambda: pending_refusals() == before + 1, 4)
+              and "wallview-ab" not in read(CALLS))
+    check("refused requests leave the pending trial alone", fields(PENDING).get("id") == identifier
+          and restarts() == 0 and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
+    panel.client.button_command(restart)
+    check("the agent that lost the reply accepts the restart that starts the trial", await panel.wait(lambda: restarts() == 1, 4)
+          and ui_state().get("operation_refusal") is None and fields(PENDING).get("id") == identifier)
     await panel.stop()
     set_running("2026.12.1")
     set_status(booted="B", b=("trial", "none", "2026.12.1"))
@@ -491,7 +513,7 @@ async def lost_reply_trial(panel, check):
     set_status(booted="B", b=("good", "none", "2026.12.1"))
     phase, _ = await panel.last_update("good", 20)
     check("the trial finishes once without a queued restart", phase == "good" and fields(RESULT).get("id") == identifier
-          and not os.path.exists(PENDING) and "reboot" not in read(CALLS)
+          and not os.path.exists(PENDING) and restarts() == 1
           and len([call for call in rauc_calls() if call["call"] == "install"]) == 1)
     await panel.stop()
 
@@ -664,6 +686,8 @@ async def main():
     set_status()
     content = bundle("2026.12.1")
     publish("2026.12.1", content)
+    with open(RADIO_FLASH, "w") as file:
+        file.write("zigbee_ncp zigbee-coordinator\n")
     update_key = panel.entities["WallView OS"].key
     panel.history = {}
     await panel.install("installing", 60)
@@ -671,6 +695,7 @@ async def main():
     progress = [state.progress for state in panel.history.get(update_key, []) if state.in_progress and state.has_progress]
     check("progress rises from the download through the write", progress and min(progress) <= 45 < max(progress) <= 90 and progress == sorted(progress))
     installs = [call for call in rauc_calls() if call["call"] == "install"]
+    check("a left radio flash record does not block an install", len(installs) == 1 and os.path.exists(RADIO_FLASH))
     check("RAUC installs with the manifest hash it reported", len(installs) == 1 and installs[0]["manifest_hash"] == hashlib.sha256(content).hexdigest())
     check("an old refusal is removed before the install", installs and not installs[0]["refusal_present"])
     check("the pending record names the target slot", pending_is({"kind": "install", "version": "2026.12.1", "from": "2026.12.0", "slot": "B"}))
@@ -680,6 +705,7 @@ async def main():
     shown = ui_update()
     check("the UI gets the restart that is due with the new version", shown["state"] == "installing" and shown["version"] == "2026.12.1" and shown["result_id"] is None)
     await panel.stop()
+    os.remove(RADIO_FLASH)
 
     set_running("2026.12.1")
     set_status(booted="B", a=("good", "none", "2026.12.0"), b=("trial", "none", "2026.12.1"))
@@ -730,6 +756,9 @@ async def main():
             os.remove(operation)
             phase, detail = await panel.last_update("installing")
             check("idle reads the new trial state without restarting", phase == "installing" and "next restart" in detail and "reboot" not in read(CALLS) and os.path.exists(PENDING))
+            panel.client.button_command(panel.entities["Restart"].key)
+            check("a fresh agent accepts the restart that starts the trial", await panel.wait(lambda: restarts() == 1, 4)
+                  and fields(PENDING).get("id") == "00000000000000aa")
         else:
             with open(REFUSAL, "w") as file:
                 file.write("pre-install refused")
@@ -805,12 +834,25 @@ async def main():
 
     clear_logs()
     os.remove(os.path.join(STATE, "ab-fails"))
+    reboot_fails = os.path.join(STATE, "reboot-fails")
+    open(reboot_fails, "w").close()
+    with open(RADIO_FLASH, "w") as file:
+        file.write("zigbee_ncp")
     panel.client.button_command(previous)
     await panel.wait(lambda: "reboot" in read(CALLS), 15)
     calls = [line.strip() for line in read(CALLS).splitlines()]
     check("Previous version holds reboots, switches the slot and restarts", calls[:2] == ["wallview-boot hold 900", "wallview-ab set-primary B"] and calls[-1] == "reboot")
+    check("a malformed radio flash record does not block Previous version", "wallview-ab set-primary B" in calls and read(RADIO_FLASH) == "zigbee_ncp")
     check("Previous version records its pending switch", pending_is({"kind": "previous", "version": "2026.11.0", "from": "2026.12.0", "slot": "B"}))
+    switch_id = fields(PENDING).get("id")
+    await panel.wait(lambda: "Press Restart" in (panel.text(LAST_UPDATE_DETAIL) or ""), 5)
+    os.remove(reboot_fails)
+    set_status(primary="B", b=("trial", "none", "2026.11.0"))
+    panel.client.button_command(panel.entities["Restart"].key)
+    check("Restart finishes a switch whose own restart failed", await panel.wait(lambda: restarts() == 2, 4)
+          and fields(PENDING).get("id") == switch_id)
     await panel.stop()
+    os.remove(RADIO_FLASH)
 
     os.remove(PENDING)
     set_running("2026.11.0")
