@@ -134,7 +134,7 @@ While not ok: `S40wallview-network restart` after 3 min and then every 30 min; `
 
 ### Pausing it
 
-- While the panel lock (`/tmp/wallview-panel.lock`) is held, `/run/wallview/health-off` contains an uptime in seconds that has not been reached yet, or the kernel command line has `wallview.test=1` (the test flag of the OTA design, PR #55), nothing is restarted, killed or reset, and the only reboot left is after 2 h without Wi-Fi. For `kexec` tests on the primary partition use `SLOT=primary EXTRA_CMDLINE=wallview.test=1 tools/kexec-panel.sh`: with this flag the supervisor also writes neither the proven marker nor the counter reset, so a test kernel cannot prove a slot whose own kernel is bad.
+- While the panel lock (`/tmp/wallview-panel.lock`) is held, `/run/wallview/health-off` contains an uptime in seconds that has not been reached yet, or the kernel command line has `wallview.test=1` (the test flag of the OTA design, PR #55), nothing is restarted, killed or reset, and the only reboot left is after 2 h without Wi-Fi. For `kexec` tests on the primary partition use `OUT=<build directory> SLOT=primary EXTRA_CMDLINE=wallview.test=1 tools/kexec-panel.sh <panel-ip>`: with this flag the supervisor also writes neither the proven marker nor the counter reset, so a test kernel cannot prove a slot whose own kernel is bad.
 - `/data/wallview/health-off` switches the supervisor to logging only, across reboots.
 
 ### `wallview-boot reboot`
@@ -433,7 +433,7 @@ On 2026-12-15 one start froze after 8 s and the watchdog reset the panel without
 **The parameter is not in the default command line**, so every image keeps the single period in reset mode. In interrupt mode the reset is the second stage of the watchdog, and nobody has shown yet that the PX30 really resets there; if it did not, a frozen panel would stay frozen. A test boot from RAM names the running slot as well:
 
 ```sh
-SLOT=primary EXTRA_CMDLINE="rauc.slot=<A or B, the running slot> wallview.test=1 dw_wdt.pretimeout_dump=1" tools/kexec-panel.sh <panel-ip>
+OUT=<build directory> SLOT=primary EXTRA_CMDLINE="rauc.slot=<A or B, the running slot> wallview.test=1 dw_wdt.pretimeout_dump=1" tools/kexec-panel.sh <panel-ip>
 ```
 
 Without `rauc.slot=` the initramfs starts BusyBox `watchdog -T 30` instead of `wallview-guard`, and without `SLOT=primary` the panel stays in the initramfs. With a timeout of 30 s the kernel feeds once more 8.5 s after the last feed of a stopped program, so the report would come after 19.3 s and the reset after 30 s, although `cr` and `torr` look the same. A test build that is installed to a slot gets the parameter with `WALLVIEW_EXTRA_CMDLINE` of `tools/build-recovery.sh`; the slot's own command line already has `rauc.slot=`. Switching it on for every image is a separate change after the panel test has passed, with the measured reset time written here. Everything below describes a kernel started with the parameter.
