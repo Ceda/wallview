@@ -221,7 +221,7 @@ const WORDS_CZECH: (&str, &str) = (
 );
 
 fn pose_look(pose: Pose, chip: Option<Chip>, words: Option<&str>) -> Overlay {
-    Overlay { look: Some(Look { pose, chip, words: words.map(str::to_string) }), badge: None, listening_run: None }
+    Overlay { look: Some(Look { pose, chip, words: words.map(Into::into) }), badge: None, listening_run: None }
 }
 
 pub fn fixtures(code: &str) -> Vec<(&'static str, Kind, Overlay, Option<LocalTime>)> {

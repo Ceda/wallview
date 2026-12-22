@@ -18,7 +18,7 @@ export class WallViewLockDetail extends WallViewDetail {
   ];
 
   protected failureInHeader = false;
-  private action?: "lock" | "unlock";
+  #action?: "lock" | "unlock";
 
   protected onHold(action: string): void {
     const s = this.stateObj;
@@ -29,14 +29,14 @@ export class WallViewLockDetail extends WallViewDetail {
     }
     const id = s.entity_id;
     const reached = action === "lock" ? ["locking", "locked"] : ["unlocking", "unlocked", "opening", "open"];
-    this.action = action;
+    this.#action = action;
     this.expect.set("hold", (h) => reached.includes(h.states[id]?.state ?? ""));
-    this.hass.callService("lock", action, {}, { entity_id: id }).catch(() => this.expect.fail("hold"));
+    this.hass.callService("lock", action, {}, { entity_id: id }).catch(this.expect.catcher("hold"));
   }
 
   protected resetState(): void {
     super.resetState();
-    this.action = undefined;
+    this.#action = undefined;
   }
 
   render() {
@@ -46,7 +46,7 @@ export class WallViewLockDetail extends WallViewDetail {
     const lang = hass.locale?.language;
     const locked = s.state === "locked";
     const holding = this.expect.has("hold");
-    const action = holding && this.action ? this.action : locked ? "unlock" : "lock";
+    const action = holding && this.#action ? this.#action : locked ? "unlock" : "lock";
     const word = holding ? t(lang, action === "lock" ? "locking" : "unlocking") : hass.formatEntityState ? hass.formatEntityState(s) : s.state;
     const unavailable = s.state === "unavailable" || this.showsOffline;
     const failed = this.expect.failed;

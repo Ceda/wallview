@@ -65,6 +65,10 @@ impl Control {
         matches!(self, Control::Brightness | Control::Volume)
     }
 
+    fn toggle_lane(self) -> bool {
+        matches!(self, Control::AutoBrightness | Control::VoiceMode)
+    }
+
     fn interval(self) -> Duration {
         match self {
             Control::Brightness => Duration::from_micros(1_000_000 / 30),
@@ -191,6 +195,14 @@ impl ControlCentre {
     pub fn screen(&mut self, client: u64, name: &str, now: Instant) -> Vec<Act> {
         let screen = self.screens.entry(client).or_default();
         let open = name == SCREEN;
+        if !open {
+            let returning = matches!(name, "dashboard" | "offline");
+            for (lane, slot) in &mut self.slots {
+                if !returning || !lane.toggle_lane() {
+                    slot.queue.retain(|(owner, command)| *owner != client || command.phase == Phase::End);
+                }
+            }
+        }
         if screen.open == open {
             return Vec::new();
         }
@@ -218,9 +230,6 @@ impl ControlCentre {
     }
 
     fn end_drags_of(&mut self, client: u64) -> Vec<Act> {
-        for slot in self.slots.values_mut() {
-            slot.queue.retain(|(owner, command)| *owner != client || command.phase != Phase::Drag);
-        }
         let mut acts = Vec::new();
         if self.volume_drag.is_some_and(|(owner, _)| owner == client) {
             self.volume_drag = None;
@@ -282,7 +291,12 @@ impl ControlCentre {
                 continue;
             }
             while let Some((client, command)) = slot.queue.pop_front() {
-                match check(&self.screens, client, &command, gate(), now) {
+                let allowed = if control.toggle_lane() {
+                    check_gate(&command, gate())
+                } else {
+                    check(&self.screens, client, &command, gate(), now)
+                };
+                match allowed {
                     Ok(()) => {
                         slot.applied_at = Some(now);
                         ready.push((client, command));
@@ -316,6 +330,10 @@ fn check(screens: &HashMap<u64, Screen>, client: u64, command: &Command, gate: G
     if !screen.open && !ending {
         return Err("the control centre is not shown");
     }
+    check_gate(command, gate)
+}
+
+fn check_gate(command: &Command, gate: Gate) -> Result<(), &'static str> {
     if !gate.provisioned {
         return Err("no API key is provisioned");
     }
@@ -707,6 +725,65 @@ mod tests {
     }
 
     #[test]
+    fn closing_keeps_accepted_toggles_but_admits_no_new_ones() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let on = command(Setting::AutoBrightness(true), Phase::Set);
+        let off = command(Setting::AutoBrightness(false), Phase::Set);
+        let wake = command(Setting::RememberedWakeWordMode, Phase::Set);
+        let stop = command(Setting::VoiceMode(Mode::Off), Phase::Set);
+        let unmute = command(Setting::MicrophoneMute(false), Phase::Set);
+        for screen in ["dashboard", "offline"] {
+            let mut centre = opened(start);
+            for first in [on, wake] {
+                assert_eq!(applied(centre.set(1, first, OPEN, start)), [Act::Apply(first)]);
+            }
+            for next in [off, stop, unmute] {
+                assert!(applied(centre.set(1, next, OPEN, at(100))).is_empty());
+            }
+            centre.screen(1, screen, at(350));
+            for late in [on, wake, unmute] {
+                assert_eq!(centre.set(1, late, OPEN, at(351)), Err("the control centre is not shown"));
+            }
+            assert_eq!(centre.due(at(499), || OPEN), (vec![], vec![]));
+            assert_eq!(centre.due(at(500), || OPEN), (vec![Act::Apply(off), Act::Apply(stop)], vec![]));
+            assert_eq!(centre.due(at(1000), || OPEN), (vec![Act::Apply(unmute)], vec![]));
+            assert_eq!(centre.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn an_interruption_after_close_cancels_the_waiting_unmute_even_if_the_sheet_reopens() {
+        let now = Instant::now();
+        let mode = command(Setting::VoiceMode(Mode::Off), Phase::Set);
+        let unmute = command(Setting::MicrophoneMute(false), Phase::Set);
+        for reason in ["voice", "disconnect", "outside", "mute"] {
+            let mut centre = opened(now);
+            centre.set(1, mode, OPEN, now).unwrap();
+            centre.set(1, unmute, OPEN, now).unwrap();
+            centre.screen(1, "dashboard", now);
+            match reason {
+                "disconnect" => {
+                    centre.left(1, now);
+                    centre.screen(2, SCREEN, now);
+                }
+                "outside" => centre.outside_voice_choices(1),
+                "mute" => {
+                    centre.screen(2, SCREEN, now);
+                    let mute = command(Setting::MicrophoneMute(true), Phase::Set);
+                    assert_eq!(applied(centre.set(2, mute, OPEN, now)), [Act::Apply(mute)]);
+                }
+                _ => {
+                    centre.screen(1, "voice", now);
+                    centre.screen(1, SCREEN, now);
+                }
+            }
+            assert!(centre.due(now + Duration::from_secs(1), || OPEN).0.is_empty(), "{reason}");
+            assert_eq!(centre.deadline(), None);
+        }
+    }
+
+    #[test]
     fn a_client_that_leaves_loses_its_queued_toggles() {
         let now = Instant::now();
         let mut centre = opened(now);
@@ -734,6 +811,7 @@ mod tests {
             let mut centre = opened(now);
             centre.set(1, auto(true), OPEN, now).unwrap();
             centre.set(1, auto(false), OPEN, now).unwrap();
+            centre.screen(1, "offline", now);
             assert_eq!(centre.due(later, || gate), (vec![], vec![reason]));
             assert_eq!(centre.deadline(), None);
         }
@@ -741,11 +819,6 @@ mod tests {
         centre.set(1, brightness(30, Phase::Drag), OPEN, now).unwrap();
         centre.set(1, brightness(40, Phase::End), OPEN, now).unwrap();
         assert_eq!(centre.due(later, || Gate { lit: false, ..OPEN }), (vec![], vec!["the display is off"]));
-        let mut centre = opened(now);
-        centre.set(1, auto(true), OPEN, now).unwrap();
-        centre.set(1, auto(false), OPEN, now).unwrap();
-        centre.screen(1, "dashboard", now);
-        assert_eq!(centre.due(later, || OPEN), (vec![], vec!["the control centre is not shown"]));
     }
 
     #[test]
