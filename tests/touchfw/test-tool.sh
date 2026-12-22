@@ -760,6 +760,13 @@ test_warnings() {
 	(WALLVIEW_AGENT=another; expect 0 tool session-end)
 }
 
+test_agent_list_lost() {
+	begin agent-list-lost
+	mkdir "$P/tmp/cstfw.agent-pids"
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	check "the agent stays paused when its list was not saved" normal
+}
+
 test_failed_bind() {
 	begin failed-bind
 	touch "$P/no-bind"
@@ -922,7 +929,7 @@ test_touchprobe() {
 }
 
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only log_unwritable data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other by_hand hung_read stuck_runner hung_writer writer_without_runner return_approval interrupted_runs changed_pin warnings failed_bind rehearsal_reboot agent_name watch torn_page tmp_full touchprobe}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only log_unwritable data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other by_hand hung_read stuck_runner hung_writer writer_without_runner return_approval interrupted_runs changed_pin warnings agent_list_lost failed_bind rehearsal_reboot agent_name watch torn_page tmp_full touchprobe}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"
