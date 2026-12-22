@@ -53,6 +53,8 @@ static int hang_at = -1;
 static int no_loader;
 static int line_busy;
 static uint32_t silent_checksum;
+static int corrupt_at = -1;
+static int corrupt_count;
 static const char *chip_file;
 static const char *trace_file;
 static const char *driver_link;
@@ -127,7 +129,7 @@ application_runs(void)
 {
     uint32_t sum = flash_checksum();
 
-    return sum == word(chip->flash + 0x1dfc) && sum != silent_checksum;
+    return corrupt_at >= 0 || (sum == word(chip->flash + 0x1dfc) && sum != silent_checksum);
 }
 
 static void
@@ -171,6 +173,10 @@ loader_write(const uint8_t *b, int n)
     }
     if (n == 3 && reg == 0xa004 && b[2] == 0xee) {
         memcpy(chip->flash + page * 512, page_buffer, 512);
+        if (corrupt_at >= 0 && corrupt_at / 512 == page && corrupt_count > 0) {
+            chip->flash[corrupt_at] ^= 1;
+            corrupt_count--;
+        }
         save();
         return 0;
     }
@@ -513,6 +519,22 @@ sweep(const char *name, const uint8_t *before, const uint8_t *image, int argc, c
             scenario(name, faults[f], at, before, image, argc, arguments);
 }
 
+static void
+corrupt(int argc, const char **arguments)
+{
+    static const int bytes[] = { 0, 511, 512, 4000, 0x1dfb, 0x1dfc, 0x1dff };
+    static const int counts[] = { 1, 4, 5 };
+
+    for (unsigned i = 0; i < 7; i++)
+        for (int c = 0; c < 3; c++) {
+            corrupt_at = bytes[i];
+            corrupt_count = counts[c];
+            scenario("corrupt", "none", bytes[i], vendor, candidate, argc, arguments);
+            corrupt_at = -1;
+            recover_after("corrupt", bytes[i]);
+        }
+}
+
 static int
 run_sweep(void)
 {
@@ -542,6 +564,7 @@ run_sweep(void)
     sweep("peek", vendor, NULL, 3, peek);
     scenario("watch", "none", 0, vendor, NULL, 4, watch);
     scenario("refused", "none", 0, erased, candidate, 5, flash);
+    corrupt(5, flash);
     silent_checksum = word(candidate + 0x1dfc);
     scenario("silent", "none", 0, vendor, candidate, 5, flash);
     recover_after("silent", 0);

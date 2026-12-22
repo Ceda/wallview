@@ -176,6 +176,7 @@ test_runner_checks() {
 		cp "$DATA/cstfw-recovery/cstfw" "$DATA/cstfw-recovery/cstfw-run.sh" "$RUN/"
 		cp "$CANDIDATE" "$RUN/image.bin"
 		cp "$P/manifest" "$RUN/manifest"
+		chmod +x "$RUN/cstfw"
 		echo "test-$file" > "$RUN/id"
 		case $file in
 		image) cp "$SECOND" "$RUN/image.bin" ;;
@@ -188,6 +189,12 @@ test_runner_checks() {
 			sh "$RUN/cstfw-run.sh" run candidate "$VENDOR_CHECKSUM" "$(digest "$CANDIDATE")" "$(cat "$T/pin")"
 		)
 		check "the runner started with a changed $file" [ "$(cat "$RUN/rc")" = 2 ]
+		cp "$RUN/log" "$P/out"
+		case $file in
+		image) says "the image does not have its sha256" ;;
+		writer) says "the writer does not have its sha256" ;;
+		recovery) says "are not intact" ;;
+		esac
 		check "a refused start did not restore normal operation" normal
 		check "a refused start left marks" no_marks
 		rm -rf "$RUN"
@@ -420,6 +427,14 @@ test_unproven_chip() {
 	check "a session ended with an unproven chip" held
 }
 
+test_release_other() {
+	begin_candidate release-other
+	cp "$SECOND" "$P/chip"
+	expect 2 tool release
+	says "not the candidate"
+	check "release bound the driver to an unknown image" blocked
+}
+
 test_wrong_uploads() {
 	begin wrong-uploads
 	mkdir "$P/tmp/cstfw.in.test"
@@ -467,7 +482,7 @@ test_unwritten_session() {
 }
 
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"

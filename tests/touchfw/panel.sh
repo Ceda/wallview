@@ -192,6 +192,7 @@ bad() {
 	echo "FAIL ${P##*/}: $1"
 	sed 's/^/    /' "$P/out"
 	echo "${P##*/}: $1" >> "$FAILED"
+	[ -z "${FAIL_FAST:-}" ] || exit 1
 }
 
 expect() {
