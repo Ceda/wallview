@@ -131,6 +131,9 @@ test_failing_return() {
 	says "only recover may touch the chip"
 	expect 2 tool boot-checksum
 	expect 2 tool session-end
+	rm "$P/run/wallview/no-reboot"
+	expect 0 tool session-begin "$VENDOR"
+	check "repeating session-begin did not keep the panel blocked" blocked
 	: > "$P/faults"
 	recovers
 	expect 0 tool session-end
@@ -417,6 +420,36 @@ test_unproven_chip() {
 	check "a session ended with an unproven chip" held
 }
 
+test_wrong_uploads() {
+	begin wrong-uploads
+	mkdir "$P/tmp/cstfw.in.test"
+	cp "$T/local/cstfw" "$RUNNER" "$P/tmp/cstfw.in.test/"
+	cp "$CANDIDATE" "$P/tmp/cstfw.in.test/image.bin"
+	(cd "$P/tmp/cstfw.in.test" && sha256sum cstfw cstfw-run.sh image.bin > SHA256SUMS)
+	mv "$DATA/cstfw-recovery" "$P/hidden"
+	expect 2 on_panel recover "$P/tmp/cstfw.in.test"
+	mv "$P/hidden" "$DATA/cstfw-recovery"
+	expect 0 on_panel recover "$P/tmp/cstfw.in.test"
+	says "using $DATA/cstfw-recovery"
+	expect 0 on_panel follow
+	check "recover wrote another image" chip_holds "$VENDOR"
+}
+
+test_silent_success() {
+	new_panel silent-success
+	mkdir "$P/local"
+	printf '#!/bin/sh\n[ $# -gt 0 ] || { echo "usage: cstfw"; exit 2; }\n' > "$P/local/cstfw"
+	chmod +x "$P/local/cstfw"
+	digest "$P/local/cstfw" > "$P/pin"
+	(
+		WALLVIEW_TOUCHFW_DIR=$P/local
+		WALLVIEW_TOUCHFW_PIN=$P/pin
+		expect 6 tool recover "$VENDOR" --erase-and-program
+	)
+	check "an unproven write did not keep the panel blocked" blocked
+	recovers
+}
+
 test_unwritten_session() {
 	new_panel unwritten-session
 	cp "$PATCHED" "$P/chip"
@@ -434,7 +467,7 @@ test_unwritten_session() {
 }
 
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"

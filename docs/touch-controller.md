@@ -101,10 +101,11 @@ The development panel is the only working unit; there is no separate reference p
 |---|---|
 | the controller's flash image (S) | the panel lock and a runner's hold on it |
 | `/data/wallview/cstfw-failed` (failed-flash marker; while it exists only `recover` may touch the chip) | `/tmp/cstfw.run/` (run directory), `/tmp/cstfw.agent-pids` |
-| `/data/wallview/cstfw-last.log` (log of the last finished run) | a SIGSTOP of `wallview-agent` by the runner |
+| `/data/wallview/cstfw-candidate` (the manifest of the candidate on the chip) | a SIGSTOP of `wallview-agent` by the runner, the reboot hold |
+| `/data/wallview/cstfw-recovery/` (writer, script and vendor image for `recover`), `cstfw-writes.log`, `cstfw-logs/` | the release of a candidate: after a reboot the driver is bound whether or not `release` was run |
 | `/data/wallview/cstfw-current` (checksum bookkeeping of `sweep.sh`, PR #24; only as correct as the last sweep left it, so trust `info` instead) | kexec trial kernels and anything run from `/tmp` (the PR #22 daemon, the touch lab) |
 
-After a reboot the kernel binds the driver again. If a flash had failed, the marker is still there and touch must not be used until `recover` succeeded.
+After a reboot the kernel binds the driver again. If a flash had failed, the marker is still there and touch must not be used until `recover` succeeded. With a candidate on the chip, the candidate is also in use after a reboot; `session-begin` unbinds the driver and pauses the agent again.
 
 ### Open decision: shipping a modified image
 
@@ -117,7 +118,7 @@ Only the development panel runs S, and it got it by hand. Nothing ships it. Fact
 
 ### Way back from S
 
-`tools/touchfw/panel-cstfw.sh root@PANEL flash <image> 0x42098f28 --erase-and-program` with P (`0xa7071e41`), F (`0x99070e41`), A (`0x99230e41`) or the vendor image (`0x99630e41`). On rc 3 or a failed flash: `recover` with the vendor image ("Tools", "Way back by hand").
+In a session ([flashing procedure](#flashing-procedure)): `tools/touchfw/panel-cstfw.sh root@PANEL flash <vendor image> 0x42098f28 --erase-and-program` for the vendor image (`0x99630e41`), or `flash <manifest> 0x42098f28 --erase-and-program` for P (`0xa7071e41`), F (`0x99070e41`) or A (`0x99230e41`), each with its own [manifest](#candidate-manifest). On rc 3 or a failed flash: `recover` with the vendor image.
 
 ## Tools
 
@@ -127,8 +128,8 @@ Only the development panel runs S, and it got it by hand. Nothing ships it. Fact
 |---|---|---|---|
 | `tools/touchfw/cstfw.c` | main | panel | `info`, `boot-check`, `boot-checksum`, `flash`, `flash --recover` |
 | `tools/touchfw/cstfw.c` with the read-only subcommands `reset`, `boot-probe`, `watch`, `peek`, and the session plan `docs/touch-readonly-probes.md` | main (PR #45, merged 2026-12-01) | panel | reset, boot-window and watchdog-entry probes, INT and frame-counter watch, window reads; used once, 2026-12-01 (see below) |
-| `tools/touchfw/panel-cstfw.sh` | main | Mac | builds `cstfw` in the Lima VM, panel lock, upload with sha256 check, starts the detached runner, `follow`, `state` |
-| `tools/touchfw/cstfw-run.sh` | main | panel | the detached flash runner (marker, agent pause, unbind, result) |
+| `tools/touchfw/panel-cstfw.sh` | main | Mac | builds and pins the writer, checks manifests and images, uploads, starts the commands of `cstfw-run.sh` on the panel, keeps the log of this machine |
+| `tools/touchfw/cstfw-run.sh` | main | panel | every check and state change on the panel, and the detached runner of a write; also usable by hand |
 | `tools/touchfw/cstimg.py` | main | Mac | `show` an image's front-end fields, `set` bytes of the main table `0x1604-0x16cb` into a new file with a new checksum |
 | `tools/touchfw/cst-read-trampoline.py` | main | Mac | builds the ROM-read image (vendor + read window at `0xC000`, checksum `0xdf5511a8`) |
 | `tools/touchfw/cstrom.c` | main | panel | reads memory through that window: `selftest`, `probe`, `dump` |
@@ -182,14 +183,99 @@ Differences from the vendor sequence (none in the bytes of a successful flash; `
 
 ### `panel-cstfw.sh` (on the Mac)
 
-`panel-cstfw.sh root@<panel> info|boot-check|boot-checksum|flash <image> <current checksum> --erase-and-program|recover <vendor image> --erase-and-program|follow|state`
+`panel-cstfw.sh build`, or `panel-cstfw.sh root@<panel>` with one of:
 
-- Builds `cstfw` in the Lima VM into a fresh file under `out/cstfw/`, takes the panel lock (`tools/panel-lock.sh`) before it touches the panel, checks every upload with sha256 on both sides.
-- `info`, `boot-check`, `boot-checksum` unbind the driver only if bound and rebind it (remote trap, also on a dropped connection) if it was bound and no flash has failed.
-- `flash` and `recover` claim `/tmp/cstfw.run/` under the lock, upload `cstfw`, the runner and the image, then hand the lock to the runner (owner `touch controller flash (cstfw-run)`) in the same command that starts it detached (`setsid`). Losing SSH or Ctrl-C cannot stop or unlock the flash; `follow` attaches again; `state` prints marker, lock, driver, paused agent and run.
-- The runner first checks that `cstfw` runs, that `/data` is mounted read-write, writes the persistent marker `/data/wallview/cstfw-failed` and reads it back (on any failure: rc 2, lock released). Then it pauses `wallview-agent` (SIGSTOP by `comm`, so a reboot from Home Assistant cannot hit the flash; the hardware watchdog is fed by the BusyBox daemon) and unbinds the driver.
-- On success, or on 2/3/5 without an earlier failure: marker removed, driver bound again (if it was), agent resumed, lock released. Otherwise the marker stays, the driver stays unbound, the agent paused and the lock held by the runner; only `recover` acts then, taking over a runner-held lock whenever no run is live.
-- While the marker exists, `flash`, `boot-check` and `boot-checksum` refuse; `recover` accepts only the vendor image (sha256 `0496946b...bbf1` checked on the Mac). A run directory is stale (log kept as `/data/wallview/cstfw-last.log`, then removed under the lock) when it has a result, its runner pid is dead, or it has no pid and was claimed more than 120 s of uptime ago. A takeover by `recover` holds the symlink `takeover` inside the lock; one older than 300 s with no live run is replaced by the next `recover`.
+| Command | What it does |
+|---|---|
+| `session-begin <vendor image>` | takes the panel lock and a reboot hold, stores the recovery files on the panel. Refuses while an update or a slot write runs or waits for its restart, on a slot on trial, on a test boot, and when `/data` is not writable. Safe to repeat |
+| `info`, `boot-check`, `boot-checksum` | reads the chip with the stored writer; unbinds the driver for the read and binds it again if it was bound |
+| `flash <vendor image or manifest> <current checksum> --erase-and-program` | writes the vendor image or a candidate |
+| `release` | binds the driver to a verified candidate |
+| `return <manifest> --erase-and-program` | writes the return image of the manifest over the candidate, or after a `recover` |
+| `recover <vendor image> --erase-and-program [--override-limit]` | writes the vendor image without reading the chip first |
+| `session-end` | proves what is on the chip, then restores normal operation and gives up hold and lock |
+| `touch-lost` | the end when recovery has finally failed |
+| `rehearse fail\|hang\|die`, `rehearse clear` | runs a write without a writer: it fails, hangs, or its runner dies. No I2C device is opened and no writer is in the run directory |
+| `follow`, `state` | only read; `state` ends with the next command to use |
+
+**The writer.** `build` compiles `cstfw` in the Lima VM into `local/touchfw/cstfw` (another directory: `WALLVIEW_TOUCHFW_DIR`) and prints its sha256. After a review that sha256 is committed in `tools/touchfw/cstfw.sha256`; every other command uses only a file with that sha256 and never builds. No pin is committed yet, so `session-begin`, `flash` and `return` refuse until the first build is reviewed. The binary is never committed.
+
+**Session.** The lock owner is `touch controller flash · <name>`; the name is `WALLVIEW_AGENT` or the machine's name, and other names cannot use the session, except for `recover`. The commands do not call `tools/panel-lock.sh`; do not take the lock with it first. The hold is 4 hours, renewed by every command and during a write. Losing the Mac or the connection neither starts a write nor gives up the lock: a write that has started ends by itself, and `follow` shows it.
+
+**A write.** The runner is detached from the connection. It sets the hold, writes the marker `/data/wallview/cstfw-failed`, for a candidate also `/data/wallview/cstfw-candidate`, pauses `wallview-agent` (SIGSTOP), unbinds the driver, checks the sha256 of image and writer, for a candidate also the recovery files, and only then starts the writer. A live run holds a file lock on `/tmp/cstfw.alive` that the kernel frees when the runner and the writer are both gone. No second command that writes or reads the chip starts before that.
+
+**Logs.** `/data/wallview/cstfw-writes.log` on the panel and `local/touchfw/writes.log` on the Mac are only appended to. The full log of every run is kept in `/data/wallview/cstfw-logs/` and `local/touchfw/logs/`. A log that cannot be written stops a candidate, never a `recover`.
+
+#### Candidate manifest
+
+Every image except the vendor image needs a manifest, a file with one `key=value` per line, kept under `local/`. A new image needs a new manifest and no change of the tools. Image paths are absolute or relative to the manifest. Example, not real data:
+
+```
+name=example-1
+image=example-1.bin
+sha256=1111111111111111111111111111111111111111111111111111111111111111
+checksum=0x11111111
+predecessors=0x99630e41 0x22222222
+return_name=example-0
+return_image=example-0.bin
+return_sha256=2222222222222222222222222222222222222222222222222222222222222222
+return_checksum=0x22222222
+review=where the review of exactly this sha256 is
+approval=where the owner approved these writes
+approved_writes=1
+```
+
+`predecessors` are the checksums that the image may be written over. `approved_writes` counts all writes of this sha256 on this panel that may have changed the chip. The tools check that `review` and `approval` are filled in, not what they say.
+
+#### States
+
+| State | How it is detected | Allowed | Forbidden | Way back |
+|---|---|---|---|---|
+| No session | `state`: lock free, no marks | `session-begin`, `recover` | every other command | nothing to do |
+| Session open, chip proven | lock is ours, no marks | everything except `release` and `touch-lost` | restart of the panel, updates | `session-end` |
+| Write in progress | `state` returns 5 | `follow`, `state` | everything else; cutting the power | wait; a writer older than 5 minutes hangs: `kill -9` the pid that `state` prints, then `recover` |
+| Failed or interrupted write | marker `cstfw-failed`, `state` returns 1; driver unbound, agent paused, lock and hold kept | `recover`, `touch-lost` | power-off, restart, binding the driver, any other command that touches the chip | `recover` |
+| Candidate on the chip | `cstfw-candidate`, `state` returns 4; driver unbound, agent paused, lock and hold kept. A later run that ends with rc 2, 3 or 5 changes none of this | `info`, `boot-checksum`, `release`, `return`, `recover`, `flash` of a next candidate | `session-end`, rehearsals | `return`; `recover` when it does not answer |
+| Candidate released | as above, driver bound | the same | the same | the same |
+| After a restart with a failed write or a candidate | the marks are still there, lock, hold and pause are gone, the driver is bound | `recover`, or `session-begin`, which unbinds and pauses again | use of touch after a failed write | `recover` or `return` |
+| Rehearsal | marker text starts with `REHEARSAL` | `rehearse clear`, `recover` | the rest | `rehearse clear` |
+| Touch lost | marker text starts with `TOUCH LOST`; driver unbound, agent running, lock free | `recover` | binding the driver | `recover`, then the fallbacks in [way back by hand](#way-back-by-hand) |
+
+`recover` starts from every state in which no writer runs. It needs no mark, log, manifest or earlier session, no writable `/data` and no Lima VM: without the pinned writer on the Mac it uses the files stored on the panel. It takes over the lock of a session or of a dead run. It refuses only:
+
+- a live run or writer (rc 75): `follow`, or the hung writer above;
+- a lock of someone else (rc 75): ask its holder;
+- an image or writer with another sha256;
+- a panel that does not answer over ssh (rc 255): its state is unknown, try again;
+- a full `/tmp`: free some space;
+- a reached limit, see below.
+
+A running slot write is only a warning for `recover`: do not restart the panel until that write has finished.
+
+`return` never starts a second write. When it fails or the candidate does not answer (rc 3), it prints the `recover` command to use.
+
+#### Limits
+
+| What | Limit | After it |
+|---|---|---|
+| `recover` that failed after it may have written (rc 1, 4, 6 or no result) | 2 since the last verified write | independent review of the logs and the owner's decision, then `--override-limit` |
+| `recover` that did not reach the boot loader (rc 5) | 3 | check reset line and bus, power-cycle with the owner's consent, then `--override-limit` for two more; after 5 review and the owner's decision |
+| writes of a candidate | `approved_writes` | a new approval in the manifest |
+
+`state` shows the counts of `recover`. A verified write sets them back to zero. With `--override-limit` every further `recover` still runs.
+
+#### Touch lost
+
+When recovery has finally failed, `touch-lost` gives the rest of the panel back: the driver stays unbound, the marker stays, the agent runs again, hold and lock are gone. The panel then works without touch. After a restart the kernel tries to bind the driver again. A later `recover` is still possible; after it, `session-end` closes the session.
+
+#### Why a paused agent does not restart the panel
+
+- The hardware watchdog is fed by `wallview-guard` or the BusyBox daemon, not by the agent.
+- The health supervisor restarts no services while the panel lock is held. Its only restart in that state is for Wi-Fi that has been down for 2 hours; it goes through `wallview-boot reboot`, which waits for the hold. Its own deadman watches the supervisor, not the agent, and also respects the hold. `tests/health/test-health.sh` covers a paused agent for 4 hours.
+- The agent itself restarts the panel without asking for the hold (an update, a restart or a setting from Home Assistant). This is why it is paused. An order sent during the pause may run as soon as the agent runs again.
+- A slot on trial and a test boot restart by themselves whatever the hold says, so `session-begin` refuses both.
+
+The hold is not renewed between commands: in a session with more than 4 hours without a command, repeat `session-begin` in time. It renews the hold in every state except during a write, which renews it itself.
 
 ### `cstimg.py`
 
@@ -197,11 +283,13 @@ Differences from the vendor sequence (none in the bytes of a successful flash; `
 
 ### Way back by hand
 
-If the tools themselves get stuck, on the panel:
+Everything needed is on the panel after the first `session-begin`; the Mac, its tools and the Lima VM are not used. On the panel:
 
-1. `cat /data/wallview/cstfw-failed /tmp/cstfw.run/log`; check that the runner is gone (`kill -0 $(cat /tmp/cstfw.run/pid)` fails) and no `cstfw` runs (`pidof cstfw`). A `cstfw` still running after 5 minutes is hung (five attempts on a stuck bus take about 3 minutes): `kill -9 $(pidof cstfw)`.
-2. If the marker exists or anything was written: leave the agent paused, the driver unbound and the lock as they are, make sure the marker exists (`echo manual > /data/wallview/cstfw-failed`), and run `recover` from the Mac (it needs the Mac, the vendor image and the Lima VM). `recover` takes over a runner-held lock itself; do not remove a `takeover` link by hand while a `recover` may run.
-3. Only if nothing was written (rc 2, 3 or 5, or no rc, and no marker): `rm -rf /tmp/cstfw.run`, `kill -CONT $(cat /tmp/cstfw.agent-pids)`, `rm -f /tmp/cstfw.agent-pids`, `echo 1-005a > /sys/bus/i2c/drivers/Hynitron-TS/bind`, and remove the lock only if its owner is `touch controller flash (cstfw-run)`.
+1. `sh /data/wallview/cstfw-recovery/cstfw-run.sh state`. If a write is in progress, wait for it with `follow` in place of `state`. A writer older than 5 minutes hangs (five attempts on a stuck bus take about 3 minutes): `kill -9` the pid that `state` prints.
+2. `sh /data/wallview/cstfw-recovery/cstfw-run.sh recover`, then `sh /data/wallview/cstfw-recovery/cstfw-run.sh follow` until it returns. It checks the stored files itself. If the directory is missing, use `cstfw-recovery.old` or `cstfw-recovery.new` beside it.
+3. After `cstfw: done and verified`: the same script with `session-end`. If recovery has finally failed: with `touch-lost`.
+
+If the script itself does not run, do its work in this order: no `cstfw` runs (`pidof cstfw`); `wallview-boot hold 14400`; `kill -STOP $(pidof wallview-agent)`; `echo 1-005a > /sys/bus/i2c/drivers/Hynitron-TS/unbind`; `cd /data/wallview/cstfw-recovery && sha256sum -c SHA256SUMS`; then `setsid ./cstfw flash image.bin --recover --erase-and-program > /tmp/recover.log 2>&1 < /dev/null &` and read `/tmp/recover.log`. Bind the driver and resume the agent only after `cstfw: done and verified`.
 
 Further fallbacks, in order: on the legacy layout, while `system` still holds Android, and only after `recover` failed ([recovery](recovery.md#touch-not-working)): `wallview-boot android` and a reboot, so the vendor kernel in `boot` re-flashes at probe [I, static; never tried] (needs the chip to acknowledge at `0x5a` after reset). Android then restores its stock `recovery`, and coming back to WallView needs USB Loader mode with the panel opened, which Jakub keeps as the last resort. It does not apply to a panel whose `system` no longer holds Android: the development panel since PR #18 wrote a Chromium root into `system` on 2026-11-27, and every panel after the A/B migration, where `system` holds slot B. There the vendor kernel would still re-flash, but the vendor boot does not come back by itself and whether the update finishes first is not known (see [Open decision](#open-decision-shipping-a-modified-image)) [I, never tried]; WallView then comes back only with the BOOT button and the panel opened: BOOT with a charger for one start of `recovery`, then `wallview-boot linux`, or Loader mode. Last: a replacement controller or board.
 
@@ -223,19 +311,22 @@ Per flash:
 1. Build the image offline. Check it: `cstimg.py show <image>` and `cmp -l <base image> <image>` show only the intended bytes and the checksum word. For a code patch, the review sees the bytes and the disassembly of the patched region.
 2. Note the chip's current checksum from `info` (not from memory).
 3. Stop the kiosk browser or show a harmless page: ghost touches must not reach Home Assistant. Pausing the kiosk loop with SIGSTOP keeps the Home Assistant session; killing the browser can bring up a sign-in screen.
-4. `tools/touchfw/panel-cstfw.sh root@PANEL boot-check` before the first flash of a session and before any code patch.
-5. `tools/touchfw/panel-cstfw.sh root@PANEL flash <image> <current checksum> --erase-and-program`; on a lost connection `follow`.
-6. Gate: no interrupts without a finger for 60 s (`grep "Hynitron Touch Int" /proc/interrupts` 60 s apart; `sweep.sh` does the same after its own flash, for 60 s only with `IDLE_SECONDS=60` set; its default is 10 s; the series P and S scripts set 60 for the patched images and 10 for the others). Any report without a finger: flash back at once.
-7. Append the write to `local/touchfw-flash-count.txt` (time, image, checksum, rc). Record the image now on the chip and the way back.
+4. Write the [manifest](#candidate-manifest) with the review and the approval. `session-begin <vendor image>`, then `boot-check`. For an application that is not vendor code, the vendor image is the first write of the same session.
+5. `flash <manifest> <current checksum> --erase-and-program`; on a lost connection `follow`. The driver stays unbound. `release` binds it, as a separate decision after `boot-checksum` and the checks of the review. The agent stays paused until the session ends, so touches may reach the browser but no restart order runs.
+6. Gate: no interrupts without a finger for 60 s (`grep "Hynitron Touch Int" /proc/interrupts` 60 s apart; `sweep.sh` does the same after its own flash, for 60 s only with `IDLE_SECONDS=60` set; its default is 10 s; the series P and S scripts set 60 for the patched images and 10 for the others). Any report without a finger: `return` at once.
+7. `return <manifest>`, or `recover` when it does not answer; then `session-end`. A candidate cannot stay on the chip after a session: an image that is to stay is the return image of the manifest. Append the writes to `local/touchfw-flash-count.txt` (time, image, checksum, rc) and record the image now on the chip.
 
 Typical commands:
 
 ```
+tools/touchfw/panel-cstfw.sh build
+tools/touchfw/panel-cstfw.sh root@PANEL session-begin local/firmware/hynitron/cst226se-vendor-0x03000001.bin
 tools/touchfw/panel-cstfw.sh root@PANEL info
 tools/touchfw/panel-cstfw.sh root@PANEL boot-check
-shasum -a 256 local/firmware/hynitron/cst226se-vendor-0x03000001.bin
-tools/touchfw/cstimg.py set local/firmware/hynitron/cst226se-vendor-0x03000001.bin local/firmware/hynitron/<new>.bin 0x16b6=65496:u16
-tools/touchfw/panel-cstfw.sh root@PANEL flash local/firmware/hynitron/<new>.bin 0x42098f28 --erase-and-program
+tools/touchfw/panel-cstfw.sh root@PANEL flash local/touchfw/<new>.manifest 0x42098f28 --erase-and-program
+tools/touchfw/panel-cstfw.sh root@PANEL release
+tools/touchfw/panel-cstfw.sh root@PANEL return local/touchfw/<new>.manifest --erase-and-program
+tools/touchfw/panel-cstfw.sh root@PANEL session-end
 tools/touchfw/panel-cstfw.sh root@PANEL recover local/firmware/hynitron/cst226se-vendor-0x03000001.bin --erase-and-program
 ```
 
