@@ -62,7 +62,7 @@ Each gate's output is saved to `$STORE/m6/gate<n>.txt`. Any gate that fails stop
    ```sh
    OUT=$STORE/m6/boot SLOT=golden "$REPO"/tools/kexec-panel.sh $PANEL
    ```
-   Golden decides `retry`: it sets the retry flag, increments the repair counter, sets the counter to 0 and reboots (`rebooting after the golden repair`). If it answers before that, read only (`dmesg | grep golden`). Then the loader starts `S` (the counter was below 3), whose `wallview-state userspace-up` clears both the retry flag and the repair counter. Before the kexec, note `record_sequence` in `status`, `S`'s boot id, and the highest-numbered directory under `/data/wallview/pstore`. A golden that reboots as requested leaves no pstore directory (`S06wallview-pstore` saves one only for an unclean ending), so golden's console is read live in `S`'s first boot after golden, before any reboot:
+   Golden decides `retry`: it sets the counter to 0, then sets the retry flag and increments the repair counter in the record, and reboots (`rebooting after the golden repair`). If it answers before that, read only (`dmesg | grep golden`). Then the loader starts `S` (the counter was below 3), whose `wallview-state userspace-up` clears both the retry flag and the repair counter. Before the kexec, note `record_sequence` in `status`, `S`'s boot id, and the highest-numbered directory under `/data/wallview/pstore`. A golden that reboots as requested leaves no pstore directory (`S06wallview-pstore` saves one only for an unclean ending), so golden's console is read live in `S`'s first boot after golden, before any reboot:
    ```sh
    panel 'cat /proc/sys/kernel/random/boot_id; ls /data/wallview/pstore | sort -n | tail -1; cat /sys/fs/pstore/console-ramoops-0' > "$STORE/m6/gate5-console.txt"
    ```
