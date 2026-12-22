@@ -44,6 +44,7 @@ prepare() {
 		echo "fail 60 100000" > "$P/faults"
 		expect 0 on_panel flash-vendor "$VENDOR_CHECKSUM"
 		expect 1 on_panel follow
+		[ "$command" = recover ] || { expect 0 on_panel recover; expect 1 on_panel follow; }
 		: > "$P/faults"
 		;;
 	esac
@@ -67,8 +68,9 @@ kill_at() {
 	check "the command did not end" [ $? = 0 ]
 	: > "$P/kill-at"
 	reached=$(wc -l < "$P/steps")
-	if ! chip_holds "$VENDOR" && ! chip_holds "$PATCHED" && ! bound; then
+	if ! chip_holds "$VENDOR" && ! chip_holds "$PATCHED"; then
 		check "an unproven chip without a mark" marked
+		[ "$command" = release ] || check "the driver is bound to an unproven chip" unbound
 		grep -q "TOUCH LOST" "$DATA/cstfw-failed" 2> /dev/null || check "an unproven chip without the lock" held
 	fi
 	if [ "$command" = session-begin ]; then
@@ -89,6 +91,10 @@ kill_at() {
 
 marked() {
 	[ -e "$DATA/cstfw-failed" ] || [ -e "$DATA/cstfw-candidate" ]
+}
+
+unbound() {
+	! bound
 }
 
 kill_every_step() {

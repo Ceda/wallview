@@ -50,6 +50,7 @@ static int fault_at = -1;
 static int fault_count;
 static int kill_at = -1;
 static int hang_at = -1;
+static int torn_page = -1;
 static int no_loader;
 static int line_busy;
 static uint32_t silent_checksum;
@@ -170,6 +171,12 @@ loader_write(const uint8_t *b, int n)
     if (n == 6 && reg >= 0xa018 && reg < 0xa218 && (reg - 0xa018) % 4 == 0) {
         memcpy(page_buffer + (reg - 0xa018), b + 2, 4);
         return 0;
+    }
+    if (n == 3 && reg == 0xa004 && b[2] == 0xee && page == torn_page) {
+        memset(chip->flash + page * 512, 0xff, 512);
+        memcpy(chip->flash + page * 512, page_buffer, 256);
+        save();
+        stop(EXIT_KILLED);
     }
     if (n == 3 && reg == 0xa004 && b[2] == 0xee) {
         memcpy(chip->flash + page * 512, page_buffer, 512);
@@ -473,7 +480,7 @@ recover_after(const char *name, int at)
     const char *arguments[] = { "flash", vendor_path, "--recover", "--erase-and-program" };
     int rc;
 
-    fault_at = kill_at = -1;
+    fault_at = kill_at = torn_page = -1;
     rc = run_writer(4, arguments);
     check(rc == 0 && !memcmp(chip->flash, vendor, FLASH_SIZE), name, "recover after", at, rc);
 }
@@ -485,9 +492,11 @@ scenario(const char *name, const char *fault, int at, const uint8_t *before, con
     int rc;
 
     memcpy(chip->flash, before, FLASH_SIZE);
-    fault_at = kill_at = -1;
+    fault_at = kill_at = torn_page = -1;
     if (!strcmp(fault, "kill"))
         kill_at = at;
+    else if (!strcmp(fault, "torn"))
+        torn_page = at;
     else if (strcmp(fault, "none"))
         fault_at = at;
     fault_count = !strcmp(fault, "once") ? 1 : !strcmp(fault, "burst") ? 5 : 1 << 30;
@@ -517,6 +526,8 @@ sweep(const char *name, const uint8_t *before, const uint8_t *image, int argc, c
     for (unsigned f = 0; f < 4; f++)
         for (int at = 0; at < transfers; at++)
             scenario(name, faults[f], at, before, image, argc, arguments);
+    for (int torn = 0; image && torn < FLASH_SIZE / 512; torn++)
+        scenario(name, "torn", torn, before, image, argc, arguments);
 }
 
 static void
@@ -545,6 +556,7 @@ run_sweep(void)
     const char *probe[] = { "boot-probe", "12" }, *noreset[] = { "boot-probe", "noreset" };
     const char *poll[] = { "boot-probe", "poll" }, *wdt[] = { "boot-probe", "wdt" };
     const char *watch[] = { "watch", "10", "1", "0xd109" }, *peek[] = { "peek", "0xd1f4", "4" };
+    const char *sleeping[] = { "watch", "0", "1", "0xd105" };
     static uint8_t erased[FLASH_SIZE];
     int rc;
 
@@ -563,6 +575,7 @@ run_sweep(void)
     sweep("boot-probe-wdt", vendor, NULL, 2, wdt);
     sweep("peek", vendor, NULL, 3, peek);
     scenario("watch", "none", 0, vendor, NULL, 4, watch);
+    scenario("sleep", "none", 0, vendor, NULL, 4, sleeping);
     scenario("refused", "none", 0, erased, candidate, 5, flash);
     corrupt(5, flash);
     silent_checksum = word(candidate + 0x1dfc);
@@ -592,7 +605,8 @@ read_faults(const char *path)
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "fail %d %d", &fault_at, &fault_count) == 2)
             continue;
-        if (sscanf(line, "kill %d", &kill_at) == 1 || sscanf(line, "hang %d", &hang_at) == 1)
+        if (sscanf(line, "kill %d", &kill_at) == 1 || sscanf(line, "hang %d", &hang_at) == 1 ||
+            sscanf(line, "torn %d", &torn_page) == 1)
             continue;
         if (sscanf(line, "silent %x", &value) == 1)
             silent_checksum = value;

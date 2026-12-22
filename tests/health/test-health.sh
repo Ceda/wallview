@@ -345,6 +345,7 @@ expect_call "wallview-boot reboot --health 1 Wi-Fi fast for 7200 s while inhibit
 teardown
 
 setup "panel lock: a paused agent for hours causes no restart and no reboot"
+wifi_ok
 mkdir "$ROOT/tmp/wallview-panel.lock"
 echo 9999990 > "$ROOT/stub/agent"
 fake_process 9999990 wallview-agent 2000

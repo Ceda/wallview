@@ -30,6 +30,7 @@ test_session() {
 	check "session-end kept the hold" [ ! -e "$P/run/wallview/no-reboot" ]
 	check "session-end did not restore normal operation" normal
 	check "marks are left" no_marks
+	check "session-end left the run directory" [ ! -e "$RUN" ]
 	check "the write is not in the panel's log" grep -q "launch kind=vendor" "$DATA/cstfw-writes.log"
 	check "the write is not in this machine's log" grep -q "launch vendor" "$T/local/writes.log"
 	expect 2 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
@@ -142,7 +143,7 @@ test_failing_return() {
 test_manifests() {
 	begin manifests
 	manifest "$P/good" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM"
-	for key in name image sha256 checksum predecessors return_image return_sha256 return_checksum review approval approved_writes; do
+	for key in name image sha256 checksum predecessors return_image return_sha256 return_checksum review approval approved_writes return_review return_approval return_approved_writes; do
 		grep -v "^$key=" "$P/good" > "$P/manifest"
 		expect 2 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
 	done
@@ -154,6 +155,9 @@ test_manifests() {
 	expect 2 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
 	expect 2 tool flash "$P/good" 0x42098f28 --erase-and-program
 	says "does not allow this image over 0x42098f28"
+	sed "s/^return_checksum=.*/return_checksum=0x22222222/" "$P/good" > "$P/manifest"
+	expect 2 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
+	says "does not have the return_checksum of the manifest"
 	expect 2 tool flash "$CANDIDATE" "$VENDOR_CHECKSUM" --erase-and-program
 	expect 2 tool recover "$CANDIDATE" --erase-and-program
 	check "something was sent to the chip" [ "$(transfers)" = 0 ]
@@ -165,7 +169,13 @@ test_manifests() {
 	echo x >> "$DATA/cstfw-recovery/image.bin"
 	expect 2 tool flash "$P/good" "$VENDOR_CHECKSUM" --erase-and-program
 	says "the recovery files are not intact"
+	rm -rf "$P/tmp/cstfw.in.test"
+	expect 0 tool session-begin "$VENDOR"
 	check "something was sent to the chip" [ "$(transfers)" = 0 ]
+	manifest "$P/good" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM" "$VENDOR" "$VENDOR_CHECKSUM"
+	grep -v "^return_[ar][ep][vp]" "$P/good" > "$P/manifest"
+	check "the test left the return approval" [ "$(grep -c "^return_" "$P/manifest")" = 4 ]
+	expect 0 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
 }
 
 test_runner_checks() {
@@ -208,7 +218,7 @@ test_limits() {
 	expect 0 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
 	expect 0 tool return "$P/manifest" --erase-and-program
 	expect 2 tool flash "$P/manifest" 0x42098f28 --erase-and-program
-	says "no approved write is left"
+	says "no approved write of candidate first is left"
 	echo "fail 60 100000" > "$P/faults"
 	expect 1 tool recover "$VENDOR" --erase-and-program
 	expect 1 tool recover "$VENDOR" --erase-and-program
@@ -224,6 +234,9 @@ test_limits() {
 	for try in 1 2 3; do expect 5 tool recover "$VENDOR" --erase-and-program; done
 	expect 2 tool recover "$VENDOR" --erase-and-program
 	says "power-cycle"
+	for try in 4 5; do expect 5 tool recover "$VENDOR" --erase-and-program --override-limit; done
+	expect 2 tool recover "$VENDOR" --erase-and-program
+	says "the boot loader was not reached in 5 runs: get an independent review"
 	: > "$P/faults"
 	expect 0 tool recover "$VENDOR" --erase-and-program --override-limit
 	recovers
@@ -266,7 +279,7 @@ test_live_writer() {
 	echo "14000.00 0" > "$P/proc/uptime"
 	check "the hold lapsed during a write" wait_for held
 	expect 75 tool recover "$VENDOR" --erase-and-program
-	says "a flash run is active"
+	says "the chip is in use"
 	kill -9 "$(cat "$RUN/pid")"
 	expect 75 tool recover "$VENDOR" --erase-and-program
 	expect 75 tool session-end
@@ -331,6 +344,22 @@ test_slot_write() {
 	expect 2 tool release
 	recovers
 	says "WARNING: an update or a slot write"
+	expect 2 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 tool session-end
+	check "session-end gave up the hold of the slot write" [ "$(cat "$P/run/wallview/no-reboot")" = 1600 ]
+	begin slot-write-over
+	echo 1600 > "$P/run/wallview/no-reboot"
+	recovers
+	echo "1700.00 0" > "$P/proc/uptime"
+	expect 0 tool session-end
+	check "session-end kept the hold after the slot write" [ ! -e "$P/run/wallview/no-reboot" ]
+	begin update-starts
+	echo 'touch "$P/data/wallview/update-pending"' > "$P/on-pause"
+	expect 2 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	says "an update or a slot write has started"
+	check "something was sent to the chip" [ "$(transfers)" = 0 ]
+	check "the refused write did not restore normal operation" normal
+	recovers
 }
 
 broken_data() {
@@ -400,6 +429,9 @@ test_touch_lost() {
 	begin touch-lost
 	expect 2 tool touch-lost
 	echo "fail 60 100000" > "$P/faults"
+	expect 1 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 2 tool touch-lost
+	says "recover first"
 	expect 1 tool recover "$VENDOR" --erase-and-program
 	expect 0 tool touch-lost
 	check "touch-lost kept the lock" free
@@ -410,6 +442,16 @@ test_touch_lost() {
 	recovers
 	expect 0 tool session-end
 	check "marks are left" no_marks
+	begin_candidate touch-lost-candidate
+	expect 2 tool touch-lost
+	echo no-loader > "$P/faults"
+	expect 5 tool recover "$VENDOR" --erase-and-program
+	expect 0 tool touch-lost
+	check "touch-lost left the driver bound or the agent paused" lost
+	check "touch-lost dropped the mark" grep -q "TOUCH LOST.*first" "$DATA/cstfw-failed"
+	: > "$P/faults"
+	recovers
+	expect 0 tool session-end
 }
 
 lost() {
@@ -481,8 +523,366 @@ test_unwritten_session() {
 	check "the session did not end" free
 }
 
+end_as_shown() {
+	shown=$(sed -n 's/.*: \(kill -9 [0-9][0-9 ]*\) on the panel, then .*/\1/p' "$P/out")
+	check "state shows no command to end it" [ -n "$shown" ]
+	for pid in ${shown#kill -9 }; do
+		check "state shows a process that is not alive" kill -0 "$pid"
+	done
+	$shown
+	check "the shown command did not end everything" wait_for no_writer
+}
+
+in_use() {
+	pidof cstfw > /dev/null
+}
+
+upload_candidate() {
+	mkdir -p "$P/tmp/cstfw.in.test"
+	cp "$P/manifest" "$P/tmp/cstfw.in.test/manifest"
+	cp "$CANDIDATE" "$P/tmp/cstfw.in.test/image.bin"
+}
+
+test_by_hand() {
+	begin by-hand
+	check "the stored writer is not executable" [ -x "$DATA/cstfw-recovery/cstfw" ]
+	chmod 644 "$DATA/cstfw-recovery/cstfw"
+	expect 0 tool state
+	says "the writer is not executable"
+	expect 0 tool session-begin "$VENDOR"
+	check "session-begin did not repair the stored writer" [ -x "$DATA/cstfw-recovery/cstfw" ]
+	chmod 644 "$DATA/cstfw-recovery/cstfw"
+	recovers
+	check "recover did not repair the stored writer" [ -x "$DATA/cstfw-recovery/cstfw" ]
+	chmod 644 "$DATA/cstfw-recovery/cstfw"
+	expect 0 on_panel recover
+	expect 0 on_panel follow
+	check "recover by hand did not repair the stored writer" [ -x "$DATA/cstfw-recovery/cstfw" ]
+	expect 0 tool session-end
+	cp "$CANDIDATE" "$P/chip"
+	awk '/^pidof cstfw/ { block = 1 } /^```/ { block = 0 } block { print } block && /unbind$/ { print "rm /sys/bus/i2c/drivers/Hynitron-TS/1-005a" }' \
+		"$REPO/docs/touch-controller.md" |
+		sed "s|/tmp/|$P/tmp/|g; s|/data/wallview|$P/data/wallview|g; s|/sys/bus|$P/sys/bus|g" > "$P/by-hand.sh"
+	check "the documented commands were not found" [ "$(grep -c . "$P/by-hand.sh")" -ge 7 ]
+	sh "$P/by-hand.sh" > "$P/out" 2>&1
+	check "the documented commands did not recover" wait_for grep -q "^cstfw: done and verified" "$P/tmp/recover.log"
+	check "the documented commands did not write the vendor image" chip_holds "$VENDOR"
+	check "the documented commands did not pause and hold" blocked_by_hand
+}
+
+blocked_by_hand() {
+	! bound && paused && held && [ "$(cat "$P/sys/bus/i2c/drivers/Hynitron-TS/unbind")" = 1-005a ]
+}
+
+test_hung_read() {
+	begin hung-read
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	old=$(cat "$RUN/writer")
+	echo "hang 3" > "$P/faults"
+	sh "$RUNNER" boot-checksum > "$P/read" 2>&1 &
+	check "the read did not start" wait_for in_use
+	expect 5 tool state
+	says "chip in use"
+	check "state shows the writer of an old run" shows_no "$old"
+	expect 75 tool recover "$VENDOR" --erase-and-program
+	expect 5 tool state
+	end_as_shown
+	wait $!
+	: > "$P/faults"
+	check "the ended read left the driver unbound" bound
+	recovers
+}
+
+shows_no() {
+	! grep -qw -- "kill -9.* $1" "$P/out"
+}
+
+test_stuck_runner() {
+	begin stuck-runner
+	touch "$P/stuck"
+	expect 0 on_panel flash-vendor "$VENDOR_CHECKSUM"
+	check "the runner did not start" wait_for [ -s "$RUN/pid" ]
+	"$SLEEP" 0.3
+	expect 5 tool state
+	says "write in progress"
+	expect 75 tool recover "$VENDOR" --erase-and-program
+	expect 5 tool state
+	end_as_shown
+	rm "$P/stuck"
+	recovers
+}
+
+test_hung_writer() {
+	begin hung-writer
+	echo "hang 60" > "$P/faults"
+	expect 0 on_panel flash-vendor "$VENDOR_CHECKSUM"
+	check "the writer did not start" wait_for in_use
+	touch -t 202601010000 "$RUN/log"
+	expect 5 tool state
+	says "write in progress"
+	check "state does not show that the log stopped" grep -qE "last grew [0-9]{5,} s ago" "$P/out"
+	end_as_shown
+	expect 137 tool follow
+	: > "$P/faults"
+	recovers
+}
+
+test_writer_without_runner() {
+	begin writer-without-runner
+	mkdir "$RUN"
+	cp "$T/local/cstfw" "$VENDOR" "$RUN/"
+	echo "hang 60" > "$P/faults"
+	rm "$CHIP_DRIVER"
+	"$RUN/cstfw" flash "$RUN/vendor.img" --recover --erase-and-program > /dev/null 2>&1 &
+	check "the writer did not start" wait_for in_use
+	expect 75 tool recover "$VENDOR" --erase-and-program
+	expect 5 tool state
+	end_as_shown
+	wait $!
+	: > "$P/faults"
+	recovers
+}
+
+test_return_approval() {
+	begin return-approval
+	manifest "$P/first" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM 0x42098f28" "$PATCHED" 0x42098f28 1
+	manifest "$P/second" second "$SECOND" 0x22222222 "$VENDOR_CHECKSUM 0x42098f28" "$CANDIDATE" 0x11111111 3 2
+	expect 2 tool return "$P/second" --erase-and-program
+	says "was never written"
+	expect 0 tool flash "$P/first" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 tool return "$P/first" --erase-and-program
+	expect 2 tool flash "$P/first" 0x42098f28 --erase-and-program
+	says "1 of 1 approved writes used"
+	expect 2 tool return "$P/second" --erase-and-program
+	says "was never written"
+	check "return wrote an image without its candidate" chip_holds "$PATCHED"
+	sed "s/^return_approved_writes=.*/return_approved_writes=1/" "$P/second" > "$P/none-left"
+	expect 2 tool flash "$P/none-left" 0x42098f28 --erase-and-program
+	says "no approved write of the return image is left"
+	recovers
+	expect 2 tool return "$P/none-left" --erase-and-program
+	says "no approved write of the return image is left"
+	expect 0 tool return "$P/second" --erase-and-program
+	says "1 of 2 approved writes used"
+	check "the return image is not on the chip" chip_holds "$CANDIDATE"
+	expect 2 tool return "$P/second" --erase-and-program
+	expect 0 tool session-end
+}
+
+test_interrupted_runs() {
+	begin interrupted-runs
+	manifest "$P/manifest" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM" "$PATCHED" 0x42098f28 1
+	upload_candidate
+	echo "hang 200" > "$P/faults"
+	expect 0 on_panel flash-candidate "$P/tmp/cstfw.in.test" "$VENDOR_CHECKSUM"
+	check "the writer did not start" wait_for in_use
+	stop_panel_run
+	: > "$P/faults"
+	recovers
+	expect 2 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
+	says "1 of 1 approved writes used"
+	echo "hang 60" > "$P/faults"
+	for try in 1 2; do
+		expect 0 on_panel recover
+		check "the writer did not start" wait_for in_use
+		stop_panel_run
+	done
+	: > "$P/faults"
+	expect 2 tool recover "$VENDOR" --erase-and-program
+	says "2 recover runs failed"
+	expect 0 tool recover "$VENDOR" --erase-and-program --override-limit
+	expect 0 tool session-end
+}
+
+test_changed_pin() {
+	begin changed-pin
+	mkdir "$P/local"
+	printf '#!/bin/sh\nexec "%s" "$@"\n' "$T/local/cstfw" > "$P/hidden"
+	digest "$P/hidden" > "$P/pin"
+	(
+		WALLVIEW_TOUCHFW_DIR=$P/local
+		WALLVIEW_TOUCHFW_PIN=$P/pin
+		cp "$CANDIDATE" "$P/chip"
+		recovers
+		says "using $DATA/cstfw-recovery"
+		expect 0 tool state
+		says "another writer than the pinned one"
+		mv "$P/hidden" "$P/local/cstfw"
+		chmod +x "$P/local/cstfw"
+		expect 2 tool info
+		says "run session-begin again"
+		check "something was stored" grep -q "$(cat "$T/pin")" "$DATA/cstfw-recovery/SHA256SUMS"
+		expect 0 tool session-begin "$VENDOR"
+		expect 0 tool info
+		expect 0 tool session-end
+	)
+}
+
+test_warnings() {
+	begin warnings
+	touch "$P/on-trial"
+	(WALLVIEW_AGENT=another; recovers)
+	says "WARNING: this slot is on trial"
+	says "taking over the session of: touch controller flash · tester"
+	check "the takeover is not logged" grep -q "takeover.*from=touch controller flash · tester" "$DATA/cstfw-writes.log"
+	expect 75 tool session-end
+	(WALLVIEW_AGENT=another; expect 0 tool session-end)
+}
+
+test_failed_bind() {
+	begin failed-bind
+	touch "$P/no-bind"
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 1 tool session-end
+	says "could not be bound"
+	check "a session without a driver gave up the lock" held
+	expect 1 tool rehearse fail
+	expect 1 tool rehearse clear
+	check "a failed bind cleared the rehearsal" grep -q REHEARSAL "$DATA/cstfw-failed"
+	rm "$P/no-bind"
+	expect 0 tool rehearse clear
+	expect 0 tool session-end
+	check "session-end did not restore normal operation" normal
+	begin_candidate failed-release
+	touch "$P/no-bind"
+	expect 1 tool release
+}
+
+test_rehearsal_reboot() {
+	begin rehearsal-reboot
+	expect 0 on_panel rehearse hang
+	check "the hanging writer did not start" wait_for [ -s "$RUN/writer" ]
+	stop_panel_run
+	reboot_panel
+	expect 1 tool state
+	says "next: session-begin <vendor image>, then rehearse clear"
+	expect 2 tool rehearse clear
+	expect 0 tool session-begin "$VENDOR"
+	expect 0 tool rehearse clear
+	expect 0 tool session-end
+	check "marks are left" no_marks
+	check "the chip was touched by a rehearsal" [ "$(transfers)" = 0 ]
+}
+
+test_agent_name() {
+	new_panel agent-name
+	manifest "$P/manifest" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM"
+	(
+		WALLVIEW_AGENT=
+		for words in "session-begin $VENDOR" info boot-check boot-checksum "watch 0 1" release session-end touch-lost "rehearse fail" \
+			"rehearse clear" "flash $VENDOR $VENDOR_CHECKSUM --erase-and-program" "return $P/manifest --erase-and-program"; do
+			expect 2 tool $words
+			says "set WALLVIEW_AGENT"
+		done
+		check "a command without a name reached the panel" [ ! -e "$P/ssh-calls" ]
+		expect 0 tool state
+		expect 96 tool follow
+		recovers
+	)
+}
+
+test_watch() {
+	new_panel watch
+	expect 2 tool watch 0 1
+	says "no session is open"
+	expect 0 tool session-begin "$VENDOR"
+	expect 0 tool watch 0 1
+	says "T "
+	check "watch did not bind the driver again" bound
+	for words in "0 1 0xd106" "0 1 0xd109" "0 1 0xd10a" "0 1 0xd10e" "0 1 0xd101" "0 1 0xD105" "0 1 d105" "0 1 53509" "1001 1" "0 0" \
+		"0 121" "0 x" "0 1 0xd105 1" "0"; do
+		expect 2 tool watch $words
+		expect 2 on_panel watch $words
+	done
+	check "a refused watch sent something" [ "$(transfers)" = 0 ]
+	expect 0 tool watch 0 1 0xd105
+	check "watch did not send D1 05" [ "$(grep -c "^w d1" "$P/trace")" = 1 ]
+	check "watch sent another command" grep -qx "w d1 05" "$P/trace"
+	check "watch bound the driver to a sleeping chip" unbound
+	expect 0 tool boot-check
+	check "watch changed the chip" chip_holds "$VENDOR"
+	expect 0 tool session-end
+	check "session-end did not restore normal operation" normal
+}
+
+unbound() {
+	! bound
+}
+
+test_torn_page() {
+	begin torn-page
+	manifest "$P/manifest" first "$CANDIDATE" 0x11111111 "$VENDOR_CHECKSUM"
+	echo "torn 7" > "$P/faults"
+	expect 137 tool flash "$P/manifest" "$VENDOR_CHECKSUM" --erase-and-program
+	check "a half-written page did not keep the panel blocked" blocked
+	: > "$P/faults"
+	expect 2 tool return "$P/manifest" --erase-and-program
+	recovers
+	expect 0 tool session-end
+}
+
+test_tmp_full() {
+	if [ "$(uname)" != Linux ] || ! sudo -n true 2> /dev/null; then
+		echo "skipped: a full /tmp needs Linux and sudo"
+		return
+	fi
+	new_panel tmp-full
+	sudo mount -t tmpfs -o "size=2m,uid=$(id -u)" tmpfs "$P/tmp"
+	expect 0 tool session-begin "$VENDOR"
+	dd if=/dev/zero of="$P/tmp/filler" bs=1024 count=4096 2> /dev/null
+	expect 2 tool recover "$VENDOR" --erase-and-program
+	says "free some space"
+	check "something was sent to the chip" [ "$(transfers)" = 0 ]
+	rm "$P/tmp/filler"
+	recovers
+	echo 'dd if=/dev/zero of="$P/tmp/filler" bs=1024 count=4096 2> /dev/null' > "$P/on-pause"
+	tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	check "a write without its success line passed as good" [ $? != 0 ]
+	check "a write without its success line restored normal operation" blocked
+	rm "$P/on-pause" "$P/tmp/filler"
+	recovers
+	expect 0 tool session-end
+	stop_panel
+	sudo umount "$P/tmp"
+}
+
+probe() {
+	"$T/repo/tools/perf/panel-touchprobe.sh" root@panel 1 "$1" > "$P/out" 2>&1
+}
+
+test_touchprobe() {
+	mkdir -p "$T/repo/tools/perf"
+	cp "$REPO/tools/perf/panel-touchprobe.sh" "$T/repo/tools/perf/"
+	cp "$REPO/tools/panel-lock.sh" "$T/repo/tools/"
+	echo 'print("parsed")' > "$T/repo/tools/perf/touchprobe.py"
+	new_panel touchprobe
+	printf '#!/bin/sh\necho probed\n' > "$P/probe"
+	expect 0 probe free
+	check "the probe kept the lock" free
+	expect 0 tool session-begin "$VENDOR"
+	(WALLVIEW_AGENT=another; expect 75 probe foreign)
+	(unset WALLVIEW_AGENT; expect 75 probe nameless)
+	expect 0 probe session
+	expect 0 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 0 probe after-write
+	check "the probe gave up the session" held
+	(
+		exec 9>> "$P/tmp/cstfw.alive"
+		flock -n 9
+		expect 2 probe busy
+	)
+	echo "fail 60 100000" > "$P/faults"
+	expect 1 tool flash "$VENDOR" "$VENDOR_CHECKSUM" --erase-and-program
+	expect 2 probe failed
+	: > "$P/faults"
+	recovers
+	expect 0 tool session-end
+	expect 0 probe afterwards
+	check "the probe kept the lock" free
+}
+
 build_tools
-for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other}; do
+for name in ${TESTS:-session session_refusals candidate second_candidate silent_candidate failing_return manifests runner_checks limits rehearsals live_writer locks reboot slot_write data_read_only data_full tools_absent touch_lost unproven_chip unwritten_session wrong_uploads silent_success release_other by_hand hung_read stuck_runner hung_writer writer_without_runner return_approval interrupted_runs changed_pin warnings failed_bind rehearsal_reboot agent_name watch torn_page tmp_full touchprobe}; do
 	"test_$name"
 done
 finish "touch flash tool: all checks passed"

@@ -18,7 +18,9 @@ cleanup() {
 		chmod -R u+w "$panel" 2>/dev/null
 		P=$panel
 		stop_panel
-		! grep -q " $panel/data " /proc/mounts 2>/dev/null || sudo umount "$panel/data"
+		for part in data tmp; do
+			! grep -q " $panel/$part " /proc/mounts 2>/dev/null || sudo umount "$panel/$part"
+		done
 	done
 	rm -rf "$T"
 }
@@ -45,9 +47,20 @@ import re
 import sys
 
 source, target, vendor = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-driver = '''driver() {
-	if [ "$1" = unbind ]; then rm -f "$DRIVER/1-005a"; else : > "$DRIVER/1-005a"; fi
+kernel = '''driver() {
+	write_driver "$1"
+	id=
+	read -r id < "$DRIVER/$1"
+	rm -f "$DRIVER/$1"
+	[ "$id" = 1-005a ] || return
+	if [ "$1" = unbind ]; then
+		rm -f "$DRIVER/1-005a"
+	elif [ ! -e "$P/no-bind" ]; then
+		: > "$DRIVER/1-005a"
+	fi
 }
+
+bound() {
 '''
 
 
@@ -61,30 +74,38 @@ for name in ("cstfw-run.sh", "panel-cstfw.sh"):
     text = replace(r"^VENDOR_SHA=[0-9a-f]{64}$", f"VENDOR_SHA={vendor}", (source / name).read_text())
     if name == "cstfw-run.sh":
         text = replace(r"^ROOT=$", "ROOT=${P:?}", text)
-        text = replace(r"^driver\(\) \{.*?^\}\n", driver, text)
+        text = replace(r"^driver\(\) \{$", "write_driver() {", text)
+        text = replace(r"^bound\(\) \{\n", kernel, text)
     (target / name).write_text(text)
     (target / name).chmod(0o755)
 P
 	ln -s "$(command -v "${TEST_SHELL:-sh}")" "$BIN/sh"
 	if [ "${TEST_SHELL:-}" = busybox ]; then
-		for applet in awk cat chmod cp cut date flock grep mkdir mv od rm sed setsid sha256sum touch; do
+		for applet in awk cat chmod cp cut date flock fuser grep mkdir mv od rm sed setsid sha256sum touch; do
 			! busybox --list | grep -qx "$applet" || ln -s "$(command -v busybox)" "$BIN/$applet"
 		done
 	fi
 	command -v flock > /dev/null || cp "${FALLBACKS:?flock is missing}/flock" "$BIN/flock"
 	command -v setsid > /dev/null || cp "${FALLBACKS:?setsid is missing}/setsid" "$BIN/setsid"
+	command -v fuser > /dev/null || stub fuser <<-'X'
+		#!/bin/sh
+		for file in /proc/[0-9]*/fd/*; do
+			[ "$(readlink "$file" 2> /dev/null)" != "$1" ] || echo "$file" | cut -d/ -f3
+		done | sort -u
+	X
 	SLEEP=$(command -v sleep)
 	stub sleep <<-X
 		#!/bin/sh
 		[ "\$1" != 86400 ] || exec "$SLEEP" 86400
 		exec "$SLEEP" 0.05
 	X
-	stub sync <<-'X'
+	stub sync <<-X
 		#!/bin/sh
-		exit 0
+		[ ! -e "\$P/stuck" ] || exec "$SLEEP" 86400
 	X
 	stub limactl <<-'X'
 		#!/bin/sh
+		[ ! -e "$P/probe" ] || exec cp "$P/probe" "$8"
 		echo called >> "$T/limactl-called"
 		exit 1
 	X
@@ -92,7 +113,10 @@ P
 		#!/bin/sh
 		case $1 in
 		cstfw) pgrep -f "^$P/tmp/cstfw\.(run|query)/cstfw( |\$)" ;;
-		wallview-agent) cat "$P/agent" ;;
+		wallview-agent)
+			[ ! -e "$P/on-pause" ] || sh "$P/on-pause"
+			cat "$P/agent"
+			;;
 		*) exit 1 ;;
 		esac
 	X
@@ -110,7 +134,7 @@ P
 	stub ssh <<-'X'
 		#!/bin/sh
 		for last; do :; done
-		command=$(printf '%s' "$last" | sed "s|/tmp/cstfw\.in|$P/tmp/cstfw.in|g")
+		command=$(printf '%s' "$last" | sed "s|/tmp/|$P/tmp/|g; s|/data/wallview|$P/data/wallview|g; s|/sys/bus|$P/sys/bus|g")
 		number=$(($(cat "$P/ssh-calls" 2>/dev/null || echo 0) + 1))
 		echo "$number" > "$P/ssh-calls"
 		[ "$(cat "$P/ssh-lost" 2>/dev/null)" != "before $number" ] || exit 255
@@ -174,6 +198,9 @@ manifest() {
 		return_image=${6:-$PATCHED}
 		return_sha256=$(digest "${6:-$PATCHED}")
 		return_checksum=${7:-0x42098f28}
+		return_review=example-return-review
+		return_approval=example-return-approval
+		return_approved_writes=${9:-9}
 		review=example-review
 		approval=example-approval
 		approved_writes=${8:-3}

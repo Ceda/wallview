@@ -5,6 +5,7 @@ VENDOR_CHECKSUM=0x99630e41
 DRIVER=$ROOT/sys/bus/i2c/drivers/Hynitron-TS
 LOCK=$ROOT/tmp/wallview-panel.lock
 RUN=$ROOT/tmp/cstfw.run
+QUERY=$ROOT/tmp/cstfw.query
 ALIVE=$ROOT/tmp/cstfw.alive
 PAUSED=$ROOT/tmp/cstfw.agent-pids
 SPARE_MARK=$ROOT/tmp/cstfw-failed
@@ -21,6 +22,7 @@ HOLD_SECONDS=14400
 SLOT_HOLD_SECONDS=900
 WRITE_LIMIT=2
 LOADER_LIMIT=3
+HANG_MINUTES=5
 CHECKSUM_PATTERN='0x[0-9a-f]{8}'
 
 fail() {
@@ -61,6 +63,11 @@ check_manifest() {
 	field_is "$1" review '.*[^ ].*'
 	field_is "$1" approval '.*[^ ].*'
 	field_is "$1" approved_writes '[1-9][0-9]?'
+	if [ "$(field "$1" return_sha256)" != "$VENDOR_SHA" ]; then
+		field_is "$1" return_review '.*[^ ].*'
+		field_is "$1" return_approval '.*[^ ].*'
+		field_is "$1" return_approved_writes '[1-9][0-9]?'
+	fi
 	[ "$(field "$1" sha256)" != "$VENDOR_SHA" ] || fail "$1: the vendor image needs no manifest"
 	[ "$(field "$1" sha256)" != "$(field "$1" return_sha256)" ] || fail "$1: the image is its own return image"
 }
@@ -75,9 +82,33 @@ claim_chip() {
 	tries=0
 	while ! flock -n 9 || pidof cstfw > /dev/null; do
 		tries=$((tries + 1))
-		[ "$tries" -lt 4 ] || fail "a flash run is active, nothing started: use follow; if it hangs, see 'state' for the writer to kill" 75
+		[ "$tries" -lt 4 ] || fail "the chip is in use, nothing started: 'state' shows by what and what to do" 75
 		sleep 1
 	done
+	rm -rf "$QUERY"
+}
+
+chip_pids() {
+	live=$(pidof cstfw)
+	holders=$(fuser "$ALIVE" 2>/dev/null)
+	writer=$(cat "$RUN/writer" 2>/dev/null)
+	if [ -z "$live" ] && [ -n "$writer" ]; then
+		for pid in $holders; do [ "$pid" != "$writer" ] || live=$pid; done
+	fi
+	echo ${live:-$holders}
+}
+
+writing() {
+	[ ! -s "$RUN/rc" ] && [ ! -d "$QUERY" ] || return 1
+	[ -z "$(pidof cstfw)" ] || return 0
+	for pid in $(fuser "$ALIVE" 2>/dev/null); do
+		[ "$pid" != "$(cat "$RUN/pid" 2>/dev/null)" ] || return 0
+	done
+	return 1
+}
+
+seconds_since() {
+	echo $(($(date +%s) - $(date -r "$1" +%s 2>/dev/null || date +%s)))
 }
 
 owner() {
@@ -120,18 +151,27 @@ uptime_seconds() {
 	cut -d. -f1 "$ROOT/proc/uptime"
 }
 
-hold_left() {
-	until=$(cat "$NO_REBOOT" 2>/dev/null)
+seconds_left() {
+	until=$(cat "$1" 2>/dev/null)
 	case $until in '' | *[!0-9]*) until=0 ;; esac
 	echo $((until - $(uptime_seconds)))
 }
 
-slot_write() {
+hold_left() {
+	seconds_left "$NO_REBOOT"
+}
+
+slot_hold() {
 	left=$(hold_left)
 	[ "$left" -gt 0 ] && [ "$left" -le "$SLOT_HOLD_SECONDS" ] && ! equal "$NO_REBOOT" "$LOCK/hold"
 }
 
+slot_write() {
+	slot_hold || [ "$(seconds_left "$LOCK/slot-hold")" -gt 0 ]
+}
+
 hold_reboots() {
+	! slot_hold || cp "$NO_REBOOT" "$LOCK/slot-hold" 2>/dev/null
 	wallview-boot hold "$HOLD_SECONDS" 2>/dev/null
 	if [ "$(hold_left)" -le "$SLOT_HOLD_SECONDS" ]; then
 		mkdir -p "${NO_REBOOT%/*}" 2>/dev/null
@@ -142,7 +182,12 @@ hold_reboots() {
 }
 
 release_reboots() {
-	slot_write || wallview-boot release
+	if ! slot_write; then
+		wallview-boot release
+		return
+	fi
+	slot_hold || cp "$LOCK/slot-hold" "$NO_REBOOT"
+	echo "a slot write may still run: its hold on reboots is kept"
 }
 
 update_running() {
@@ -165,9 +210,8 @@ unbind_driver() {
 }
 
 bind_driver() {
-	bound && return
-	driver bind
-	bound || echo "the touch driver could not be bound"
+	bound || driver bind
+	bound || { echo "the touch driver could not be bound"; return 1; }
 }
 
 is_agent() {
@@ -246,12 +290,14 @@ count() {
 				run = runs[i]
 				if (kind[run] == "rehearsal") continue
 				unwritten = rc[run] == 2 || rc[run] == 3 || rc[run] == 5
-				if (kind[run] == "candidate" && image[run] == sha && !unwritten) candidate++
-				if (rc[run] == 0 && rc[run] != "none") failures = unreached = 0
-				else if (kind[run] == "recover" && rc[run] == 5) unreached++
+				if (image[run] == sha && !unwritten) writes++
+				if (rc[run] == 0 && rc[run] != "none") {
+					failures = unreached = 0
+					recovered = kind[run] == "recover"
+				} else if (kind[run] == "recover" && rc[run] == 5) unreached++
 				else if (kind[run] == "recover" && !unwritten) failures++
 			}
-			print (what == "candidate" ? candidate : what == "failures" ? failures : unreached) + 0
+			print (what == "writes" ? writes : what == "failures" ? failures : what == "unreached" ? unreached : recovered) + 0
 		}'
 }
 
@@ -274,18 +320,22 @@ check_recover_limit() {
 
 verified() {
 	grep -qx "$VENDOR_SHA  image.bin" "$1/SHA256SUMS" 2>/dev/null &&
-		grep -q "^${PIN:-[0-9a-f]*}  cstfw\$" "$1/SHA256SUMS" &&
+		grep -q "^${2:-[0-9a-f]*}  cstfw\$" "$1/SHA256SUMS" &&
 		grep -q "  cstfw-run.sh\$" "$1/SHA256SUMS" &&
 		(cd "$1" && sha256sum -c SHA256SUMS) > /dev/null 2>&1
 }
 
+stored() {
+	verified "$RECOVERY" "${PIN:-}" && { [ -x "$RECOVERY/cstfw" ] || { chmod 755 "$RECOVERY/cstfw" 2>/dev/null && sync; }; }
+}
+
 store_recovery() {
-	verified "$RECOVERY" && equal "$1/SHA256SUMS" "$RECOVERY/SHA256SUMS" && return
+	stored && equal "$1/SHA256SUMS" "$RECOVERY/SHA256SUMS" && return
 	rm -rf "$RECOVERY.new"
 	mkdir -p "$RECOVERY.new" && cp "$1/cstfw" "$1/cstfw-run.sh" "$1/image.bin" "$1/SHA256SUMS" "$RECOVERY.new/" &&
-		sync && verified "$RECOVERY.new" || return 1
+		chmod 755 "$RECOVERY.new/cstfw" && sync && verified "$RECOVERY.new" || return 1
 	[ ! -d "$RECOVERY" ] || { rm -rf "$RECOVERY.old" && mv "$RECOVERY" "$RECOVERY.old"; }
-	mv "$RECOVERY.new" "$RECOVERY" && sync && verified "$RECOVERY" && rm -rf "$RECOVERY.old"
+	mv "$RECOVERY.new" "$RECOVERY" && sync && stored && rm -rf "$RECOVERY.old"
 }
 
 start_runner() {
@@ -336,12 +386,16 @@ prepare_write() {
 	keep_candidate "$RUN/manifest" || { echo "runner: cannot write $CANDIDATE"; return 1; }
 }
 
+no_update_started() {
+	[ "$kind" = recover ] || ! update_running || { echo "runner: an update or a slot write has started"; return 1; }
+}
+
 check_write() {
 	[ "$kind" != rehearsal ] || return 0
 	same "$RUN/image.bin" "$1" || { echo "runner: the image does not have its sha256"; return 1; }
 	same "$RUN/cstfw" "$2" || { echo "runner: the writer does not have its sha256"; return 1; }
 	case "$("$RUN/cstfw" 2>&1)" in usage:*) ;; *) echo "runner: the writer does not run here"; return 1 ;; esac
-	if [ "$kind" = candidate ] && ! verified "$RECOVERY"; then
+	if [ "$kind" = candidate ] && ! stored; then
 		echo "runner: the recovery files in $RECOVERY are not intact"
 		return 1
 	fi
@@ -421,7 +475,8 @@ run_writer() {
 	if prepare_write; then
 		pause_agent
 		unbind_driver
-		if check_write "$3" "$4" && { record launch "kind=$kind" "sha256=$3" || [ "$kind" != candidate ]; }; then
+		if no_update_started && check_write "$3" "$4" &&
+			{ record launch "kind=$kind" "sha256=$3" || [ "$kind" = rehearsal ] || [ "$3" = "$VENDOR_SHA" ]; }; then
 			[ "$kind" = rehearsal ] || [ ! -e "$LOCK/proven" ] || mv "$LOCK/proven" "$RUN/proven"
 			write_chip
 			rc=$?
@@ -449,21 +504,29 @@ run_writer() {
 }
 
 query() {
-	rm -rf "$ROOT/tmp/cstfw.query"
-	mkdir "$ROOT/tmp/cstfw.query" && cp "$RECOVERY/cstfw" "$ROOT/tmp/cstfw.query/cstfw" &&
-		chmod +x "$ROOT/tmp/cstfw.query/cstfw" || return 1
+	mkdir "$QUERY" && cp "$RECOVERY/cstfw" "$QUERY/cstfw" && chmod +x "$QUERY/cstfw" || return 1
 	was_bound=no
 	bound && was_bound=yes
 	unbind_driver >&2
-	"$ROOT/tmp/cstfw.query/cstfw" "$1"
+	"$QUERY/cstfw" "$@"
 	result=$?
-	[ "$was_bound" = no ] || bind_driver >&2
-	rm -rf "$ROOT/tmp/cstfw.query"
+	if [ "$result" = 0 ] && [ -n "${4:-}" ]; then
+		echo "the driver stays unbound so that nothing wakes the chip: boot-check next" >&2
+	elif [ "$was_bound" = yes ]; then
+		bind_driver >&2
+	fi
+	rm -rf "$QUERY"
 	return "$result"
 }
 
+check_watch() {
+	case "${1:-x}${2:-x}" in *[!0-9]*) fail "watch needs <0-1000 ms> <1-120 s>" ;; esac
+	[ "$1" -le 1000 ] && [ "$2" -ge 1 ] && [ "$2" -le 120 ] || fail "watch needs <0-1000 ms> <1-120 s>"
+	case ${3:-} in '' | 0xd105) ;; *) fail "watch sends no command except 0xd105" ;; esac
+}
+
 chip_checksum() {
-	verified "$RECOVERY" || fail "the recovery files are not intact: run session-begin again"
+	stored || fail "the recovery files are not intact: run session-begin again"
 	output=$(query boot-checksum) || fail "$output
 the chip does not answer: repeat this command, then recover"
 	echo "$output" | sed -n 's/^a008 .*(checksum \(0x[0-9a-f]*\), vendor.*/\1/p'
@@ -475,7 +538,7 @@ session_begin() {
 	grep -qw wallview.test=1 "$ROOT/proc/cmdline" && fail "this is a test boot that restarts by itself"
 	awk '$2 == "/data" && $4 ~ /^rw/ { found = 1 } END { exit !found }' "$ROOT/proc/mounts" ||
 		fail "/data is not mounted read-write"
-	verified "$1" || fail "the uploaded recovery files do not have their pinned sha256"
+	verified "$1" "${PIN:-}" || fail "the uploaded recovery files do not have their pinned sha256"
 	take_lock
 	[ "$fresh" = yes ] || need_session
 	if ! hold_reboots || ! store_recovery "$1"; then
@@ -495,7 +558,19 @@ ready_to_write() {
 	need_session
 	! failed || fail "a write failed earlier ($(failed_text)): only recover may touch the chip"
 	! update_running || fail "an update or a slot write is running: wait until it has finished"
-	verified "$RECOVERY" || fail "the recovery files are not intact: run session-begin again"
+	stored || fail "the recovery files are not intact or hold another writer than the pinned one: run session-begin again"
+}
+
+need_approved_write() {
+	approved=$(field "$1" "$3")
+	used=$(count writes "$2")
+	echo "$4: $used of $approved approved writes used"
+	[ "$used" -lt "$approved" ] || fail "no approved write of $4 is left: a new approval goes into the manifest; recover needs none"
+}
+
+need_approved_return() {
+	[ "$(field "$1" return_sha256)" = "$VENDOR_SHA" ] ||
+		need_approved_write "$1" "$(field "$1" return_sha256)" return_approved_writes "the return image"
 }
 
 flash_vendor() {
@@ -514,10 +589,8 @@ flash_candidate() {
 	*" $2 "*) ;;
 	*) fail "the manifest does not allow this image over $2" ;;
 	esac
-	approved=$(field "$1/manifest" approved_writes)
-	used=$(count candidate "$(field "$1/manifest" sha256)")
-	echo "candidate $(field "$1/manifest" name): $used of $approved approved writes used"
-	[ "$used" -lt "$approved" ] || fail "no approved write is left: a new approval goes into the manifest"
+	need_approved_write "$1/manifest" "$(field "$1/manifest" sha256)" approved_writes "candidate $(field "$1/manifest" name)"
+	need_approved_return "$1/manifest"
 	start_runner candidate "$2" "$1/image.bin" "$RECOVERY" "$1/manifest"
 }
 
@@ -534,20 +607,33 @@ return_image() {
 		current=$(field "$CANDIDATE" checksum)
 	elif [ "$(field "$1/manifest" return_sha256)" = "$VENDOR_SHA" ]; then
 		fail "no candidate is on the chip and the return image is the vendor image: nothing to return"
+	elif [ "$(count writes "$(field "$1/manifest" sha256)")" = 0 ] && [ "$(count recovered)" = 0 ]; then
+		fail "the candidate of this manifest was never written and the last verified write was not a recover: nothing to return from"
 	fi
+	need_approved_return "$1/manifest"
 	start_runner return "$current" "$1/image.bin" "$RECOVERY" "$1/manifest"
 }
 
 recover() {
-	for files in "$1" "$RECOVERY" "$RECOVERY.new" "$RECOVERY.old"; do
-		! verified "$files" || break
+	files=
+	! verified "$1" "${PIN:-}" || files=$1
+	for stored_files in "$RECOVERY" "$RECOVERY.new" "$RECOVERY.old"; do
+		[ -n "$files" ] || ! verified "$stored_files" || files=$stored_files
 	done
-	verified "$files" || fail "neither the uploaded files nor $RECOVERY have the pinned vendor image and writer: run recover again from the Mac"
+	[ -n "$files" ] || fail "no intact recovery files, neither uploaded nor stored in $RECOVERY: build the pinned writer on the Mac, then recover again"
 	echo "using $files"
 	check_recover_limit "${2:-}"
 	update_running && echo "WARNING: an update or a slot write is running or waiting for its restart; do not restart the panel until this has finished"
+	wallview-state is-trial > /dev/null 2>&1 && echo "WARNING: this slot is on trial and may restart the panel by itself; run state after this and recover again if it did"
+	previous=$(owner)
 	take_lock
-	[ -z "${LABEL:-}" ] || echo "$OWNER · $LABEL" > "$LOCK/owner"
+	new="$OWNER · ${LABEL:-by hand}"
+	if [ "$fresh" = no ] && [ "$previous" != "$new" ]; then
+		echo "taking over the session of: $previous"
+		run=takeover
+		record takeover "by=$new" "from=$previous"
+	fi
+	[ -z "${LABEL:-}" ] || echo "$new" > "$LOCK/owner"
 	[ "$files" != "$1" ] || store_recovery "$files" || echo "the recovery files could not be stored in $RECOVERY"
 	start_runner recover "" "$files/image.bin" "$files" ""
 }
@@ -559,8 +645,7 @@ release_candidate() {
 	checksum=$(chip_checksum) || exit 2
 	[ "$checksum" = "$(field "$CANDIDATE" checksum)" ] ||
 		fail "the chip holds ${checksum:-an unknown image}, not the candidate: recover"
-	bind_driver
-	bound || exit 1
+	bind_driver || exit 1
 	run=release
 	record release "sha256=$(field "$CANDIDATE" sha256)"
 	echo "driver bound to the candidate; the agent stays paused and the lock is kept until return or recover"
@@ -578,20 +663,29 @@ session_end() {
 			fail "the chip holds ${checksum:-an unknown image}, neither the vendor nor the return image: recover first"
 		echo "the chip holds $checksum"
 	fi
+	bind_driver || fail "the session stays open: repeat session-end; if that does not help, restart the panel with the owner's consent" 1
 	drop_candidate
 	clear_mark
-	bind_driver
 	resume_agent
 	release_reboots
+	[ ! -d "$RUN" ] || [ -s "$RUN/rc" ] || archive_log unfinished
+	rm -rf "$RUN"
 	unlock && echo "session closed"
 }
 
 touch_lost() {
 	need_session
-	failed || fail "no failed write: touch-lost is only for a recovery that has finally failed"
-	case "$(failed_text)" in REHEARSAL*) fail "this was a rehearsal: use rehearse clear" ;; esac
+	if failed; then
+		lost=$(failed_text)
+	else
+		[ -e "$CANDIDATE" ] || fail "no failed write and no candidate: touch-lost is only for a recovery that has finally failed"
+		lost="the candidate $(field "$CANDIDATE" name) is still on the chip"
+	fi
+	case $lost in REHEARSAL*) fail "this was a rehearsal: use rehearse clear" ;; esac
+	[ "$(count failures)" -gt 0 ] || [ "$(count unreached)" -gt 0 ] ||
+		fail "no recover has failed since the last verified write: recover first"
 	unbind_driver
-	mark "TOUCH LOST $(date): $(failed_text)"
+	mark "TOUCH LOST $(date): $lost"
 	resume_agent
 	release_reboots
 	unlock && echo "touch is lost: driver unbound, mark kept, agent resumed, panel free; recover stays possible"
@@ -604,20 +698,32 @@ rehearse() {
 		case "$(failed_text)" in REHEARSAL*) ;; *) fail "a real write failed: only recover may touch the chip" ;; esac
 	fi
 	if [ "$1" = clear ]; then
+		bind_driver || fail "the rehearsal is not cleared: repeat rehearse clear" 1
 		clear_mark
-		bind_driver
 		resume_agent
 		echo "rehearsal cleared, the chip was never written"
 		return
 	fi
-	verified "$RECOVERY" || fail "the recovery files are not intact: run session-begin again"
+	stored || fail "the recovery files are not intact or hold another writer than the pinned one: run session-begin again"
 	start_runner rehearsal "$1" "" "$RECOVERY" ""
 }
 
+show_chip_use() {
+	pids=$(chip_pids)
+	if [ -z "$pids" ]; then
+		echo "it has just ended"
+		echo "next: state"
+	elif writing; then
+		echo "write in progress: the log last grew $(seconds_since "$RUN/log") s ago"
+		echo "next: follow; only if the log has not grown for $HANG_MINUTES minutes: kill -9 $pids on the panel, then recover"
+	else
+		echo "chip in use: a command that writes nothing has run for $(seconds_since "$QUERY") s"
+		echo "next: wait; only after $HANG_MINUTES minutes: kill -9 $pids on the panel, then state"
+	fi
+	echo "if state still shows a process after kill -9: restart the panel with the owner's consent, then recover"
+}
+
 state() {
-	live=no
-	running && live=yes
-	echo "write in progress: $live"
 	if failed; then echo "failed write: $(failed_text)"; else echo "failed write: none"; fi
 	if [ -e "$CANDIDATE" ]; then
 		echo "candidate on the chip: $(field "$CANDIDATE" name) $(field "$CANDIDATE" checksum)"
@@ -630,22 +736,33 @@ state() {
 	if [ -s "$PAUSED" ]; then echo "agent paused:$(cat "$PAUSED")"; else echo "agent paused: no"; fi
 	left=$(hold_left)
 	if [ "$left" -gt 0 ]; then echo "reboots held for: $left s"; else echo "reboots held: no"; fi
-	if verified "$RECOVERY"; then echo "recovery files on the panel: intact"; else echo "recovery files on the panel: missing or not intact"; fi
+	if ! verified "$RECOVERY"; then
+		echo "recovery files on the panel: missing or not intact"
+	elif ! verified "$RECOVERY" "${PIN:-}"; then
+		echo "recovery files on the panel: intact, with another writer than the pinned one; recover works, session-begin replaces them"
+	elif [ ! -x "$RECOVERY/cstfw" ]; then
+		echo "recovery files on the panel: intact, but the writer is not executable; session-begin or recover repairs this"
+	else
+		echo "recovery files on the panel: intact"
+	fi
 	echo "recover runs since the last verified write: $(count failures) failed, $(count unreached) without the boot loader"
 	if [ -d "$RUN" ]; then echo "last run: $(cat "$RUN/id" 2>/dev/null) rc $(cat "$RUN/rc" 2>/dev/null || echo none)"; fi
-	if [ "$live" = yes ]; then
-		echo "next: follow; a writer older than 5 minutes hangs: kill -9 $(cat "$RUN/writer" 2>/dev/null || pidof cstfw) on the panel, then recover"
+	if running; then
+		show_chip_use
 		exit 5
 	fi
+	echo "chip not in use"
+	first=
+	ours || first="session-begin <vendor image>, then "
 	if failed; then
 		case "$(failed_text)" in
-		REHEARSAL*) echo "next: rehearse clear, or recover <vendor image> --erase-and-program" ;;
+		REHEARSAL*) echo "next: ${first}rehearse clear, or recover <vendor image> --erase-and-program" ;;
 		*) echo "next: recover <vendor image> --erase-and-program" ;;
 		esac
 		exit 1
 	fi
 	if [ -e "$CANDIDATE" ]; then
-		echo "next: return <manifest> --erase-and-program, or recover <vendor image> --erase-and-program when it does not answer"
+		echo "next: ${first}return <manifest> --erase-and-program, or recover <vendor image> --erase-and-program when it does not answer"
 		exit 4
 	fi
 	! ours || echo "next: session-end when the work is done"
@@ -674,9 +791,10 @@ main() {
 	case $action in
 	state | follow) "$action" ;;
 	manifest) check_manifest "$1" ;;
+	checksum) trailer_checksum "$1" ;;
 	run) run_writer "$@" ;;
 	esac
-	case $action in state | follow | manifest | run) exit ;; esac
+	case $action in state | follow | manifest | checksum | run) exit ;; esac
 	trap '' HUP INT TERM PIPE
 	case $action in
 	session-begin) claim_chip; session_begin "$1" ;;
@@ -689,6 +807,7 @@ main() {
 		recover "${1:-$RECOVERY}" "${2:-}"
 		;;
 	info | boot-check | boot-checksum) claim_chip; ready_to_write; query "$action" ;;
+	watch) check_watch "$@"; claim_chip; ready_to_write; query watch "$@" ;;
 	release) claim_chip; release_candidate ;;
 	session-end) claim_chip; session_end ;;
 	touch-lost) claim_chip; touch_lost ;;

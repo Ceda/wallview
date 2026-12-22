@@ -8,7 +8,7 @@ WRITER=$DIR/cstfw
 PIN_FILE=${WALLVIEW_TOUCHFW_PIN:-$HERE/cstfw.sha256}
 VENDOR_SHA=0496946b4abe9cf9ad1760011570614d2612c88614cd72fdc75b92b5ac4cbbf1
 SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
-LABEL=$(printf '%s' "${WALLVIEW_AGENT:-panel-cstfw $(hostname -s 2>/dev/null || echo mac)}" | tr -d "'")
+LABEL=$(printf '%s' "${WALLVIEW_AGENT:-}" | tr -d "'")
 SELF=$0
 
 usage() {
@@ -16,12 +16,14 @@ usage() {
 usage: $0 build
        $0 root@<panel> session-begin <vendor image>
        $0 root@<panel> info|boot-check|boot-checksum
+       $0 root@<panel> watch <0-1000 ms> <1-120 s> [0xd105]
        $0 root@<panel> flash <vendor image or manifest> <current checksum> --erase-and-program
        $0 root@<panel> return <manifest> --erase-and-program
        $0 root@<panel> recover <vendor image> --erase-and-program [--override-limit]
        $0 root@<panel> release|session-end|touch-lost
        $0 root@<panel> rehearse fail|hang|die|clear
        $0 root@<panel> follow|state
+WALLVIEW_AGENT must name the session, except for build, recover, follow and state
 EOF
 	exit 2
 }
@@ -90,7 +92,7 @@ put_recovery_files() {
 }
 
 note() {
-	{ mkdir -p "$DIR" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $LABEL: $*" >> "$DIR/writes.log"; } 2>/dev/null ||
+	{ mkdir -p "$DIR" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${LABEL:-by hand}: $*" >> "$DIR/writes.log"; } 2>/dev/null ||
 		echo "could not write $DIR/writes.log" >&2
 }
 
@@ -140,6 +142,7 @@ check_candidate_files() {
 	image=$(manifest_path "$1" image)
 	back=$(manifest_path "$1" return_image)
 	[ "$(sha "$back")" = "$(field "$1" return_sha256)" ] || fail "$back is missing or not the return image of the manifest"
+	[ "$(sh "$RUNNER" checksum "$back")" = "$(field "$1" return_checksum)" ] || fail "$back does not have the return_checksum of the manifest"
 }
 
 flash() {
@@ -208,6 +211,10 @@ IN=/tmp/cstfw.in.$$.$(date +%s)
 shift 2
 rc=0
 case $CMD in
+state | follow | recover) ;;
+*) [ -n "$LABEL" ] || fail "set WALLVIEW_AGENT to the name of this agent or person: it names the session" ;;
+esac
+case $CMD in
 state)
 	[ $# -eq 0 ] || usage
 	show_state && exit 0 || exit $?
@@ -220,6 +227,12 @@ info | boot-check | boot-checksum)
 	[ $# -eq 0 ] || usage
 	need_writer
 	remote "$CMD" && exit 0 || exit $?
+	;;
+watch)
+	[ $# -ge 2 ] && [ $# -le 3 ] || usage
+	case "$*" in *[!0-9a-fx\ ]*) usage ;; esac
+	need_writer
+	remote watch "$@" && exit 0 || exit $?
 	;;
 release | session-end | touch-lost)
 	[ $# -eq 0 ] || usage

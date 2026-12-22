@@ -15,7 +15,7 @@ Tools for the Hynitron CST226SE touch controller of the NSPanel Pro 86. Everythi
 | Tool | Runs on | Purpose |
 |---|---|---|
 | `cstfw.c` | panel | `info`, `boot-check`, `boot-checksum`, `flash`, `flash --recover`, and the read-only probes `reset`, `boot-probe`, `watch`, `peek` |
-| `panel-cstfw.sh` | Mac | `build` of the pinned writer; sessions, `flash` of the vendor image or a candidate with a manifest, `release`, `return`, `recover`, rehearsals, `follow`, `state` |
+| `panel-cstfw.sh` | Mac | `build` of the pinned writer; sessions, reads and `watch`, `flash` of the vendor image or a candidate with a manifest, `release`, `return`, `recover`, rehearsals, `follow`, `state` |
 | `cstfw-run.sh` | panel | every check and state change on the panel and the detached runner; `recover` by hand without the Mac |
 | `cstimg.py` | Mac | `show` an image's fields, `set` configuration bytes into a new file with a new checksum |
 | `cst-read-trampoline.py`, `cstrom.c` | Mac, panel | the ROM-read image and the reader that uses it |
