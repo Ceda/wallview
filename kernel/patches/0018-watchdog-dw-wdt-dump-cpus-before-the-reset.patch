@@ -102,7 +102,16 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  	else
  		wdd->timeout = top_s;
  
-@@ -362,6 +396,72 @@ static const struct watchdog_ops dw_wdt_ops = {
+@@ -258,6 +292,8 @@ static int dw_wdt_set_pretimeout(struct watchdog_device *wdd, unsigned int req)
+ 	 */
+ 	dw_wdt_update_mode(dw_wdt, req ? DW_WDT_RMOD_IRQ : DW_WDT_RMOD_RESET);
+ 	dw_wdt_set_timeout(wdd, wdd->timeout);
++	if (dw_wdt->dump)
++		dw_wdt_ping(wdd);
+ 
+ 	return 0;
+ }
+@@ -362,6 +398,72 @@ static const struct watchdog_ops dw_wdt_ops = {
  	.restart	= dw_wdt_restart,
  };
  
@@ -175,7 +184,7 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  static irqreturn_t dw_wdt_irq(int irq, void *devid)
  {
  	struct dw_wdt *dw_wdt = devid;
-@@ -377,6 +477,9 @@ static irqreturn_t dw_wdt_irq(int irq, void *devid)
+@@ -377,6 +479,9 @@ static irqreturn_t dw_wdt_irq(int irq, void *devid)
  
  	watchdog_notify_pretimeout(&dw_wdt->wdd);
  
@@ -185,7 +194,7 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  	return IRQ_HANDLED;
  }
  
-@@ -489,6 +592,8 @@ static int dw_wdt_init_timeouts(struct dw_wdt *dw_wdt, struct device *dev)
+@@ -489,6 +594,8 @@ static int dw_wdt_init_timeouts(struct dw_wdt *dw_wdt, struct device *dev)
  
  	/* Convert the specified TOPs into an array of watchdog timeouts. */
  	dw_wdt_handle_tops(dw_wdt, tops);
@@ -194,7 +203,7 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  	if (!dw_wdt->timeouts[DW_WDT_NUM_TOPS - 1].sec) {
  		dev_err(dev, "No any valid TOP detected\n");
  		return -EINVAL;
-@@ -555,7 +660,8 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
+@@ -555,7 +662,8 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
  	struct device *dev = &pdev->dev;
  	struct watchdog_device *wdd;
  	struct dw_wdt *dw_wdt;
@@ -204,7 +213,7 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  
  	dw_wdt = devm_kzalloc(dev, sizeof(*dw_wdt), GFP_KERNEL);
  	if (!dw_wdt)
-@@ -597,6 +703,17 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
+@@ -597,6 +705,17 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
  	if (IS_ERR(dw_wdt->rst))
  		return PTR_ERR(dw_wdt->rst);
  
@@ -222,7 +231,7 @@ diff --git a/drivers/watchdog/dw_wdt.c b/drivers/watchdog/dw_wdt.c
  	/* Enable normal reset without pre-timeout by default. */
  	dw_wdt_update_mode(dw_wdt, DW_WDT_RMOD_RESET);
  
-@@ -608,13 +725,19 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
+@@ -608,13 +727,19 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
  	 */
  	ret = platform_get_irq_optional(pdev, 0);
  	if (ret > 0) {
