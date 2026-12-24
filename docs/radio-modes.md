@@ -48,6 +48,8 @@ The stack library's `sli_zigbee_stack_init` (2026.6.1 `libzigbee-pro-stack.a`, m
 
 ## Images in WallView OS
 
+**This fork ships no radio images.** The draft release below is readable only with push access to the upstream repository, and the licence does not allow the files on their own. `wallview_defconfig` leaves the package out, so the panel keeps the radio firmware it has and offers no radio update.
+
 The images reach panels only inside WallView OS (#198): the Silicon Labs MSLA allows them as part of the product, not on their own (`radio-firmware/README.md`).
 
 | File | SHA-256 | Built by |
