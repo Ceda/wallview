@@ -222,4 +222,5 @@ jobs:
       - name: Publish to the dev channel
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: bash tools/publish-channel.sh dev dev "$RUNNER_TEMP/bundle/wallview-$VERSION.raucb" "$VERSION" ""
