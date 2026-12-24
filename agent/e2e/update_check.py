@@ -124,7 +124,7 @@ async def main():
     results.append(("a new source is stored", state.state == "http://192.0.2.10:8080/wallview" and "source=http://192.0.2.10:8080/wallview" in open(SETTINGS).read()))
     client.text_command(source.key, "")
     state = await wait_for(source.key, lambda state: state.state.startswith("https://github.com/"))
-    results.append(("an empty source restores the default", state.state == "https://github.com/bzumik1/wallview/releases/download/channels"))
+    results.append(("an empty source restores the default", state.state == "https://github.com/Ceda/wallview/releases/download/channels"))
 
     client.switch_command(automatic.key, True)
     state = await wait_for(automatic.key, lambda state: state.state is True)

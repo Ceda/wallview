@@ -133,7 +133,9 @@ jobs:
           set -euo pipefail
           . buildroot/board/wallview/chromium/pin
           release=chromium-root-$SNAPSHOT-$(printf '%.12s' "$TAR_SHA256")
+          # A fork without its own Chromium root release takes upstream's; add-chromium-tree.sh checks the pinned TAR_SHA256.
           gh release download "$release" --repo "$GITHUB_REPOSITORY" --pattern "chromium-root-$SNAPSHOT.tar.zst" --dir "$RUNNER_TEMP/chromium" ||
+            gh release download "$release" --repo bzumik1/wallview --pattern "chromium-root-$SNAPSHOT.tar.zst" --dir "$RUNNER_TEMP/chromium" ||
             { echo "cannot download release $release; the Chromium root workflow publishes it when the pin reaches main" >&2; exit 1; }
           bash tools/add-chromium-tree.sh "$RUNNER_TEMP/rootfs/rootfs.erofs" "$RUNNER_TEMP/chromium/chromium-root-$SNAPSHOT.tar.zst" "$RUNNER_TEMP/slot-rootfs.erofs" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$RUNNER_TEMP/chromium"
@@ -222,4 +224,5 @@ jobs:
       - name: Publish to the dev channel
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: bash tools/publish-channel.sh dev dev "$RUNNER_TEMP/bundle/wallview-$VERSION.raucb" "$VERSION" ""
